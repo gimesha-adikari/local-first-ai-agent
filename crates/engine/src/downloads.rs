@@ -13,7 +13,7 @@ use std::{
 };
 
 use agent_core::{
-    capability::{EMBED, GENERATE},
+    capability::{EMBED, GENERATE, TRANSCRIBE},
     chat::{ChatStore, ModelId, ModelSettings},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
@@ -107,7 +107,12 @@ enum Acquire {
 }
 
 fn partial_name(artifact: &Artifact) -> String {
-    format!("{}.partial.gguf", artifact.key)
+    let extension = if artifact.capabilities.contains(&TRANSCRIBE) {
+        "bin"
+    } else {
+        "gguf"
+    };
+    format!("{}.partial.{extension}", artifact.key)
 }
 
 fn final_name(artifact: &Artifact) -> &str {
@@ -185,6 +190,9 @@ fn model_supported(artifact: &Artifact) -> bool {
     artifact.format == "gguf"
         && (artifact.capabilities.contains(&GENERATE)
             || (artifact.capabilities.contains(&EMBED) && inference::embedding::supported()))
+        || (cfg!(target_os = "linux")
+            && artifact.format == "whisper-ggml"
+            && artifact.capabilities.contains(&TRANSCRIBE))
 }
 
 fn regular_size(path: &Path) -> Option<u64> {
@@ -275,6 +283,36 @@ impl Engine {
             return Err(error);
         }
         Ok((files.inspection_path(final_name(artifact)), files))
+    }
+
+    pub fn speech_model_installed(&self) -> Result<bool> {
+        let store = database(&self.database)?;
+        self.managed_model_available(&store, &self.final_path(&manifest::WHISPER_BASE))
+    }
+
+    pub(super) fn open_verified_speech_model(&self, cancel: &Cancellation) -> Result<File> {
+        let artifact = &manifest::WHISPER_BASE;
+        let open = || {
+            self.platform
+                .model_files(&self.model_directory())
+                .and_then(|files| files.open(final_name(artifact), false, false))
+                .map_err(filesystem)
+        };
+        let file = open()?;
+        match verify_file(file.try_clone().map_err(filesystem)?, artifact, cancel) {
+            Ok(()) => Ok(file),
+            Err(error) => {
+                if error.code == ErrorCode::InvalidModel {
+                    database(&self.database)?.set_model_download_phase(
+                        artifact.key,
+                        "incompatible",
+                        Some(&error.message),
+                    )?;
+                    self.platform.model_library_changed();
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Validate the curated identity and support for this model.
@@ -580,7 +618,9 @@ impl Engine {
                     loaded = self.active_model() == model_id;
                 }
             }
-        } else if let Some((known, _)) = db.embedding_model_choice()? {
+        } else if artifact.capabilities.contains(&EMBED)
+            && let Some((known, _)) = db.embedding_model_choice()?
+        {
             let embedding = self.embedding_status();
             let verified_choice = known
                 .metadata()
@@ -656,6 +696,11 @@ impl Engine {
                     Ok,
                 )?;
                 verify_file(file, artifact, &cancel)?;
+                // The exact pinned Whisper conversion is the compatibility
+                // contract. The Chat GGUF inspector never sees this file.
+                if artifact.capabilities.contains(&TRANSCRIBE) && model_supported(artifact) {
+                    return Ok((None, already_installed));
+                }
                 let path = inspection_files.inspection_path(name);
                 let (context, _) = inference::trained_context(&path)?;
                 let inspected = if artifact.capabilities.contains(&GENERATE) {

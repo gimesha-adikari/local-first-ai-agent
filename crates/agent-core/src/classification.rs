@@ -84,6 +84,19 @@ pub const CAMERA_IMAGE: DataClass = DataClass {
 /// Text recognized from a camera snapshot. It also carries the snapshot's
 /// labels: recognition does not declassify.
 pub const CAMERA_TEXT: DataClass = personal("core.camera-text/1");
+pub const AUDIO_MIC: DataClass = DataClass {
+    id: "core.audio-mic/1",
+    sensitivity: Sensitivity::RawSensor,
+};
+pub const AUDIO_OTHERS: DataClass = DataClass {
+    id: "core.audio-others/1",
+    sensitivity: Sensitivity::OtherPeople,
+};
+pub const TRANSCRIPT: DataClass = personal("core.transcript/1");
+pub const TRANSCRIPT_OTHERS: DataClass = DataClass {
+    id: "core.transcript-others/1",
+    sensitivity: Sensitivity::OtherPeople,
+};
 pub const SECRET: DataClass = DataClass {
     id: "core.secret/1",
     sensitivity: Sensitivity::Secret,
@@ -124,6 +137,10 @@ impl Default for DataClasses {
             ATTACHMENT_IMAGE,
             CAMERA_IMAGE,
             CAMERA_TEXT,
+            AUDIO_MIC,
+            AUDIO_OTHERS,
+            TRANSCRIPT,
+            TRANSCRIPT_OTHERS,
             SECRET,
         ])
     }

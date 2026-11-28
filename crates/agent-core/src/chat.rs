@@ -108,6 +108,8 @@ pub struct Message {
 
 pub enum TurnAction {
     Send(String),
+    /// A submitted, user-edited draft derived from trusted microphone input.
+    SendDictation(crate::classification::Classified<String>),
     Regenerate,
 }
 

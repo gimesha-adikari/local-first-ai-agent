@@ -42,6 +42,11 @@ pub const WEB_PAGE: CapabilityId = CapabilityId::new("core.web-page/1");
 /// snapshot each need their own authorization.
 pub const CAMERA_SNAPSHOT: CapabilityId = CapabilityId::new("core.camera-snapshot/1");
 
+/// One bounded microphone recording after an explicit gesture.
+pub const AUDIO_CAPTURE: CapabilityId = CapabilityId::new("core.audio-capture/1");
+/// Speech recognition of a completed, authorized recording.
+pub const TRANSCRIBE: CapabilityId = CapabilityId::new("core.transcribe/1");
+
 #[derive(Debug, Clone)]
 pub struct CapabilityRegistry(BTreeSet<CapabilityId>);
 

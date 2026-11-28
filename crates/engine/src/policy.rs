@@ -12,15 +12,16 @@ use std::{
 
 use agent_core::{
     capability::{
-        AGENT_DECISION, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
-        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, Locality, RETRIEVE, Retention, WEB_PAGE,
-        WEB_SEARCH,
+        AGENT_DECISION, AUDIO_CAPTURE, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
+        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, Locality, RETRIEVE, Retention, TRANSCRIBE,
+        WEB_PAGE, WEB_SEARCH,
     },
     classification::{
-        AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, CAMERA_IMAGE, CAMERA_TEXT,
-        CLIPBOARD_TEXT, DataClasses, EMBEDDING, HISTORY, LIBRARY, Labels, MEMORY, MODEL_ARTIFACT,
-        MODEL_OUTPUT, PDF_EXCERPT, PUBLIC_WEB, QUERY, SCREEN_IMAGE, SCREEN_TEXT, SYSTEM_TEXT,
-        Sensitivity, TEXT_EXCERPT, USER_INPUT,
+        AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, AUDIO_MIC, AUDIO_OTHERS,
+        CAMERA_IMAGE, CAMERA_TEXT, CLIPBOARD_TEXT, DataClasses, EMBEDDING, HISTORY, LIBRARY,
+        Labels, MEMORY, MODEL_ARTIFACT, MODEL_OUTPUT, PDF_EXCERPT, PUBLIC_WEB, QUERY, SCREEN_IMAGE,
+        SCREEN_TEXT, SYSTEM_TEXT, Sensitivity, TEXT_EXCERPT, TRANSCRIPT, TRANSCRIPT_OTHERS,
+        USER_INPUT,
     },
     inference::Cancellation,
 };
@@ -237,6 +238,8 @@ impl Default for Policy {
                 WEB_SEARCH,
                 WEB_PAGE,
                 CAMERA_SNAPSHOT,
+                AUDIO_CAPTURE,
+                TRANSCRIBE,
             ]),
             DataClasses::default(),
             crate::network::artifact::destinations(),
@@ -490,6 +493,10 @@ impl Policy {
             // Admitted for confirmed camera snapshots (Stage 04-E).
             CAMERA_IMAGE,
             CAMERA_TEXT,
+            AUDIO_MIC,
+            AUDIO_OTHERS,
+            TRANSCRIPT,
+            TRANSCRIPT_OTHERS,
         ];
         if labels.ids().all(|id| {
             allowed.iter().any(|class| {
@@ -514,6 +521,14 @@ impl Policy {
             return Err(Denial::Locality);
         }
         self.check_builtin_classes(&operation.labels)?;
+        if operation.capability == TRANSCRIBE
+            && permission == Permission::Process
+            && operation.purpose == "chat-dictation"
+            && operation.retention == Retention::Session
+            && operation.labels == agent_core::audio::microphone_labels()
+        {
+            return Ok("builtin.chat-dictation/1");
+        }
         match (
             permission,
             operation.capability,
@@ -609,6 +624,9 @@ impl Policy {
             operation.retention,
             Retention::Unknown | Retention::SavedLocally
         ) || operation.destination.is_none()
+            || [AUDIO_MIC, AUDIO_OTHERS, TRANSCRIPT, TRANSCRIPT_OTHERS]
+                .iter()
+                .any(|class| operation.labels.contains(*class))
             || operation
                 .labels
                 .ids()

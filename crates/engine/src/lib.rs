@@ -30,6 +30,7 @@ use serde::Serialize;
 use storage::SqliteStore;
 
 pub mod attachments;
+pub mod audio;
 pub mod chat;
 mod chat_session;
 pub mod credentials;

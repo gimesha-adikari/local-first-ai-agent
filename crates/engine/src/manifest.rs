@@ -2,7 +2,7 @@
 //! A file is "verified" only when its size and full SHA-256 match an entry;
 //! any other file stays an unverified user import.
 
-use agent_core::capability::{AGENT_DECISION, CapabilityId, EMBED, GENERATE};
+use agent_core::capability::{AGENT_DECISION, CapabilityId, EMBED, GENERATE, TRANSCRIBE};
 use serde::Serialize;
 
 pub const MANIFEST_VERSION: u32 = 2;
@@ -39,6 +39,7 @@ pub enum Purpose {
     Everyday,
     Advanced,
     Knowledge,
+    Speech,
 }
 
 /// LFM2.5-1.2B-Instruct Q4_K_M. Formerly bundled with the Debian package.
@@ -107,7 +108,31 @@ pub const BGE_SMALL_EN: Artifact = Artifact {
     trained_context: agent_core::semantic::CONTEXT_TOKENS as u32,
 };
 
-pub const CURATED: &[Artifact] = &[LFM25, QWEN35, BGE_SMALL_EN];
+/// Unquantized multilingual Whisper Base, published by whisper.cpp.
+pub const WHISPER_BASE: Artifact = Artifact {
+    key: "whisper-base-multilingual",
+    name: "Whisper Base Multilingual",
+    file_name: "ggml-base.bin",
+    purpose: Purpose::Speech,
+    description: "Transcribe microphone recordings locally for Chat voice input.",
+    runtime: "whisper.cpp (CPU)",
+    format: "whisper-ggml",
+    bytes: 147_951_465,
+    sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+    source: "huggingface.co/ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    license_url: "https://github.com/openai/whisper/blob/v20250625/LICENSE",
+    license: "MIT",
+    capabilities: &[TRANSCRIBE],
+    thinking: false,
+    languages: &[],
+    language_note: Some(
+        "Multilingual with automatic detection. Accuracy varies by language and recording.",
+    ),
+    trained_context: 0,
+};
+
+pub const CURATED: &[Artifact] = &[LFM25, QWEN35, BGE_SMALL_EN, WHISPER_BASE];
 
 /// Entries a file of this size could match. Only these need a full digest.
 pub fn candidates(bytes: u64) -> impl Iterator<Item = &'static Artifact> {
@@ -145,7 +170,11 @@ mod tests {
                     && !artifact.license.is_empty()
                     && !artifact.capabilities.is_empty()
             );
-            assert!(artifact.file_name.ends_with(".gguf"));
+            assert!(match artifact.format {
+                "gguf" => artifact.file_name.ends_with(".gguf"),
+                "whisper-ggml" => artifact.file_name.ends_with(".bin"),
+                _ => false,
+            });
             assert!(
                 CURATED[index + 1..]
                     .iter()
