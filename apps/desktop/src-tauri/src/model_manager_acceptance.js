@@ -19,12 +19,12 @@ void (async () => {
   const key = "lfm2.5-1.2b-instruct-q4_k_m";
   try {
     await click("Models");
-    await waitFor(() => document.querySelectorAll(".catalog-card").length === 3, "The three catalog cards did not render");
+    await waitFor(() => document.querySelectorAll(".catalog-card").length === 4, "The four catalog cards did not render");
     assert(button("Download Qwen3.5 4B (UD-Q4_K_XL)") && !button("Download Qwen3.5 4B (UD-Q4_K_XL)").disabled,
       "An available catalog entry cannot be downloaded");
     const unknown = await invoke("start_model_download", { key: "https://example.com/model", restart: false }).catch((error) => error);
     assert(unknown?.code === "not_found", "The command accepted an arbitrary model URL");
-    result.steps.push("Three catalog cards, enabled direct download, curated-only command");
+    result.steps.push("Four catalog cards, enabled direct download, curated-only command");
 
     await click("Downloads");
     await waitFor(() => document.querySelector("progress")?.value === 32, "Interrupted model progress missing");

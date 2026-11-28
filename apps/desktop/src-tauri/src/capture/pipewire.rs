@@ -24,6 +24,9 @@ use serde::Serialize;
 
 use super::spa;
 
+#[path = "audio_pipewire.rs"]
+pub(crate) mod audio;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamError {
     /// libpipewire is missing or could not connect to the portal's remote.
@@ -138,6 +141,7 @@ type LoopSignalFn = unsafe extern "C" fn(*mut c_void, bool);
 type LoopTimeFn = unsafe extern "C" fn(*mut c_void, *mut libc::timespec, i64) -> c_int;
 type LoopWaitFn = unsafe extern "C" fn(*mut c_void, *const libc::timespec) -> c_int;
 type ContextNewFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+type ConnectFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
 type ConnectFdFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize) -> *mut c_void;
 type DisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type PropertiesNewFn = unsafe extern "C" fn(*const c_char, ...) -> *mut c_void;
@@ -165,6 +169,7 @@ struct Api {
     loop_timed_wait: LoopWaitFn,
     context_new: ContextNewFn,
     context_destroy: LoopFn,
+    connect: ConnectFn,
     connect_fd: ConnectFdFn,
     core_disconnect: DisconnectFn,
     properties_new: PropertiesNewFn,
@@ -218,6 +223,7 @@ unsafe fn load() -> Result<Api, libloading::Error> {
             loop_timed_wait: symbol!(b"pw_thread_loop_timed_wait_full\0"),
             context_new: symbol!(b"pw_context_new\0"),
             context_destroy: symbol!(b"pw_context_destroy\0"),
+            connect: symbol!(b"pw_context_connect\0"),
             connect_fd: symbol!(b"pw_context_connect_fd\0"),
             core_disconnect: symbol!(b"pw_core_disconnect\0"),
             properties_new: symbol!(b"pw_properties_new\0"),

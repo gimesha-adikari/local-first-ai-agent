@@ -3,11 +3,11 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { formatBytes } from "./agent";
 import type { ModelSettings } from "./chat";
-import { BookIcon, ChatIcon, CubeIcon, Spinner, ThinkIcon, UploadIcon } from "./icons";
+import { BookIcon, ChatIcon, CubeIcon, MicIcon, Spinner, ThinkIcon, UploadIcon } from "./icons";
 import { errorMessage } from "./inference";
 import { Callout, Segmented } from "./ui";
 
-type Purpose = "everyday" | "advanced" | "knowledge";
+type Purpose = "everyday" | "advanced" | "knowledge" | "speech";
 type Status = "available" | "downloading" | "verifying" | "interrupted" | "failed" | "ready_to_finish"
   | "installed" | "external" | "missing" | "incompatible" | "removal_pending";
 type Artifact = {
@@ -53,6 +53,7 @@ const purposes = {
   everyday: { label: "Everyday intelligence", Icon: ChatIcon },
   advanced: { label: "Advanced intelligence", Icon: ThinkIcon },
   knowledge: { label: "Knowledge understanding", Icon: BookIcon },
+  speech: { label: "Voice input", Icon: MicIcon },
 };
 const labels: Record<Status, string> = {
   available: "Available", downloading: "Downloading", verifying: "Verifying and installing", interrupted: "Interrupted",
@@ -183,6 +184,7 @@ export function ModelManager({
                       artifact.thinking && "Thinking",
                       artifact.capabilities.includes("core.agent-decision/1") && "Agent tasks",
                       artifact.capabilities.includes("core.embed/1") && "Semantic search",
+                      artifact.capabilities.includes("core.transcribe/1") && "On-device speech recognition",
                     ].filter(Boolean).join(", ")}</dd>
                     <dt>Languages</dt><dd>{artifact.languages.map((language) => languages.of(language)).join(", ") || artifact.languageNote || "See model card"}</dd>
                     <dt>Source</dt><dd>{artifact.source} · Downloaded from Hugging Face and its CDN</dd>
@@ -253,7 +255,7 @@ export function ModelManager({
           {installedEntries.map((entry) => (
             <li className="catalog-row" key={entry.artifact.key}>
               <div className="catalog-row-title"><strong>{entry.artifact.name}</strong><span>{entry.loaded ? "Loaded" : labels[entry.status]}</span></div>
-              {entry.artifact.purpose === "knowledge" && <p className="hint">{entry.artifact.description}</p>}
+              {["knowledge", "speech"].includes(entry.artifact.purpose) && <p className="hint">{entry.artifact.description}</p>}
               <div className="catalog-row-actions">
                 {entry.artifact.purpose === "knowledge" && installed(entry) && (entry.loaded
                   ? <button type="button" className="secondary-button small" disabled={operationsBusy || networkBusy}
@@ -296,6 +298,7 @@ function suitability(entry: Entry, available: number | null): string {
   if (available !== null && available <= entry.artifact.bytes) {
     return `Memory is tight. ${formatBytes(available)} is available now and inference also needs space for context and working memory.`;
   }
+  if (entry.artifact.purpose === "speech") return "Runs on demand with up to 3 CPU threads.";
   if (!entry.recommended) return "CPU embedding model. Semantic indexing uses additional working memory.";
   return `Estimated starting point on this computer · ${entry.recommended.contextLength.toLocaleString()} tokens of context, ${entry.recommended.threads} CPU threads. Longer context needs more memory.`;
 }

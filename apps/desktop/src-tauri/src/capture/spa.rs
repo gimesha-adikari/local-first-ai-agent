@@ -147,6 +147,75 @@ pub(super) fn enum_format(formats: &[PixelFormat], size: (u32, u32)) -> Vec<u8> 
     builder.0
 }
 
+const AUDIO_FORMAT: u32 = 0x10001;
+const AUDIO_RATE: u32 = 0x10003;
+const AUDIO_CHANNELS: u32 = 0x10004;
+const AUDIO_POSITION: u32 = 0x10005;
+const MEDIA_TYPE_AUDIO: u32 = 1;
+const AUDIO_S16_LE: u32 = 0x103;
+
+pub(super) fn microphone_format() -> Vec<u8> {
+    let mut builder = Builder::default();
+    builder.pod(OBJECT, |b| {
+        b.u32(OBJECT_FORMAT);
+        b.u32(PARAM_ENUM_FORMAT);
+        b.property(FORMAT_MEDIA_TYPE, |b| b.id(MEDIA_TYPE_AUDIO));
+        b.property(FORMAT_MEDIA_SUBTYPE, |b| b.id(MEDIA_SUBTYPE_RAW));
+        b.property(AUDIO_FORMAT, |b| b.id(AUDIO_S16_LE));
+        b.property(AUDIO_RATE, |b| {
+            b.pod(INT, |b| b.u32(agent_core::audio::CAPTURE_RATE as u32))
+        });
+        b.property(AUDIO_CHANNELS, |b| b.pod(INT, |b| b.u32(1)));
+        b.property(AUDIO_POSITION, |b| {
+            b.pod(13, |b| {
+                b.u32(4);
+                b.u32(ID);
+                b.u32(2); // SPA_AUDIO_CHANNEL_MONO
+            })
+        });
+    });
+    builder.0
+}
+
+/// Check the negotiated PCM format before interpreting any buffer.
+pub(super) fn is_microphone_format(pod: &[u8]) -> Option<bool> {
+    let size = word(pod, 0)? as usize;
+    let body = pod.get(8..8 + size)?;
+    if word(pod, 4)? != OBJECT || word(body, 0)? != OBJECT_FORMAT {
+        return None;
+    }
+    let mut facts = [None; 5];
+    let mut at = 8;
+    while at < body.len() {
+        let key = word(body, at)?;
+        let pod_size = word(body, at + 8)? as usize;
+        let (kind, data) = value(body.get(at + 8..at + 16 + pod_size)?)?;
+        let index = match (key, kind) {
+            (FORMAT_MEDIA_TYPE, ID) => Some(0),
+            (FORMAT_MEDIA_SUBTYPE, ID) => Some(1),
+            (AUDIO_FORMAT, ID) => Some(2),
+            (AUDIO_RATE, INT) => Some(3),
+            (AUDIO_CHANNELS, INT) => Some(4),
+            _ => None,
+        };
+        if let Some(index) = index {
+            facts[index] = Some(word(data, 0)?);
+        }
+        at += 8 + 8 + padded(pod_size);
+    }
+    Some(
+        facts
+            == [
+                MEDIA_TYPE_AUDIO,
+                MEDIA_SUBTYPE_RAW,
+                AUDIO_S16_LE,
+                agent_core::audio::CAPTURE_RATE as u32,
+                1,
+            ]
+            .map(Some),
+    )
+}
+
 /// The Buffers parameter: accept only CPU-addressable memory.
 pub(super) fn buffers() -> Vec<u8> {
     let mut builder = Builder::default();

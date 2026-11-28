@@ -21,7 +21,11 @@ mod portal_bus;
 mod providers;
 mod research;
 mod semantic;
+#[cfg(target_os = "linux")]
+mod speech_process;
 mod summon;
+#[cfg(target_os = "linux")]
+mod voice;
 
 use std::{path::Path, sync::Arc};
 
@@ -91,6 +95,8 @@ fn run_desktop_instance(
             app.manage(Desktop { engine, agent });
             app.manage(panel::Panel::default());
             app.manage(camera::CameraDesk::default());
+            #[cfg(target_os = "linux")]
+            app.manage(voice::VoiceDesk::default());
             app.manage(access);
             let main_config = app
                 .config()
@@ -103,6 +109,18 @@ fn run_desktop_instance(
             panel::prewarm(app.handle());
             summon::install(app.handle(), instance);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(target_os = "linux")]
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(false) | tauri::WindowEvent::Destroyed
+                )
+                && let Some(voice) = window.try_state::<voice::VoiceDesk>()
+            {
+                voice.cancel_active();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             summon::shortcut_status,
@@ -217,6 +235,16 @@ fn run_desktop_instance(
             attachments::attachment_set_retention,
             attachments::chat_attachment_evidence,
             attachments::attachment_text,
+            #[cfg(target_os = "linux")]
+            voice::voice_setup,
+            #[cfg(target_os = "linux")]
+            voice::voice_start,
+            #[cfg(target_os = "linux")]
+            voice::voice_heartbeat,
+            #[cfg(target_os = "linux")]
+            voice::voice_stop,
+            #[cfg(target_os = "linux")]
+            voice::voice_cancel,
             camera::camera_capture,
             camera::camera_cancel,
             camera::camera_discard,

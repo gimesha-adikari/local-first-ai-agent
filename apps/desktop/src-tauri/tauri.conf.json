@@ -3,9 +3,9 @@
   "productName": "local-first-ai-agent",
   "identifier": "io.github.gimesha-adikari.localfirstaiagent",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "cargo build --locked -p agent-speech-worker && npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "cargo build --release --locked -p agent-speech-worker && npm run build",
     "frontendDist": "../dist"
   },
   "app": {

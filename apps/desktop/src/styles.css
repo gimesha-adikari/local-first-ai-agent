@@ -1311,3 +1311,37 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
   border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
 }
 .attachment-name svg { vertical-align: -1px; margin-right: 4px; color: var(--text-secondary); }
+
+.voice-control { display: inline-flex; align-items: center; }
+.voice-control .voice-settings-toggle { width: 18px; margin-inline-start: -5px; }
+.voice-setup, .voice-status {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(100% + 6px);
+  z-index: 8;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-size: .83rem;
+}
+.voice-setup label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.voice-setup select { max-width: 12rem; }
+.voice-setup p { margin: 0; }
+.voice-indicator { font-weight: 600; }
+.voice-status[data-listening="true"] .voice-indicator::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+}
+.voice-status meter { width: 4.5rem; }
+.voice-status time, .voice-status meter { font-variant-numeric: tabular-nums; }
