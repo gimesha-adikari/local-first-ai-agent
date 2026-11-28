@@ -13,8 +13,8 @@ use std::{
 use agent_core::{
     capability::{
         AGENT_DECISION, AUDIO_CAPTURE, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
-        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, Locality, RETRIEVE, Retention, TRANSCRIBE,
-        WEB_PAGE, WEB_SEARCH,
+        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, Locality, RETRIEVE, Retention, SYNTHESIZE,
+        TRANSCRIBE, WEB_PAGE, WEB_SEARCH,
     },
     classification::{
         AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, AUDIO_MIC, AUDIO_OTHERS,
@@ -239,6 +239,7 @@ impl Default for Policy {
                 WEB_PAGE,
                 CAMERA_SNAPSHOT,
                 AUDIO_CAPTURE,
+                SYNTHESIZE,
                 TRANSCRIBE,
             ]),
             DataClasses::default(),
@@ -539,6 +540,9 @@ impl Policy {
             | (Permission::Retain, GENERATE, "chat", Retention::SavedLocally) => {
                 Ok("builtin.chat/1")
             }
+            (Permission::Process, SYNTHESIZE, "speech-synthesis", Retention::Session) => {
+                Ok("explicit.speech-synthesis/1")
+            }
             (Permission::Process, GENERATE, "glance", Retention::Session) => Ok("builtin.glance/1"),
             (Permission::Process, GENERATE, "web-research-step", Retention::Session) => {
                 Ok("builtin.web-research/1")
@@ -624,9 +628,15 @@ impl Policy {
             operation.retention,
             Retention::Unknown | Retention::SavedLocally
         ) || operation.destination.is_none()
-            || [AUDIO_MIC, AUDIO_OTHERS, TRANSCRIPT, TRANSCRIPT_OTHERS]
-                .iter()
-                .any(|class| operation.labels.contains(*class))
+            || [
+                AUDIO_MIC,
+                AUDIO_OTHERS,
+                TRANSCRIPT,
+                TRANSCRIPT_OTHERS,
+                agent_core::classification::SYNTHESIZED_AUDIO,
+            ]
+            .iter()
+            .any(|class| operation.labels.contains(*class))
             || operation
                 .labels
                 .ids()

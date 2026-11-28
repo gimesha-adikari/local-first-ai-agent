@@ -15,10 +15,12 @@ use super::{
     Streaming, hex, http::Framing, sha256,
 };
 use crate::{
-    manifest::Artifact,
+    manifest::{Artifact, KOKORO, KOKORO_CDN_PATH},
     policy::{Connectivity, Operation, Permission, Session},
 };
 
+const GITHUB: &str = "github.com";
+const GITHUB_ASSETS: &str = "release-assets.githubusercontent.com";
 const HUB: &str = "huggingface.co";
 const CDNS: &[&str] = &["us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co"];
 const MAX_REDIRECTS: usize = 3;
@@ -108,11 +110,14 @@ fn destination(host: &str) -> Destination {
 pub(crate) fn destinations() -> impl Iterator<Item = Destination> {
     std::iter::once(HUB)
         .chain(CDNS.iter().copied())
+        .chain([GITHUB, GITHUB_ASSETS])
         .map(destination)
 }
 
 fn hosts() -> impl Iterator<Item = &'static str> {
-    std::iter::once(HUB).chain(CDNS.iter().copied())
+    std::iter::once(HUB)
+        .chain(CDNS.iter().copied())
+        .chain([GITHUB, GITHUB_ASSETS])
 }
 
 fn origin_host(url: &Url) -> Result<&'static str, Failure> {
@@ -137,6 +142,17 @@ fn redirect(url: &Url, head: &super::http::Head, artifact: &Artifact) -> Result<
     let next = Url::parse(head.location.as_deref().ok_or(Failure::Protocol)?)
         .map_err(|_| Failure::Address)?;
     let host = origin_host(&next)?;
+    if *artifact == KOKORO {
+        return if url.host_str() == Some(GITHUB)
+            && host == GITHUB_ASSETS
+            && next.path() == KOKORO_CDN_PATH
+            && next.query().is_some()
+        {
+            Ok(next)
+        } else {
+            Err(Failure::Address)
+        };
+    }
     let path = next.path();
     let mut segments = path.split('/');
     let storage_path = segments.next() == Some("")
@@ -169,13 +185,20 @@ fn fingerprint(url: &Url) -> String {
     ))
 }
 
-fn strong_etag(value: &str) -> bool {
-    // The supported distribution path uses quoted hexadecimal identifiers.
-    // Retain only that public identifier; never save arbitrary header values.
-    value.len() == 66
-        && value.starts_with('"')
-        && value.ends_with('"')
-        && value.as_bytes()[1..65].iter().all(u8::is_ascii_hexdigit)
+fn strong_etag(host: &str, value: &str) -> bool {
+    // Retain only the public structured validator from the artifact CDN.
+    let Some(id) = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return false;
+    };
+    if host == GITHUB_ASSETS {
+        return id.strip_prefix("0x").is_some_and(|hex| {
+            (14..=16).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    }
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn response_offset(
@@ -212,12 +235,22 @@ impl NetworkBoundary {
         mut record_host: impl FnMut(&'static str) -> Result<(), Failure>,
     ) -> Result<ArtifactResponse, Failure> {
         let artifact = consent.artifact;
-        let mut url = Url::parse(&format!(
-            "https://{}/resolve/{}/{}?download=true",
-            artifact.source, artifact.revision, artifact.file_name,
-        ))
-        .map_err(|_| Failure::Address)?;
-        if origin_host(&url)? != HUB {
+        let (url, origin) = if *artifact == KOKORO {
+            (
+                format!("https://{}/{}", artifact.source, artifact.file_name),
+                GITHUB,
+            )
+        } else {
+            (
+                format!(
+                    "https://{}/resolve/{}/{}?download=true",
+                    artifact.source, artifact.revision, artifact.file_name,
+                ),
+                HUB,
+            )
+        };
+        let mut url = Url::parse(&url).map_err(|_| Failure::Address)?;
+        if origin_host(&url)? != origin {
             return Err(Failure::Address);
         }
         for hop in 0..=MAX_REDIRECTS {
@@ -235,7 +268,8 @@ impl NetworkBoundary {
             let identity = fingerprint(&url);
             let if_range = resume
                 .filter(|(_, representation)| {
-                    representation.fingerprint == identity && strong_etag(&representation.etag)
+                    representation.fingerprint == identity
+                        && strong_etag(host, &representation.etag)
                 })
                 .map(|(_, representation)| representation.etag.clone());
             let target = Target {
@@ -298,14 +332,14 @@ impl NetworkBoundary {
                 stream.finish_checked().await.1?;
                 continue;
             }
-            let representation =
-                head.etag
-                    .as_deref()
-                    .filter(|value| strong_etag(value))
-                    .map(|etag| Representation {
-                        fingerprint: identity,
-                        etag: etag.to_owned(),
-                    });
+            let representation = head
+                .etag
+                .as_deref()
+                .filter(|value| strong_etag(host, value))
+                .map(|etag| Representation {
+                    fingerprint: identity,
+                    etag: etag.to_owned(),
+                });
             let offset = response_offset(&head, artifact.bytes, resume, representation.as_ref())?;
             return Ok(ArtifactResponse {
                 stream,
@@ -324,5 +358,40 @@ pub(crate) fn route_fixture(policy: &crate::policy::Policy, port: u16) {
         dest.endpoint = Endpoint::parse(&format!("https://{host}:{port}")).unwrap();
         dest.scope = super::NetworkScope::Loopback;
         policy.register_destination(dest).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kokoro_redirect_and_range_validator_are_specific_to_the_pinned_distribution() {
+        let origin =
+            Url::parse(&format!("https://{}/{}", KOKORO.source, KOKORO.file_name)).unwrap();
+        let response = |host: &str, path: &str| super::super::http::Head {
+            status: 302,
+            content_type: None,
+            location: Some(format!("https://{host}{path}?signature=fixture")),
+            framing: Framing::Length(0),
+            content_range: None,
+            etag: None,
+            linked_etag: None,
+            linked_size: None,
+        };
+        assert!(redirect(&origin, &response(GITHUB_ASSETS, KOKORO_CDN_PATH), &KOKORO).is_ok());
+        assert!(redirect(&origin, &response(GITHUB_ASSETS, "/unrelated"), &KOKORO).is_err());
+        assert!(redirect(&origin, &response(HUB, KOKORO_CDN_PATH), &KOKORO).is_err());
+        assert!(
+            redirect(
+                &origin,
+                &response(GITHUB_ASSETS, KOKORO_CDN_PATH),
+                &crate::manifest::WHISPER_BASE
+            )
+            .is_err()
+        );
+        assert!(strong_etag(GITHUB_ASSETS, "\"0x8DF3340EB75A71D\""));
+        assert!(!strong_etag(HUB, "\"0x8DF3340EB75A71D\""));
+        assert!(!strong_etag(GITHUB_ASSETS, "\"0xunsafe header\""));
     }
 }

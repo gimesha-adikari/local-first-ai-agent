@@ -44,6 +44,8 @@ pub const CAMERA_SNAPSHOT: CapabilityId = CapabilityId::new("core.camera-snapsho
 
 /// One bounded microphone recording after an explicit gesture.
 pub const AUDIO_CAPTURE: CapabilityId = CapabilityId::new("core.audio-capture/1");
+/// Spoken output from a bounded, classified text input.
+pub const SYNTHESIZE: CapabilityId = CapabilityId::new("core.synthesize/1");
 /// Speech recognition of a completed, authorized recording.
 pub const TRANSCRIBE: CapabilityId = CapabilityId::new("core.transcribe/1");
 

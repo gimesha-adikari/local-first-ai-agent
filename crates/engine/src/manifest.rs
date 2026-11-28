@@ -2,7 +2,9 @@
 //! A file is "verified" only when its size and full SHA-256 match an entry;
 //! any other file stays an unverified user import.
 
-use agent_core::capability::{AGENT_DECISION, CapabilityId, EMBED, GENERATE, TRANSCRIBE};
+use agent_core::capability::{
+    AGENT_DECISION, CapabilityId, EMBED, GENERATE, SYNTHESIZE, TRANSCRIBE,
+};
 use serde::Serialize;
 
 pub const MANIFEST_VERSION: u32 = 2;
@@ -132,7 +134,33 @@ pub const WHISPER_BASE: Artifact = Artifact {
     trained_context: 0,
 };
 
-pub const CURATED: &[Artifact] = &[LFM25, QWEN35, BGE_SMALL_EN, WHISPER_BASE];
+/// sherpa-onnx's Kokoro v1.1-zh INT8 conversion. The numeric release asset
+/// identity is paired with the exact CDN path and archive hash.
+pub const KOKORO: Artifact = Artifact {
+    key: "kokoro-v1.1-zh-int8",
+    name: "Kokoro 82M (INT8)",
+    file_name: "kokoro-int8-multi-lang-v1_1.tar.bz2",
+    purpose: Purpose::Speech,
+    description: "Speak Chat responses locally in US English.",
+    runtime: "sherpa-onnx 2.0.3 (CPU)",
+    format: "kokoro-onnx",
+    bytes: 147_052_523,
+    sha256: "259c9c8bc906d6078e4e0570421885dabb68b539c2f970fcbb890a58eeaf3e9c",
+    source: "github.com/k2-fsa/sherpa-onnx/releases/download/tts-models",
+    revision: "GitHub release asset 677614055",
+    license_url: "https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh/blob/01e7505bd6a7a2ac4975463114c3a7650a9f7218/README.md",
+    license: "Apache-2.0 weights and voices",
+    capabilities: &[SYNTHESIZE],
+    thinking: false,
+    languages: &["en"],
+    language_note: Some("US English with a built-in pronunciation lexicon."),
+    trained_context: 0,
+};
+
+pub const KOKORO_CDN_PATH: &str =
+    "/github-production-release-asset/531380835/d6e52e32-33ab-4ca6-9467-b6226e276afa";
+
+pub const CURATED: &[Artifact] = &[LFM25, QWEN35, BGE_SMALL_EN, WHISPER_BASE, KOKORO];
 
 /// Entries a file of this size could match. Only these need a full digest.
 pub fn candidates(bytes: u64) -> impl Iterator<Item = &'static Artifact> {
@@ -164,7 +192,9 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             );
-            assert_eq!(artifact.revision.len(), 40);
+            if *artifact != KOKORO {
+                assert_eq!(artifact.revision.len(), 40);
+            }
             assert!(
                 artifact.bytes > 0
                     && !artifact.license.is_empty()
@@ -172,6 +202,7 @@ mod tests {
             );
             assert!(match artifact.format {
                 "gguf" => artifact.file_name.ends_with(".gguf"),
+                "kokoro-onnx" => *artifact == KOKORO && artifact.file_name.ends_with(".tar.bz2"),
                 "whisper-ggml" => artifact.file_name.ends_with(".bin"),
                 _ => false,
             });

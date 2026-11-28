@@ -13,7 +13,7 @@ use std::{
 };
 
 use agent_core::{
-    capability::{EMBED, GENERATE, TRANSCRIBE},
+    capability::{EMBED, GENERATE, SYNTHESIZE, TRANSCRIBE},
     chat::{ChatStore, ModelId, ModelSettings},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
@@ -109,6 +109,8 @@ enum Acquire {
 fn partial_name(artifact: &Artifact) -> String {
     let extension = if artifact.capabilities.contains(&TRANSCRIBE) {
         "bin"
+    } else if artifact.capabilities.contains(&SYNTHESIZE) {
+        "tar.bz2"
     } else {
         "gguf"
     };
@@ -193,6 +195,7 @@ fn model_supported(artifact: &Artifact) -> bool {
         || (cfg!(target_os = "linux")
             && artifact.format == "whisper-ggml"
             && artifact.capabilities.contains(&TRANSCRIBE))
+        || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && *artifact == manifest::KOKORO)
 }
 
 fn regular_size(path: &Path) -> Option<u64> {
@@ -313,6 +316,43 @@ impl Engine {
                 Err(error)
             }
         }
+    }
+
+    pub fn synthesis_model_installed(&self) -> Result<bool> {
+        let store = database(&self.database)?;
+        self.managed_model_available(&store, &self.final_path(&manifest::KOKORO))
+    }
+
+    /// The caller holds the inference lease until native synthesis and playback end.
+    pub(super) fn open_synthesis_archive(&self, cancel: &Cancellation) -> Result<File> {
+        if !self.synthesis_model_installed()? {
+            return Err(InferenceError::new(
+                ErrorCode::NoModel,
+                "Install Kokoro in Models to read responses aloud.",
+            ));
+        }
+        let artifact = &manifest::KOKORO;
+        let files = self
+            .platform
+            .model_files(&self.model_directory())
+            .map_err(filesystem)?;
+        let mut file = files
+            .open(final_name(artifact), false, false)
+            .map_err(filesystem)?;
+        if let Err(error) = verify_file(file.try_clone().map_err(filesystem)?, artifact, cancel) {
+            if error.code == ErrorCode::InvalidModel {
+                database(&self.database)?.set_model_download_phase(
+                    artifact.key,
+                    "incompatible",
+                    Some(&error.message),
+                )?;
+                self.platform.model_library_changed();
+            }
+            return Err(error);
+        }
+        // try_clone shares the underlying file offset.
+        file.seek(SeekFrom::Start(0)).map_err(filesystem)?;
+        Ok(file)
     }
 
     /// Validate the curated identity and support for this model.
@@ -695,6 +735,13 @@ impl Engine {
                     },
                     Ok,
                 )?;
+                if *artifact == manifest::KOKORO {
+                    verify_file(file.try_clone().map_err(filesystem)?, artifact, &cancel)?;
+                    let mut file = file;
+                    file.seek(SeekFrom::Start(0)).map_err(filesystem)?;
+                    crate::synthesis_assets::verify(file, &cancel, |_| Ok(io::sink()))?;
+                    return Ok((None, already_installed));
+                }
                 verify_file(file, artifact, &cancel)?;
                 // The exact pinned Whisper conversion is the compatibility
                 // contract. The Chat GGUF inspector never sees this file.

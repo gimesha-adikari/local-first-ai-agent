@@ -92,6 +92,7 @@ pub const AUDIO_OTHERS: DataClass = DataClass {
     id: "core.audio-others/1",
     sensitivity: Sensitivity::OtherPeople,
 };
+pub const SYNTHESIZED_AUDIO: DataClass = personal("core.synthesized-audio/1");
 pub const TRANSCRIPT: DataClass = personal("core.transcript/1");
 pub const TRANSCRIPT_OTHERS: DataClass = DataClass {
     id: "core.transcript-others/1",
@@ -139,6 +140,7 @@ impl Default for DataClasses {
             CAMERA_TEXT,
             AUDIO_MIC,
             AUDIO_OTHERS,
+            SYNTHESIZED_AUDIO,
             TRANSCRIPT,
             TRANSCRIPT_OTHERS,
             SECRET,

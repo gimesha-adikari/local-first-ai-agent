@@ -676,6 +676,33 @@ fn title_from_prompt(connection: &Connection, id: ConversationId, prompt: &str) 
     Ok(())
 }
 
+impl SqliteStore {
+    /// Read only the selected, completed Chat answer and its trusted labels.
+    pub fn completed_chat_answer(
+        &self,
+        conversation: ConversationId,
+        message: MessageId,
+    ) -> Result<(String, Labels)> {
+        self.connection.query_row(
+            "SELECT m.content, m.classification,
+                    EXISTS(SELECT 1 FROM chat_context_attempts x WHERE x.message_id=m.id)
+             FROM messages m WHERE m.conversation_id=?1 AND m.id=?2
+                AND m.role='assistant' AND m.state='complete'
+                AND NOT EXISTS(SELECT 1 FROM conversation_agent_turns a WHERE a.assistant_message_id=m.id)",
+            params![conversation, message],
+            |row| {
+                let labels = intelligence::classify_message(
+                    row.get::<_, Option<String>>(1)?.as_deref(),
+                    MessageRole::Assistant,
+                    row.get(2)?,
+                    false,
+                )?;
+                Ok((row.get(0)?, labels))
+            },
+        ).optional().map_err(sql_error)?.ok_or_else(not_found)
+    }
+}
+
 impl ChatStore for SqliteStore {
     fn list(&self, query: &str) -> Result<Vec<ConversationSummary>> {
         let query = query.trim();

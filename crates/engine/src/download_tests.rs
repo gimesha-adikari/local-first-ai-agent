@@ -651,3 +651,53 @@ fn speech_download_verifies_bytes_without_gguf_registration_and_protects_removal
     block_on(h.engine.remove_artifact(artifact, true)).unwrap();
     assert!(!h.engine.final_path(artifact).exists());
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "explicitly downloads the public pinned Kokoro archive in a disposable profile"]
+fn real_kokoro_download_uses_the_governed_transport() {
+    assert_eq!(
+        std::env::var("AGENT_TEST_PUBLIC_KOKORO").as_deref(),
+        Ok("1")
+    );
+    let scratch = Scratch::new();
+    let path = scratch.0.join("profile.sqlite3");
+    let key = DatabaseKey::generate().unwrap();
+    let db = Profile::claim(&path).unwrap().open(&key).unwrap();
+    let engine = Arc::new(
+        Engine::with_network(
+            Arc::new(LocalPlatform(2 << 30)),
+            Arc::new(InferenceWorker::spawn(LlamaProvider::default).unwrap()),
+            db,
+            path,
+            Arc::new(NoSecureStorage),
+            BoundaryConfig::default(),
+        )
+        .unwrap(),
+    );
+    let artifact = manifest::KOKORO;
+    assert!(!engine.synthesis_model_installed().unwrap());
+    engine.start_model_download(artifact.key, false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while engine.downloads.0.lock().unwrap().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "public model transfer did not finish"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let record = database(&engine.database)
+        .unwrap()
+        .model_download(artifact.key, artifact.sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, "installed", "{:?}", record.error);
+    assert!(engine.synthesis_model_installed().unwrap());
+    assert!(engine.final_path(&artifact).is_file());
+    assert!(
+        !engine
+            .model_directory()
+            .join(partial_name(&artifact))
+            .exists()
+    );
+}

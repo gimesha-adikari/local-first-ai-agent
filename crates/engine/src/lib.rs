@@ -45,6 +45,8 @@ pub mod policy;
 pub mod providers;
 pub mod research;
 pub mod semantic;
+pub mod synthesis;
+pub mod synthesis_assets;
 pub mod usage;
 pub mod visual;
 

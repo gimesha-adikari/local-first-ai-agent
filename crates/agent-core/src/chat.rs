@@ -55,7 +55,7 @@ impl GenerationState {
     }
 }
 
-pub(crate) fn assistant_answer(content: &str) -> &str {
+pub fn assistant_answer(content: &str) -> &str {
     let trimmed = content.trim_start();
     if let Some(reasoning) = trimmed.strip_prefix("<think>") {
         return reasoning
