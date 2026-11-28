@@ -189,6 +189,7 @@ pub(crate) async fn voice_setup(
 ) -> Result<VoiceSetup> {
     main_only(&window)?;
     speech_process::executable()?;
+
     let model_available = state.engine.speech_model_installed()?;
     let devices = if model_available {
         tauri::async_runtime::spawn_blocking(audio::microphones)
@@ -238,6 +239,10 @@ pub(crate) async fn voice_start(
         state.engine.get_conversation(id)?;
     }
     speech_process::executable()?;
+    #[cfg(target_arch = "x86_64")]
+    let microphone = window
+        .state::<crate::speech_output::SpeechDesk>()
+        .microphone()?;
     let job = Arc::new(Job {
         id: request.id.clone(),
         cancel: Cancellation::default(),
@@ -267,6 +272,8 @@ pub(crate) async fn voice_start(
     // The worker owns cleanup even if the caller's IPC future is dropped.
     let worker_job = Arc::clone(&job);
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_arch = "x86_64")]
+        let _microphone = microphone;
         let result = (|| {
             let model = engine.open_speech_model(&worker_job.cancel)?;
             let indicator = || {

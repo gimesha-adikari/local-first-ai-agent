@@ -26,6 +26,8 @@ use super::spa;
 
 #[path = "audio_pipewire.rs"]
 pub(crate) mod audio;
+#[path = "playback_pipewire.rs"]
+pub(crate) mod playback;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamError {
@@ -146,11 +148,13 @@ type ConnectFdFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize) 
 type DisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type PropertiesNewFn = unsafe extern "C" fn(*const c_char, ...) -> *mut c_void;
 type StreamNewFn = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void;
+type StreamNodeFn = unsafe extern "C" fn(*mut c_void) -> u32;
 type AddListenerFn = unsafe extern "C" fn(*mut c_void, *mut Hook, *const StreamEvents, *mut c_void);
 type StreamConnectFn =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut *const u8, u32) -> c_int;
 type DequeueFn = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
 type QueueFn = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
+type StreamSwitchFn = unsafe extern "C" fn(*mut c_void, bool) -> c_int;
 type UpdateParamsFn = unsafe extern "C" fn(*mut c_void, *mut *const u8, u32) -> c_int;
 type ProxyDestroyFn = unsafe extern "C" fn(*mut c_void);
 
@@ -174,12 +178,15 @@ struct Api {
     core_disconnect: DisconnectFn,
     properties_new: PropertiesNewFn,
     stream_new: StreamNewFn,
+    stream_node: StreamNodeFn,
     stream_destroy: LoopFn,
     stream_add_listener: AddListenerFn,
     stream_connect: StreamConnectFn,
     stream_disconnect: DisconnectFn,
     stream_dequeue: DequeueFn,
     stream_queue: QueueFn,
+    stream_set_active: StreamSwitchFn,
+    stream_flush: StreamSwitchFn,
     stream_update_params: UpdateParamsFn,
     proxy_destroy: ProxyDestroyFn,
 }
@@ -228,12 +235,15 @@ unsafe fn load() -> Result<Api, libloading::Error> {
             core_disconnect: symbol!(b"pw_core_disconnect\0"),
             properties_new: symbol!(b"pw_properties_new\0"),
             stream_new: symbol!(b"pw_stream_new\0"),
+            stream_node: symbol!(b"pw_stream_get_node_id\0"),
             stream_destroy: symbol!(b"pw_stream_destroy\0"),
             stream_add_listener: symbol!(b"pw_stream_add_listener\0"),
             stream_connect: symbol!(b"pw_stream_connect\0"),
             stream_disconnect: symbol!(b"pw_stream_disconnect\0"),
             stream_dequeue: symbol!(b"pw_stream_dequeue_buffer\0"),
             stream_queue: symbol!(b"pw_stream_queue_buffer\0"),
+            stream_set_active: symbol!(b"pw_stream_set_active\0"),
+            stream_flush: symbol!(b"pw_stream_flush\0"),
             stream_update_params: symbol!(b"pw_stream_update_params\0"),
             proxy_destroy: symbol!(b"pw_proxy_destroy\0"),
             _library: library,
@@ -340,6 +350,9 @@ const MAX_CAMERAS: usize = 16;
 #[repr(C)]
 struct PwBuffer {
     buffer: *mut SpaBuffer,
+    user_data: *mut c_void,
+    size: u64,
+    requested: u64,
 }
 
 #[repr(C)]
@@ -374,6 +387,7 @@ const STREAM_STATE_ERROR: c_int = -1;
 const STREAM_STATE_UNCONNECTED: c_int = 0;
 const STREAM_STATE_STREAMING: c_int = 3;
 const DIRECTION_INPUT: u32 = 0;
+const DIRECTION_OUTPUT: u32 = 1;
 const FLAG_AUTOCONNECT: u32 = 1 << 0;
 const FLAG_MAP_BUFFERS: u32 = 1 << 2;
 const FLAG_DONT_RECONNECT: u32 = 1 << 7;

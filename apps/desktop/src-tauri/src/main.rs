@@ -14,6 +14,8 @@ mod database_startup;
 mod desktop_acceptance;
 mod downloads;
 mod knowledge;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod kokoro_process;
 mod model_files;
 mod panel;
 mod platform;
@@ -21,6 +23,8 @@ mod portal_bus;
 mod providers;
 mod research;
 mod semantic;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod speech_output;
 #[cfg(target_os = "linux")]
 mod speech_process;
 mod summon;
@@ -97,6 +101,8 @@ fn run_desktop_instance(
             app.manage(camera::CameraDesk::default());
             #[cfg(target_os = "linux")]
             app.manage(voice::VoiceDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(speech_output::SpeechDesk::default());
             app.manage(access);
             let main_config = app
                 .config()
@@ -111,6 +117,13 @@ fn run_desktop_instance(
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(speech) = window.try_state::<speech_output::SpeechDesk>()
+            {
+                speech.cancel_active();
+            }
             #[cfg(target_os = "linux")]
             if window.label() == "main"
                 && matches!(
@@ -235,6 +248,12 @@ fn run_desktop_instance(
             attachments::attachment_set_retention,
             attachments::chat_attachment_evidence,
             attachments::attachment_text,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::speech_settings,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::speech_play,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::speech_control,
             #[cfg(target_os = "linux")]
             voice::voice_setup,
             #[cfg(target_os = "linux")]

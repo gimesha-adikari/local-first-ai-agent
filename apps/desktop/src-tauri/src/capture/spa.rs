@@ -155,6 +155,10 @@ const MEDIA_TYPE_AUDIO: u32 = 1;
 const AUDIO_S16_LE: u32 = 0x103;
 
 pub(super) fn microphone_format() -> Vec<u8> {
+    mono_pcm_format(agent_core::audio::CAPTURE_RATE as u32)
+}
+
+pub(super) fn mono_pcm_format(rate: u32) -> Vec<u8> {
     let mut builder = Builder::default();
     builder.pod(OBJECT, |b| {
         b.u32(OBJECT_FORMAT);
@@ -162,9 +166,7 @@ pub(super) fn microphone_format() -> Vec<u8> {
         b.property(FORMAT_MEDIA_TYPE, |b| b.id(MEDIA_TYPE_AUDIO));
         b.property(FORMAT_MEDIA_SUBTYPE, |b| b.id(MEDIA_SUBTYPE_RAW));
         b.property(AUDIO_FORMAT, |b| b.id(AUDIO_S16_LE));
-        b.property(AUDIO_RATE, |b| {
-            b.pod(INT, |b| b.u32(agent_core::audio::CAPTURE_RATE as u32))
-        });
+        b.property(AUDIO_RATE, |b| b.pod(INT, |b| b.u32(rate)));
         b.property(AUDIO_CHANNELS, |b| b.pod(INT, |b| b.u32(1)));
         b.property(AUDIO_POSITION, |b| {
             b.pod(13, |b| {
@@ -179,6 +181,10 @@ pub(super) fn microphone_format() -> Vec<u8> {
 
 /// Check the negotiated PCM format before interpreting any buffer.
 pub(super) fn is_microphone_format(pod: &[u8]) -> Option<bool> {
+    is_mono_pcm_format(pod, agent_core::audio::CAPTURE_RATE as u32)
+}
+
+pub(super) fn is_mono_pcm_format(pod: &[u8], rate: u32) -> Option<bool> {
     let size = word(pod, 0)? as usize;
     let body = pod.get(8..8 + size)?;
     if word(pod, 4)? != OBJECT || word(body, 0)? != OBJECT_FORMAT {
@@ -203,17 +209,7 @@ pub(super) fn is_microphone_format(pod: &[u8]) -> Option<bool> {
         }
         at += 8 + 8 + padded(pod_size);
     }
-    Some(
-        facts
-            == [
-                MEDIA_TYPE_AUDIO,
-                MEDIA_SUBTYPE_RAW,
-                AUDIO_S16_LE,
-                agent_core::audio::CAPTURE_RATE as u32,
-                1,
-            ]
-            .map(Some),
-    )
+    Some(facts == [MEDIA_TYPE_AUDIO, MEDIA_SUBTYPE_RAW, AUDIO_S16_LE, rate, 1].map(Some))
 }
 
 /// The Buffers parameter: accept only CPU-addressable memory.

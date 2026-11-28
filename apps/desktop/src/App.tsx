@@ -47,6 +47,7 @@ import { ResearchBar, SearchControl } from "./ResearchControl";
 import { AttachButton, AttachmentTray, type VisualActions } from "./AttachmentControl";
 import { useChatCamera } from "./ChatCamera";
 import { VoiceInput } from "./VoiceInput";
+import { useSpeechPlayback } from "./useSpeechPlayback";
 import { suggestQuery } from "./visual";
 import {
   attachmentRequest, emptyShare, pendingAttachments, preparing, readyAttachments, recordedAttachments, sendProblem, sharePlan,
@@ -163,6 +164,7 @@ export default function App() {
   const [refresh, setRefresh] = useState(0);
   const [modal, setModal] = useState<Modal | null>(null);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>("general");
+  const [initialSpeechSettings, setInitialSpeechSettings] = useState(false);
   /**
    * Coverage of routed turns that saved none, such as ordinary Chat with
    * documents selected. Kept for this session only, keyed by assistant message.
@@ -174,6 +176,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [startupError, setStartupError] = useState<string | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
+  const platformSpeech = navigator.userAgent.includes("Linux");
+  const speech = useSpeechPlayback(platformSpeech
+    ? modal === "settings" && settingsCategory === "models" ? "preview"
+      : !modal && view.kind === "conversation" && operation !== "opening" ? `chat:${view.id}` : null
+    : null);
   const operationRef = useRef<Operation | null>(null);
   const [stopping, setStopping] = useState(false);
   const [modelAction, setModelAction] = useState<ModelAction | null>(null);
@@ -720,7 +727,7 @@ export default function App() {
   }
 
   async function generate(kind: "send" | "regenerate" | "continue", regenerate: RegenerateRequest = {}, messageId?: number) {
-    if (!snapshot || knowledge.holdsLease || voiceBusy) return;
+    if (!snapshot || knowledge.holdsLease || voiceBusy || speech.busy) return;
     if (kind === "send" && dictation && (remoteSelected || research.enabled)) return;
     const regenerateAttachments = kind === "regenerate" && previousRecord;
     const wantsResearch = kind !== "continue" && !regenerateAttachments && research.enabled;
@@ -910,7 +917,7 @@ export default function App() {
   async function startAgentTurn() {
     const text = draft.trim();
     const seconds = Number(taskTimeout);
-    if (!text || !agentAvailable || busy || voiceBusy || dictation || !validTimeout(seconds)) return;
+    if (!text || !agentAvailable || busy || voiceBusy || speech.busy || dictation || !validTimeout(seconds)) return;
     agent.setError(null);
     setError(null);
     if (!begin("creating")) return;
@@ -966,7 +973,7 @@ export default function App() {
   }
 
   async function modelOperation(kind: ModelAction, work: () => Promise<void>) {
-    if (busy) return false;
+    if (busy || speech.busy) return false;
     setModelAction(kind);
     setModelError(null);
     setModelNotice(null);
@@ -1217,10 +1224,11 @@ export default function App() {
     }
   }
 
-  function openModal(next: Modal | "models", category?: SettingsCategory) {
+  function openModal(next: Modal | "models", category?: SettingsCategory, speechSettings = false) {
     setModelError(null);
     setModelNotice(null);
     setEditError(null);
+    setInitialSpeechSettings(speechSettings);
     if (next === "models" || next === "settings") {
       const target = next === "models" ? "models" : category ?? settingsCategory;
       if (target === "models") prepareModels();
@@ -1285,7 +1293,8 @@ export default function App() {
       : knowledge.modelAction === "unloading" ? "Unloading the semantic search model…" : null;
   const lockReason = generating ? "Wait for the current answer to finish"
     : agentBusy ? "Wait for the Agent turn to finish"
-      : modelAction || phase === "loading" ? "Wait for the chat model to finish loading" : null;
+      : modelAction || phase === "loading" ? "Wait for the chat model to finish loading"
+        : speech.busy ? "Stop playback or wait for it to finish" : null;
   const knowledgeContext = useMemo<KnowledgeContext>(() => {
     const names = new Map(knowledge.documents.map((document) => [document.id, document.name]));
     return {
@@ -1298,7 +1307,7 @@ export default function App() {
   }, [knowledge.sourceRevision, knowledge.documents, liveCoverage, researchStages, attachments]);
 
   const dictateBlocked = dictation && (mode === "agent" || remoteSelected || research.enabled);
-  const canSend = !busy && !voiceBusy && !dictateBlocked && !!draft.trim() && (mode === "agent"
+  const canSend = !busy && !voiceBusy && !speech.busy && !dictateBlocked && !!draft.trim() && (mode === "agent"
     ? agentAvailable && validTimeout(Number(taskTimeout))
     : !!snapshot && !reviewRegeneration && !Number.isNaN(parsedOverride) && !attachmentProblem && (research.enabled
       ? researchReady
@@ -1313,6 +1322,7 @@ export default function App() {
         ? (agent.activeApproval ? "Waiting for your approval. Approve, deny or cancel above." : "Agent is working. You can cancel at any time.")
         : `An Agent turn is running in “${shorten(activeTitle ?? "another conversation", 40)}”.`)
         : modelAction ? statusText
+          : speech.busy ? "Read aloud is active."
           : leaseText ? leaseText
           : attachmentProblem ? attachmentProblem
           : mode === "chat" && research.enabled ? ""
@@ -1480,7 +1490,7 @@ export default function App() {
                 ) : conversation && conversation.turns.length === 0 && !pendingAgent && pendingChat?.conversationId !== conversation.id ? emptyState
                   : conversation && (
                     <ConversationView conversation={conversation} loadedAt={loadedAt} agent={agent}
-                      busy={busy || !modelReady} generating={generating} contextLength={contextLength}
+                      busy={busy || speech.busy || !modelReady} generating={generating} contextLength={contextLength}
                       pendingAgentPrompt={pendingAgent?.conversationId === conversation.id ? pendingAgent.prompt : null}
                       chatActions={{
                         onRegenerate: (regenerate) => void generate("regenerate", regenerate),
@@ -1488,6 +1498,11 @@ export default function App() {
                         onOpenLimits: () => openModal("models"),
                       }}
                       continuation={continuationView} knowledge={knowledgeContext}
+                      speech={platformSpeech ? {
+                        playback: speech,
+                        disabled: busy || voiceBusy || !!modal,
+                        onSettings: () => openModal("models", undefined, true),
+                      } : null}
                       pendingChat={pendingChat?.conversationId === conversation.id ? pendingChat : null}
                       onDetails={(turnId) => { setDrawerTurnId(turnId); setDrawerOpen(true); }} />
                   )}
@@ -1570,7 +1585,7 @@ export default function App() {
             enterToSend={snapshot?.preferences.enterToSend ?? true}
             models={(snapshot?.models ?? []).filter((model) => model.available !== false)} activeModelId={modelReady || phase === "generating" ? snapshot?.activeModelId ?? null : null}
             modelBusy={modelAction === "load" || modelAction === "switch" ? "Loading…" : modelAction === "unload" ? "Unloading…" : null}
-            modelLocked={chatBusy || agentBusy || voiceBusy}
+            modelLocked={chatBusy || agentBusy || voiceBusy || speech.busy}
             onSelectModel={selectModelFromComposer} onManageModels={() => openModal("models")}
             thinkingSupported={supportsThinking} thinking={thinking} onThinkingChange={setThinking}
             savedMaxTokens={activeReference?.settings.maxTokens ?? null}
@@ -1584,7 +1599,7 @@ export default function App() {
             voiceControl={<VoiceInput
               conversationId={view.kind === "conversation" ? view.id : null}
               scope={voiceScope} revision={() => draftRevision.current}
-              disabled={busy || !snapshot || !!modal || !!agent.activeApproval}
+              disabled={busy || speech.busy || !snapshot || !!modal || !!agent.activeApproval}
               onBusy={setVoiceBusy} onModels={() => openModal("models")}
               onTranscript={(token, speech) => {
                 const combined = draft.trim() ? `${draft}
@@ -1670,14 +1685,16 @@ ${speech.text}` : speech.text;
         <SettingsDialog snapshot={snapshot} category={settingsCategory} onCategory={(next) => {
           // Switching categories keeps the library selection and its drafts.
           if (next === "models") prepareModels(false);
+          setInitialSpeechSettings(false);
           setSettingsCategory(next);
         }}
           onSavePreferences={(preferences) => setSnapshot({ ...snapshot, preferences })}
           onClose={() => setModal(null)} modelAction={modelAction}
+          speech={platformSpeech ? speech : null} initialSpeechSettings={initialSpeechSettings}
           models={{
             snapshot, selectedId: selectedModelId, action: modelAction,
             onSelect: (id) => { setSelectedModelId(id); setModelNotice(null); setModelError(null); },
-            operationLocked: chatBusy || agentBusy, error: modelError, notice: modelNotice,
+            operationLocked: chatBusy || agentBusy || voiceBusy || speech.busy, error: modelError, notice: modelNotice,
             onImport: () => void importModel(), onLoad: (reference, settings) => void loadModel(reference, settings),
             onUnload: () => void unloadModel(), onSaveSettings: (reference, settings) => void saveModelSettings(reference, settings),
             recommended, onReload: (reference, settings) => void reloadWithSettings(reference, settings), bundled,

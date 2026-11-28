@@ -53,7 +53,7 @@ fn failed() -> InferenceError {
     )
 }
 
-struct Worker(Child);
+pub(crate) struct Worker(pub(crate) Child);
 
 impl Drop for Worker {
     fn drop(&mut self) {

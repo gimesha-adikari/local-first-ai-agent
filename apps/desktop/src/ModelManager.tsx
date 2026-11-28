@@ -3,9 +3,11 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { formatBytes } from "./agent";
 import type { ModelSettings } from "./chat";
-import { BookIcon, ChatIcon, CubeIcon, MicIcon, Spinner, ThinkIcon, UploadIcon } from "./icons";
+import { BookIcon, ChatIcon, CubeIcon, MicIcon, SpeakerIcon, Spinner, ThinkIcon, UploadIcon } from "./icons";
 import { errorMessage } from "./inference";
+import { SpeechSettings } from "./SpeechPlayback";
 import { Callout, Segmented } from "./ui";
+import type { SpeechPlayback } from "./useSpeechPlayback";
 
 type Purpose = "everyday" | "advanced" | "knowledge" | "speech";
 type Status = "available" | "downloading" | "verifying" | "interrupted" | "failed" | "ready_to_finish"
@@ -44,10 +46,12 @@ type Entry = {
   supported: boolean;
 };
 type Catalog = { entries: Entry[]; availableMemory: number | null; transferActive: boolean };
-type View = "discover" | "installed" | "downloads";
+type View = "discover" | "installed" | "downloads" | "speech";
 const views: { value: View; label: string }[] = [
   { value: "discover", label: "Discover" }, { value: "installed", label: "Installed" }, { value: "downloads", label: "Downloads" },
+  { value: "speech", label: "Speech settings" },
 ];
+const kokoroKey = "kokoro-v1.1-zh-int8";
 
 const purposes = {
   everyday: { label: "Everyday intelligence", Icon: ChatIcon },
@@ -68,7 +72,7 @@ const languages = new Intl.DisplayNames(["en"], { type: "language" });
 
 export function ModelManager({
   children, initialInstalled, operationsBusy, onSelectModel, onImportChat, onImportEmbedding, onUnloadEmbedding,
-  onEmbeddingChanged, embeddingNotice,
+  onEmbeddingChanged, embeddingNotice, speech, initialSpeechSettings,
 }: {
   children: ReactNode;
   initialInstalled: boolean;
@@ -79,8 +83,10 @@ export function ModelManager({
   onUnloadEmbedding: () => Promise<unknown>;
   onEmbeddingChanged: () => Promise<unknown>;
   embeddingNotice: { tone: "neutral" | "accent" | "error" | "warning"; title: string; detail?: string } | null;
+  speech: SpeechPlayback | null;
+  initialSpeechSettings: boolean;
 }) {
-  const [view, setView] = useState<View>(initialInstalled ? "installed" : "discover");
+  const [view, setView] = useState<View>(initialSpeechSettings && speech ? "speech" : initialInstalled ? "installed" : "discover");
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [action, setAction] = useState<string | null>(null);
@@ -134,6 +140,7 @@ export function ModelManager({
   }
 
   const entries = catalog?.entries ?? [];
+  const kokoro = entries.find((entry) => entry.artifact.key === kokoroKey);
   const downloads = entries.filter((entry) => inDownloads(entry) || entry.status === "installed");
   const networkBusy = action !== null || !!catalog?.transferActive;
   const installedEntries = entries.filter((entry) => entry.status === "removal_pending"
@@ -143,7 +150,7 @@ export function ModelManager({
   return (
     <div className="model-manager">
       <div className="model-manager-toolbar">
-        <Segmented label="Model library" options={views.map(({ value, label }) => ({
+        <Segmented label="Model library" options={views.filter(({ value }) => value !== "speech" || speech).map(({ value, label }) => ({
           value, label: value === "downloads" && catalog?.transferActive ? "Downloads •" : label,
         }))} value={view} onChange={setView} />
         <details className="model-import">
@@ -157,13 +164,28 @@ export function ModelManager({
         </details>
       </div>
       {error && <Callout tone="error" title="Model library" role="alert">{error}</Callout>}
-      {view !== "installed" && !catalog && !error && <p className="hint inline-status"><Spinner size={14} />Loading model catalog…</p>}
+      {view !== "installed" && view !== "speech" && !catalog && !error && <p className="hint inline-status"><Spinner size={14} />Loading model catalog…</p>}
+
+      {view === "speech" && speech && (
+        <SpeechSettings speech={speech} modelState={kokoro?.status}
+          disabled={operationsBusy}
+          downloadDisabled={!kokoro || !kokoro.supported || networkBusy && !inDownloads(kokoro)}
+          downloadLabel={kokoro && inDownloads(kokoro) ? "View Kokoro download"
+            : kokoro?.managedFile ? "View Kokoro installation" : "Download Kokoro"}
+          onDownload={() => {
+            if (!kokoro) return;
+            if (inDownloads(kokoro)) setView("downloads");
+            else if (kokoro.managedFile) setView("installed");
+            else void start(kokoro, false);
+          }} />
+      )}
 
       {view === "discover" && catalog && (
         <div className="catalog-grid">
           {entries.map((entry) => {
             const { artifact } = entry;
-            const { label, Icon } = purposes[artifact.purpose];
+            const synthesis = artifact.capabilities.includes("core.synthesize/1");
+            const { label, Icon } = synthesis ? { label: "Speech synthesis", Icon: SpeakerIcon } : purposes[artifact.purpose];
             const detailsId = `artifact-${artifact.key}`;
             return (
               <article className="catalog-card" key={artifact.key} aria-labelledby={detailsId}>
@@ -185,9 +207,10 @@ export function ModelManager({
                       artifact.capabilities.includes("core.agent-decision/1") && "Agent tasks",
                       artifact.capabilities.includes("core.embed/1") && "Semantic search",
                       artifact.capabilities.includes("core.transcribe/1") && "On-device speech recognition",
+                      synthesis && "On-device speech synthesis",
                     ].filter(Boolean).join(", ")}</dd>
                     <dt>Languages</dt><dd>{artifact.languages.map((language) => languages.of(language)).join(", ") || artifact.languageNote || "See model card"}</dd>
-                    <dt>Source</dt><dd>{artifact.source} · Downloaded from Hugging Face and its CDN</dd>
+                    <dt>Source</dt><dd>{artifact.source} · {synthesis ? "GitHub release and its CDN" : "Downloaded from Hugging Face and its CDN"}</dd>
                     <dt>File</dt><dd>{artifact.fileName} · {artifact.bytes.toLocaleString()} bytes</dd>
                     <dt>Revision</dt><dd>{artifact.revision}</dd>
                     <dt>SHA-256</dt><dd>{artifact.sha256}</dd>
@@ -298,6 +321,7 @@ function suitability(entry: Entry, available: number | null): string {
   if (available !== null && available <= entry.artifact.bytes) {
     return `Memory is tight. ${formatBytes(available)} is available now and inference also needs space for context and working memory.`;
   }
+  if (entry.artifact.capabilities.includes("core.synthesize/1")) return "Runs on demand with 2 CPU threads.";
   if (entry.artifact.purpose === "speech") return "Runs on demand with up to 3 CPU threads.";
   if (!entry.recommended) return "CPU embedding model. Semantic indexing uses additional working memory.";
   return `Estimated starting point on this computer · ${entry.recommended.contextLength.toLocaleString()} tokens of context, ${entry.recommended.threads} CPU threads. Longer context needs more memory.`;

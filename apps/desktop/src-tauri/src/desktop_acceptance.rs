@@ -1669,3 +1669,150 @@ fn voice_desktop_fixture() {
         Duration::from_secs(105),
     );
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "uses a disposable PipeWire graph, packaged WebView and explicit Kokoro archive"]
+fn speech_output_desktop_fixture() {
+    use agent_core::chat::{GenerationState, TurnAction};
+    use std::io;
+
+    let profile = isolated_profile();
+    let chat_model = std::env::var_os("AGENT_KOKORO_FIXTURE_CHAT_MODEL").map(PathBuf::from);
+    let real_chat = chat_model.is_some();
+    let microphone_sample = std::env::var_os("AGENT_KOKORO_FIXTURE_MIC_SAMPLE").is_some();
+    let whisper_available = std::env::var_os("AGENT_KOKORO_FIXTURE_WHISPER_MODEL").is_some();
+    run_webview_fixture_with_worker(
+        profile.clone(),
+        include_str!("speech_output_acceptance.js"),
+        "document.documentElement.dataset.speechResult || ''",
+        move |webview| {
+            let desktop = webview.state::<crate::commands::Desktop>();
+            let engine = &desktop.engine;
+            let mut root = engine.database_path().as_os_str().to_owned();
+            root.push(".models");
+            let files = super::model_files::PrivateModelFiles::open(&PathBuf::from(root)).unwrap();
+            let settings = ModelSettings {
+                model: ModelConfig {
+                    context_length: 1024,
+                    threads: 2,
+                },
+                max_tokens: 16,
+                ..ModelSettings::default()
+            };
+            let (chat, conversation_id) = {
+                let mut db = engine.store().lock().unwrap();
+                let stage = |db: &mut storage::SqliteStore,
+                             artifact: engine::manifest::Artifact,
+                             path: std::ffi::OsString,
+                             suffix: &str| {
+                    let mut input = std::fs::File::open(path).unwrap();
+                    let mut staged = files
+                        .open(&format!("{}.partial.{suffix}", artifact.key), true, true)
+                        .unwrap();
+                    io::copy(&mut input, &mut staged).unwrap();
+                    staged.sync_all().unwrap();
+                    db.begin_model_download(artifact.key, artifact.sha256)
+                        .unwrap();
+                    db.set_model_download_phase(artifact.key, "ready", None)
+                        .unwrap();
+                };
+                stage(
+                    &mut db,
+                    engine::manifest::KOKORO,
+                    std::env::var_os("AGENT_KOKORO_FIXTURE_ARCHIVE").unwrap(),
+                    "tar.bz2",
+                );
+                if let Some(path) = std::env::var_os("AGENT_KOKORO_FIXTURE_WHISPER_MODEL") {
+                    stage(&mut db, engine::manifest::WHISPER_BASE, path, "bin");
+                }
+                let chat = db
+                    .remember_model(
+                        chat_model
+                            .as_deref()
+                            .unwrap_or(Path::new("/synthetic/speech-fixture.gguf")),
+                        "Speech fixture chat",
+                        settings,
+                    )
+                    .unwrap();
+                db.set_model_settings(chat.id, settings, false).unwrap();
+                let conversation = db.create().unwrap();
+                for (prompt, answer) in [
+                    (
+                        "First fixture prompt",
+                        "The garden path follows a quiet river. Small birds sing by the bridge. We can walk to the park together on a warm morning.",
+                    ),
+                    (
+                        "Second fixture prompt",
+                        "The blue boat sat quietly beside the bridge. A family crossed the river. They stopped at the park to watch the birds. Later they walked back home and talked about the garden.",
+                    ),
+                    (
+                        "Third fixture prompt",
+                        "A small green bird sat beside the quiet garden wall. We watched it fly away.",
+                    ),
+                ] {
+                    let turn = db
+                        .begin(conversation.id, TurnAction::Send(prompt.into()))
+                        .unwrap();
+                    db.finish(turn.assistant.id, answer, GenerationState::Complete, None)
+                        .unwrap();
+                }
+                db.rename(conversation.id, "Synthetic speech fixture")
+                    .unwrap();
+                (chat, conversation.id)
+            };
+            tauri::async_runtime::block_on(engine.load_model(chat.id, settings)).unwrap();
+            webview.eval(format!(
+                "window.speechFixture = {{ conversationId: {conversation_id}, whisper: {whisper_available}, microphoneSample: {microphone_sample}, realChat: {real_chat} }};"
+            )).unwrap();
+            let window = webview.app_handle().get_webview_window("main").unwrap();
+            thread::spawn(move || {
+                let mut previous = String::new();
+                let deadline = Instant::now() + Duration::from_secs(190);
+                while Instant::now() < deadline {
+                    let command = eval_json(
+                        &window,
+                        "JSON.stringify(document.documentElement.dataset.speechNative || '')",
+                    )
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                    if command != previous {
+                        previous = command.clone();
+                        if command == "focus" {
+                            window.set_focus().unwrap();
+                        } else if command == "disconnect" {
+                            let sink: i32 = std::env::var("AGENT_KOKORO_FIXTURE_SINK_PID")
+                                .unwrap()
+                                .parse()
+                                .unwrap();
+                            // SAFETY: The fixture shell owns and supplied this disposable sink.
+                            assert_eq!(unsafe { libc::kill(sink, libc::SIGTERM) }, 0);
+                        } else if command == "speak"
+                            && let Some(sample) =
+                                std::env::var_os("AGENT_KOKORO_FIXTURE_MIC_SAMPLE")
+                        {
+                            let status = std::process::Command::new("pw-play")
+                                .arg("--target=fixture-playback-sink")
+                                .arg(sample)
+                                .status()
+                                .unwrap();
+                            assert!(status.success());
+                            window
+                                .eval("document.documentElement.dataset.speechMicFinished = 'yes'")
+                                .unwrap();
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+            });
+        },
+        move || {
+            if real_chat {
+                InferenceWorker::spawn(inference::LlamaProvider::default)
+            } else {
+                InferenceWorker::spawn(|| Fixture)
+            }
+        },
+        Duration::from_secs(175),
+    );
+}

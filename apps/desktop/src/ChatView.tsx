@@ -10,8 +10,10 @@ import { AttachmentSources } from "./AttachmentSources";
 import { researchUsageLabel, stageLabel, type ResearchStage } from "./research";
 import { WebSourceList, useResearchView } from "./WebSources";
 import { modelLabel } from "./models";
+import { ReadAloud } from "./SpeechPlayback";
 import { Callout, IconButton } from "./ui";
 import type { UnifiedTurn } from "./unified";
+import type { SpeechPlayback } from "./useSpeechPlayback";
 
 export type RegenerateRequest = { maxTokens?: number };
 
@@ -38,6 +40,12 @@ export type ChatActions = {
   onOpenLimits: () => void;
 };
 
+export type ChatSpeech = {
+  playback: SpeechPlayback;
+  disabled: boolean;
+  onSettings: () => void;
+};
+
 /** Library state that source references and coverage notes depend on. */
 export type KnowledgeContext = {
   /** Changes when retained source text can change. */
@@ -52,7 +60,7 @@ export type KnowledgeContext = {
 };
 
 function AssistantMessage({
-  message, latest, busy, contextLength, actions, continuation, modelName = null, knowledge,
+  message, latest, busy, contextLength, actions, continuation, modelName = null, knowledge, conversationId, speech,
 }: {
   knowledge: KnowledgeContext;
   modelName?: string | null;
@@ -62,6 +70,8 @@ function AssistantMessage({
   contextLength: number | null;
   actions: ChatActions;
   continuation: ContinuationStatus | null;
+  conversationId: number;
+  speech: ChatSpeech | null;
 }) {
   const { onRegenerate, onOpenLimits, onContinue } = actions;
   const streaming = message.state === "streaming";
@@ -168,6 +178,10 @@ function AssistantMessage({
       {!streaming && (
         <div className="message-actions">
           {message.content && <CopyButton text={answer || message.content} label="Copy response" />}
+          {speech && message.state === "complete" && answer.trim() && (
+            <ReadAloud target={{ conversationId, messageId: message.id }} speech={speech.playback}
+              disabled={speech.disabled} onSettings={speech.onSettings} />
+          )}
           {latest && (
             <IconButton label={contextual ? "Regenerate with current knowledge settings" : "Regenerate response"} disabled={busy}
               onClick={() => onRegenerate({})}>
@@ -203,7 +217,7 @@ const attemptLabel: Record<Message["state"], string> = {
 
 /** One saved Chat turn: the user message and its assistant attempts. */
 export function ChatTurnView({
-  turn, latest, busy, contextLength, actions, continuation, knowledge,
+  turn, latest, busy, contextLength, actions, continuation, knowledge, conversationId, speech,
 }: {
   knowledge: KnowledgeContext;
   turn: UnifiedTurn;
@@ -212,6 +226,8 @@ export function ChatTurnView({
   contextLength: number | null;
   actions: ChatActions;
   continuation: ContinuationStatus | null;
+  conversationId: number;
+  speech: ChatSpeech | null;
 }) {
   const attempts = turn.assistants;
   return (
@@ -231,7 +247,8 @@ export function ChatTurnView({
         const last = index === attempts.length - 1;
         const body = (
           <AssistantMessage message={attempt.message} modelName={attempt.modelName} latest={latest && last} busy={busy}
-            contextLength={contextLength} actions={actions} continuation={continuation} knowledge={knowledge} />
+            contextLength={contextLength} actions={actions} continuation={continuation} knowledge={knowledge}
+            conversationId={conversationId} speech={speech} />
         );
         if (last) return <div key={attempt.message.id}>{body}</div>;
         return (
