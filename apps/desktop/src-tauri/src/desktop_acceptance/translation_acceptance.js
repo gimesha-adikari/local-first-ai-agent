@@ -105,6 +105,7 @@ void (async () => {
       assert(first.querySelector("p[lang=en]")?.textContent.includes("window"), "Translation did not retain the original segment");
       assert(first.querySelector("p[lang=es]")?.textContent.toLowerCase().includes("ventana"), "Expected Spanish target text");
       metrics.first = await native("caption-stats");
+      await click("Settings");
       await select("Display", "translated");
       await waitFor(() => !first.querySelector("p[lang=en]"), "Original text is still visible");
       await select("Display", "original");

@@ -2003,6 +2003,45 @@ fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String, script: &str)
             "route" => caption_fixture_route()
                 .unwrap_or_else(|| json!({"error":"No linked PipeWire capture route"})),
             "stats" => desk.fixture_stats(),
+            "side-by-side" => {
+                if mode == "x11-focus" {
+                    pane.set_position(tauri::PhysicalPosition::new(80, 100))
+                        .unwrap();
+                }
+                pane.set_focus().unwrap();
+                json!({})
+            }
+            "overlap-peer" => {
+                pane.set_size(tauri::PhysicalSize::new(475, 390)).unwrap();
+                pane.set_position(tauri::PhysicalPosition::new(550, 110))
+                    .unwrap();
+                json!({})
+            }
+            "focus-peer" | "focus-caption" | "peer-state" => {
+                let fixture = PathBuf::from(std::env::var_os("AGENT_CAPTION_FIXTURE_DIR").unwrap());
+                let probe = std::process::Command::new("/usr/bin/python3")
+                    .arg(fixture.join("window_peer.py"))
+                    .arg(action)
+                    .output()
+                    .unwrap();
+                serde_json::from_slice(&probe.stdout)
+                    .unwrap_or_else(|_| json!({ "error": String::from_utf8_lossy(&probe.stderr) }))
+            }
+            "minimize" => {
+                pane.minimize().unwrap();
+                json!({})
+            }
+            "minimized" => json!({"minimized": pane.is_minimized().unwrap()}),
+            "hide" => {
+                pane.hide().unwrap();
+                json!({})
+            }
+            "show" => {
+                pane.unminimize().unwrap();
+                pane.show().unwrap();
+                pane.set_focus().unwrap();
+                json!({})
+            }
             "quiet" => {
                 let graph = caption_fixture_graph();
                 if graph.as_array().unwrap().iter().any(|node| {

@@ -10,7 +10,7 @@ import {
 type Source = "microphone" | "system_audio";
 type Phase = "starting" | "listening" | "pausing" | "paused" | "stopping" | "stopped";
 type Device = { id: string; name: string; kind: Source };
-type Setup = { graph: number; devices: Device[]; modelAvailable: boolean; canPin: boolean };
+type Setup = { graph: number; devices: Device[]; modelAvailable: boolean; canBackground: boolean; canPin: boolean };
 type Segment = { id: number; startMs: number; text: string; language: string; finalized: boolean };
 type Receipt = {
   sourceName: string | null; durationMs: number; capturedMs: number; processedMs: number;
@@ -57,6 +57,7 @@ export default function LiveCaptions() {
   const [segments, setSegments] = useState<Segment[]>([]);
   const [pending, setPending] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const translationOffers = useTranslationOffers();
   const [selection, setSelection] = useState<TranslationSelection | null>(null);
   const [changingTranslation, setChangingTranslation] = useState(false);
@@ -156,6 +157,7 @@ export default function LiveCaptions() {
       const started = await invoke<number>("captions_start", {
         request: { graph: setup.graph, kind, device, language: language || null, translation: selection },
       });
+      setSettingsOpen(false);
       ++generation.current;
       epoch.current = 1;
       cursor.current = 0;
@@ -180,6 +182,7 @@ export default function LiveCaptions() {
       ++generation.current;
       epoch.current = await invoke<number>("captions_control", { id, control: action });
       ++generation.current;
+      if (action === "resume") setSettingsOpen(false);
     } catch (error) {
       setProblem(errorMessage(error));
     } finally {
@@ -223,18 +226,25 @@ export default function LiveCaptions() {
   }
 
   const status = phase ? labels[phase] : pending === "start" ? labels.starting : "Ready";
-  const setupFields = !active;
-  return <main className="caption-window">
+  // Keep listening settings inside the WebView. GTK opens single-row selects
+  // in separate native popup windows that can cover the caption surface.
+  const settingsRows = active ? 3 : undefined;
+  const translationToggle = <button type="button" className="caption-button" aria-pressed={selection !== null}
+    disabled={changingTranslation || !!pending || (!selection && !translationOffers.offers.some((offer) => choice(offer)))}
+    onClick={() => void selectTranslation(selection ? null : translationOffers.offers.map(choice).find(Boolean) ?? null)}>
+    Translate captions
+  </button>;
+  return <main className="caption-window live-captions-window" data-active={active}>
     <header className="caption-header">
       <div>
-        <p className="caption-provider">Whisper Base Multilingual · On device</p>
+        {!active && <p className="caption-provider">Whisper Base Multilingual · On device</p>}
         <h1>Live captions</h1>
       </div>
       {setup?.canPin && <button type="button" className="caption-button" aria-pressed={pinned}
         onClick={() => void pin()}>Keep above</button>}
     </header>
 
-    {setupFields && <section className="caption-setup" aria-label="Caption settings">
+    {!active && <section className="caption-setup" aria-label="Caption settings">
       <div className="caption-selects">
         <label>Source type<select value={kind} onChange={(event) => {
           setKind(event.currentTarget.value as Source); setDevice("");
@@ -276,32 +286,35 @@ export default function LiveCaptions() {
 
     <section className="caption-translation" aria-label="Caption translation">
       <div className="caption-translation-heading">
-        <button type="button" className="caption-button" aria-pressed={selection !== null}
-          disabled={changingTranslation || !!pending || (!selection && !translationOffers.offers.some((offer) => choice(offer)))}
-          onClick={() => void selectTranslation(selection ? null : translationOffers.offers.map(choice).find(Boolean) ?? null)}>
-          Translate captions
-        </button>
+        {active && <button type="button" className="caption-button" aria-expanded={settingsOpen}
+          aria-controls="caption-translation-settings" onClick={() => setSettingsOpen(!settingsOpen)}>
+          Settings
+        </button>}
+        {!active && translationToggle}
         {selection && <span role="status">On device · {!sourceEligible ? "Unsupported direction"
           : statusTranslation?.delayed ? "Translation delayed"
           : statusTranslation?.activeId ? "Translating…" : "Translation on"}</span>}
       </div>
-      {selection && <div className="caption-selects caption-translation-fields">
-        <TranslationProvider offers={translationOffers.offers.filter((offer) => choice(offer))}
-          modelId={selection.modelId} disabled={changingTranslation || !!pending}
-          onChange={(id) => void selectTranslation(choice(translationOffers.offers.find((offer) => offer.modelId === id)))} />
-        <label>Translate to<select value={selection.targetLanguage} disabled={changingTranslation || !!pending}
-          onChange={(event) => void selectTranslation({ ...selection, targetLanguage: event.currentTarget.value })}>
-          <LanguageOptions languages={selectedOffer?.languages ?? []} exclude={language} />
-        </select></label>
-        <label>Display<select value={display} onChange={(event) => setDisplay(event.currentTarget.value as Display)}>
-          <option value="original">Original only</option><option value="translated">Translated only</option>
-          <option value="bilingual">Bilingual</option>
-        </select></label>
-      </div>}
-      {translationOffers.problem && <p className="hint" role="alert">{translationOffers.problem}</p>}
-      {!translationOffers.loading && !translationOffers.offers.length && <p className="hint">Install or import LFM2.5 or Qwen3.5 in Models to translate captions.</p>}
-      {translationOffers.offers.length > 0 && (!sourceEligible || !translationOffers.offers.some((offer) => choice(offer)))
-        && <p className="hint">The selected spoken language has no compatible translation direction.</p>}
+      <div className="caption-translation-settings" id="caption-translation-settings" hidden={active && !settingsOpen}>
+        {active && translationToggle}
+        {selection && <div className="caption-selects caption-translation-fields">
+          <TranslationProvider offers={translationOffers.offers.filter((offer) => choice(offer))}
+            modelId={selection.modelId} disabled={changingTranslation || !!pending} size={settingsRows}
+            onChange={(id) => void selectTranslation(choice(translationOffers.offers.find((offer) => offer.modelId === id)))} />
+          <label>Translate to<select value={selection.targetLanguage} disabled={changingTranslation || !!pending} size={settingsRows}
+            onChange={(event) => void selectTranslation({ ...selection, targetLanguage: event.currentTarget.value })}>
+            <LanguageOptions languages={selectedOffer?.languages ?? []} exclude={language} />
+          </select></label>
+          <label>Display<select value={display} size={settingsRows} onChange={(event) => setDisplay(event.currentTarget.value as Display)}>
+            <option value="original">Original only</option><option value="translated">Translated only</option>
+            <option value="bilingual">Bilingual</option>
+          </select></label>
+        </div>}
+        {translationOffers.problem && <p className="hint" role="alert">{translationOffers.problem}</p>}
+        {!translationOffers.loading && !translationOffers.offers.length && <p className="hint">Install or import LFM2.5 or Qwen3.5 in Models to translate captions.</p>}
+        {translationOffers.offers.length > 0 && (!sourceEligible || !translationOffers.offers.some((offer) => choice(offer)))
+          && <p className="hint">The selected spoken language has no compatible translation direction.</p>}
+      </div>
       {selection && !changingTranslation && statusTranslation?.lastError && <p className="error-text caption-notice" role="alert">
         {statusTranslation.lastError.message}
       </p>}
@@ -356,7 +369,8 @@ export default function LiveCaptions() {
         <p>{clock(view.receipt.durationMs)} elapsed · {clock(view.receipt.capturedMs)} captured · {clock(view.receipt.processedMs)} processed</p>
         <p>{view.receipt.interruptions} interruptions · {(view.receipt.discardedMs / 1000).toFixed(1)} seconds discarded</p>
         <p>{phase === "stopped" ? "Captions clear after two minutes or when closed." : "Captions are temporary. Session limit 30 minutes."}</p>
-      </details> : <p>{setup?.canPin ? "Keep this window visible while listening." : "Keep this window focused while listening."}</p>}
+      </details> : setup && <p>{setup.canBackground ? "Keep this window visible while listening."
+        : "This desktop can verify the listening indicator while this window has focus."}</p>}
     </footer>
   </main>;
 }

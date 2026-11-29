@@ -50,7 +50,7 @@ void (async () => {
     await click("Start");
     await status("listening");
     check(document.querySelector(".caption-marked")?.textContent.includes("Listening"), "Missing listening indicator");
-    await native("route");
+    return native("route");
   }
   async function stop() {
     await click("Stop");
@@ -59,6 +59,7 @@ void (async () => {
   }
 
   const mode = window.__captionFixtureMode;
+  const focusModes = ["x11-focus", "wayland-focus"];
   try {
     if (main) {
       const denied = await invoke("captions_update", { id: 1, epoch: 1, after: 0, indicator: true }).then(() => false, () => true);
@@ -67,7 +68,7 @@ void (async () => {
       await waitFor(async () => (await invoke("voice_setup")).modelAvailable, "Whisper setup did not finish");
       check((await invoke("bootstrap")).activeModelId, "Chat model was not loaded");
       await click("Live captions");
-      if (mode === "lifecycle") {
+      if (mode === "lifecycle" || focusModes.includes(mode)) {
         await waitFor(() => data.captionClosed === "yes", "Native close did not clean up captions", 172000);
         await click("Live captions");
         await waitFor(() => data.captionReopened === "yes", "Caption window did not reopen cleanly");
@@ -79,6 +80,147 @@ void (async () => {
     if (mode === "reopened") {
       check(phase() === "ready" && !text(), "A closed session resumed or its transcript was retained");
       await native("reopened");
+      return;
+    }
+    if (focusModes.includes(mode)) {
+      await native("side-by-side");
+      await source("microphone", "FixtureMicA", "en");
+      if (mode === "wayland-focus") {
+        check(!button("Keep above"), "An ordinary Wayland window offered unsupported pinning");
+        async function focusCaption() {
+          await native("focus-caption");
+          await waitFor(async () => (await native("peer-state")).captionFocused, "Sway did not focus Live captions");
+        }
+        await focusCaption();
+        await start();
+        await native("mic-speech");
+        await waitFor(provisional, "No partial caption before Wayland focus transfer");
+        await native("focus-peer");
+        const peer = await waitFor(async () => {
+          const state = await native("peer-state");
+          return state.focused && state;
+        }, "Sway did not focus the independent Wayland client");
+        check(peer.captionVisible, "Sway did not keep the floating caption window mapped");
+        await status("stopped");
+        check(/cannot verify.*unfocused/.test(alert()), "Wayland fallback reason was missing");
+        const stopped = await native("quiet");
+        check(stopped.receipt.captureStopMs <= 250, "Wayland focus fallback exceeded its capture bound");
+        steps.push({ waylandPeer: peer, fallback: alert(), captureStopMs: stopped.receipt.captureStopMs });
+        await focusCaption();
+        await start();
+        await native("hide");
+        await status("stopped");
+        await native("quiet");
+        steps.push({ hidden: true });
+        await native("show");
+        await focusCaption();
+        await start();
+        await native(`close=${JSON.stringify(steps)}`);
+        return;
+      }
+
+      await click("Translate captions");
+      async function listenWithPeer(pinned, typedBefore) {
+        const route = await start();
+        check(pinned ? route.target === "fixture-sink-B" && route.monitor : route.target === "fixture-mic-A" && !route.monitor,
+          "The X11 fixture used the wrong audio route");
+        check(button("Settings")?.getAttribute("aria-expanded") === "false", "Active settings started expanded");
+        check(!button("Translate captions"), "Translation configuration still occupies the listening view");
+        if (pinned) {
+          await click("Settings");
+          await click("Translate captions");
+          await waitFor(() => document.querySelector(".caption-translation-fields label:nth-child(2) select")?.value === "en",
+            "English translation target was unavailable");
+          await click("Settings");
+        }
+        const since = performance.now();
+        await native(pinned ? "system-speech" : "mic-speech");
+        await sleep(280);
+        await native("focus-peer");
+        const peer = await waitFor(async () => {
+          const state = await native("peer-state");
+          return state.focused && state.typed.length > typedBefore && state;
+        }, "The independent X11 app did not receive the click and keystroke");
+        check(peer.abovePeer === pinned, "The X11 stacking order did not reflect the pin setting");
+        const first = await waitFor(provisional, "No progressive caption while another app had focus");
+        const firstText = first.textContent;
+        const firstPartialMs = Math.round(performance.now() - since);
+        check(!text() && !document.querySelector(".caption-translated"), "Translation consumed a provisional caption");
+        let revisionMs = null;
+        if (!pinned) {
+          await waitFor(() => provisional() === first && first.textContent !== firstText, "No in-place progressive update");
+          revisionMs = Math.round(performance.now() - since) - firstPartialMs;
+        }
+        const original = pinned ? /buenos|gracias/i : /glass of water/i;
+        await waitFor(() => original.test(text()), "No finalized caption while another app had focus");
+        const translated = await waitFor(() => document.querySelector(".caption-translated"), "No finalized translation", 20000);
+        const expected = pinned ? /hello|good|thanks|thank you/i : /ventana|agua/i;
+        check(translated.lang === (pinned ? "en" : "es") && expected.test(translated.textContent), "Expected a translation of the selected sample");
+        const after = await native("peer-state");
+        check(phase() === "listening" && after.focused && after.typed === peer.typed, "A caption or translation update stole focus");
+        check(translated.closest("[data-caption-id]"), "Final translation lost its segment association");
+        steps.push({ pinned, route, firstPartialMs, revisionMs, firstText, translated: translated.textContent, peer: after });
+        return after.typed.length;
+      }
+      const typed = await listenWithPeer(false, 0);
+      await native("side-by-side");
+      await click("Settings");
+      const display = document.querySelector(".caption-translation-fields label:last-child select");
+      check(display.getClientRects().length && display.value === "bilingual", "Display controls did not expand");
+      check([...document.querySelectorAll(".caption-translation-fields select")].every((field) => field.size > 1),
+        "Active settings could open a native popup over the caption window");
+      select(display, "original");
+      await waitFor(() => /glass of water/i.test(text()) && !document.querySelector(".caption-translated"), "Original-only mode broke");
+      select(display, "translated");
+      await waitFor(() => document.querySelector(".caption-translated") && !/glass of water/i.test(text()), "Translated-only mode broke");
+      select(display, "bilingual");
+      await waitFor(() => document.querySelector(".caption-translated") && /glass of water/i.test(text()), "Bilingual mode broke");
+      await click("Pause");
+      await status("paused");
+      const paused = await native("quiet");
+      check(paused.receipt.captureStopMs <= 250, "Pause did not stop capture promptly");
+      await click("Resume");
+      await status("listening");
+      await native("route");
+      const stopped = await stop();
+      check(stopped.receipt.captureStopMs <= 250, "Stop did not revoke capture promptly");
+      steps.push({ displayModes: true, pauseMs: paused.receipt.captureStopMs, stopMs: stopped.receipt.captureStopMs });
+
+      await click("Translate captions");
+      await waitFor(() => button("Translate captions")?.getAttribute("aria-pressed") === "false", "Translation remained enabled");
+      await source("system_audio", "FixtureSinkB", "es");
+      await click("Keep above");
+      await waitFor(() => button("Keep above")?.getAttribute("aria-pressed") === "true", "Window manager did not confirm pinning");
+      await native("overlap-peer");
+      await listenWithPeer(true, typed);
+      await native("minimize");
+      await waitFor(async () => (await native("minimized")).minimized, "X11 window did not minimize");
+      await status("stopped");
+      const minimized = await native("quiet");
+      check(/indicator/i.test(alert()) && minimized.receipt.captureStopMs <= 250, "Minimization did not revoke capture promptly");
+      await native("show");
+      await native("side-by-side");
+      await click("Keep above");
+      await waitFor(() => button("Keep above")?.getAttribute("aria-pressed") === "false", "Unpinning was not acknowledged");
+      await start();
+      await native("overlap-peer");
+      await native("focus-peer");
+      await status("stopped");
+      const covered = await native("quiet");
+      check(/indicator/i.test(alert()) && covered.receipt.captureStopMs <= 250, "A covered window did not revoke capture promptly");
+      await native("side-by-side");
+      await start();
+      const indicator = document.querySelector(".caption-marked");
+      indicator.style.visibility = "hidden";
+      await status("stopped");
+      const missing = await native("quiet");
+      check(/indicator/i.test(alert()) && missing.receipt.captureStopMs <= 250, "Indicator hiding did not revoke capture promptly");
+      indicator.style.removeProperty("visibility");
+      steps.push({ minimizeMs: minimized.receipt.captureStopMs, coveredMs: covered.receipt.captureStopMs, indicatorMs: missing.receipt.captureStopMs });
+      await start();
+      await native("system-speech");
+      await waitFor(provisional, "No active draft before closing X11 captions");
+      await native(`close=${JSON.stringify(steps)}`);
       return;
     }
     if (mode === "overload") {

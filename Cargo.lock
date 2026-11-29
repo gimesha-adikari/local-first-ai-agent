@@ -2356,6 +2356,7 @@ dependencies = [
  "agent-core",
  "agent-tools",
  "engine",
+ "gdkx11",
  "gtk",
  "inference",
  "libc",
@@ -2370,6 +2371,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "x11",
  "zeroize",
 ]
 

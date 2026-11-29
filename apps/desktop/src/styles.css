@@ -1455,6 +1455,10 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
 .caption-footer summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .caption-translation { display: grid; gap: 6px; }
+.live-captions-window[data-active="true"] { gap: 8px; }
+.live-captions-window[data-active="true"] .caption-header h1 { font-size: 24px; }
+.caption-translation-settings:not([hidden]) { display: grid; gap: 6px; justify-items: start; }
+.caption-translation-settings .caption-translation-fields { width: 100%; }
 .caption-translation-heading, .interpreter-footer {
   display: flex;
   align-items: center;

@@ -24,6 +24,7 @@ use tauri::{Manager, State, WebviewWindow};
 use super::{
     LABEL, error,
     translation::{self, CaptionTranslations},
+    x11,
 };
 use crate::{
     caption_windows::{Window, Windows, ms},
@@ -49,8 +50,8 @@ struct Desk {
     fixture_translation_delay_ms: AtomicU64,
     sequence: AtomicU64,
     x11: AtomicBool,
+    can_pin: AtomicBool,
     unobscured: AtomicBool,
-    above: AtomicBool,
 }
 
 pub(super) struct Session {
@@ -206,6 +207,7 @@ pub(crate) struct Setup {
     graph: u32,
     devices: Vec<Device>,
     model_available: bool,
+    can_background: bool,
     can_pin: bool,
 }
 
@@ -309,24 +311,23 @@ impl CaptionsDesk {
         }
     }
 
-    fn pinned_visible(&self) -> bool {
-        self.0.x11.load(Ordering::Acquire)
-            && self.0.above.load(Ordering::Acquire)
-            && self.0.unobscured.load(Ordering::Acquire)
-    }
-
     fn can_observe(&self, window: &WebviewWindow) -> bool {
-        window.is_visible().unwrap_or(false)
-            && !window.is_minimized().unwrap_or(true)
-            && (!self.0.x11.load(Ordering::Acquire) || self.0.unobscured.load(Ordering::Acquire))
-            && (window.is_focused().unwrap_or(false) || self.pinned_visible())
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+            return false;
+        }
+        if self.0.x11.load(Ordering::Acquire) {
+            return self.0.unobscured.load(Ordering::Acquire)
+                && window.gtk_window().is_ok_and(|gtk| x11::uncovered(&gtk));
+        }
+        // Ordinary Wayland surfaces have no compositor visibility report.
+        window.is_focused().unwrap_or(false)
     }
 
-    pub(crate) fn lose_indicator(&self) {
+    fn lose_indicator(&self, reason: InferenceError) {
         if let Ok(mut current) = self.lock()
             && let Some(session) = current.as_mut().filter(|session| session.phase.observing())
         {
-            session.end(indicator_lost().message);
+            session.end(reason.message);
         }
     }
 
@@ -383,14 +384,14 @@ pub(crate) fn observe_window(window: &WebviewWindow) -> tauri::Result<()> {
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
         && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland");
     desk.0.x11.store(x11, Ordering::Release);
+    desk.0
+        .can_pin
+        .store(x11 && x11::supports_pin(&gtk_window), Ordering::Release);
     desk.0.unobscured.store(false, Ordering::Release);
-    desk.0.above.store(false, Ordering::Release);
     if x11 {
-        gtk_window.add_events(
-            gdk::EventMask::VISIBILITY_NOTIFY_MASK | gdk::EventMask::PROPERTY_CHANGE_MASK,
-        );
+        gtk_window.add_events(gdk::EventMask::VISIBILITY_NOTIFY_MASK);
         let visibility_desk = desk.clone();
-        gtk_window.connect_event(move |window, event| {
+        gtk_window.connect_event(move |_, event| {
             if let Some(event) = event.downcast_ref::<gdk::EventVisibility>() {
                 let visible = event.state() == gdk::VisibilityState::Unobscured;
                 visibility_desk
@@ -398,46 +399,38 @@ pub(crate) fn observe_window(window: &WebviewWindow) -> tauri::Result<()> {
                     .unobscured
                     .store(visible, Ordering::Release);
                 if !visible {
-                    visibility_desk.lose_indicator();
+                    visibility_desk.lose_indicator(indicator_lost());
                 }
-            } else if event
-                .downcast_ref::<gdk::EventProperty>()
-                .is_some_and(|event| event.atom() == gdk::Atom::intern("_NET_WM_STATE"))
-            {
-                let above = x11_above(window);
-                visibility_desk.0.above.store(above, Ordering::Release);
-                if !above && !window.is_active() {
-                    visibility_desk.lose_indicator();
-                }
-            }
-            gtk::glib::Propagation::Proceed
-        });
-        let state_desk = desk.clone();
-        gtk_window.connect_window_state_event(move |window, event| {
-            let state = event.new_window_state();
-            let above = x11_above(window);
-            state_desk.0.above.store(above, Ordering::Release);
-            if state.intersects(gdk::WindowState::ICONIFIED | gdk::WindowState::WITHDRAWN)
-                || (!above && !window.is_active())
-            {
-                state_desk.lose_indicator();
             }
             gtk::glib::Propagation::Proceed
         });
     }
-    let focus_desk = desk.clone();
+    let state_desk = desk.clone();
+    gtk_window.connect_window_state_event(move |_, event| {
+        if event
+            .new_window_state()
+            .intersects(gdk::WindowState::ICONIFIED | gdk::WindowState::WITHDRAWN)
+        {
+            state_desk.lose_indicator(indicator_lost());
+        }
+        gtk::glib::Propagation::Proceed
+    });
+    let event_desk = desk.clone();
     window.on_window_event(move |event| match event {
-        tauri::WindowEvent::Focused(false) if !focus_desk.pinned_visible() => {
-            focus_desk.lose_indicator()
+        tauri::WindowEvent::Focused(false) if !x11 => {
+            event_desk.lose_indicator(error(
+                ErrorCode::PolicyDenied,
+                "Listening ended because this desktop cannot verify the caption indicator when the window is unfocused.",
+            ));
         }
         tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
-            focus_desk.close()
+            event_desk.close()
         }
         _ => {}
     });
     gtk_window.connect_unmap(move |_| {
         desk.0.unobscured.store(false, Ordering::Release);
-        desk.lose_indicator();
+        desk.lose_indicator(indicator_lost());
     });
     Ok(())
 }
@@ -467,7 +460,7 @@ pub(crate) async fn captions_setup(
 ) -> Result<Setup> {
     ensure_window(&window)?;
     speech_process::executable()?;
-    let can_pin = window.state::<CaptionsDesk>().0.x11.load(Ordering::Acquire);
+    let desk = window.state::<CaptionsDesk>();
     let model_available = desktop.engine.speech_model_installed()?;
     let (graph, devices) = tauri::async_runtime::spawn_blocking(audio::inputs)
         .await
@@ -477,7 +470,8 @@ pub(crate) async fn captions_setup(
         graph,
         devices,
         model_available,
-        can_pin,
+        can_background: desk.0.x11.load(Ordering::Acquire),
+        can_pin: desk.0.can_pin.load(Ordering::Acquire),
     })
 }
 
@@ -485,7 +479,7 @@ pub(crate) async fn captions_setup(
 pub(crate) async fn captions_pin(window: WebviewWindow, pinned: bool) -> Result<bool> {
     ensure_window(&window)?;
     let desk = window.state::<CaptionsDesk>();
-    if !desk.0.x11.load(Ordering::Acquire) {
+    if !desk.0.can_pin.load(Ordering::Acquire) {
         return Err(error(
             ErrorCode::UnsupportedCapability,
             "This display uses an ordinary caption window.",
@@ -508,7 +502,6 @@ pub(crate) async fn captions_pin(window: WebviewWindow, pinned: bool) -> Result<
             })
             .map_err(|_| failed())?;
         let above = receive.await.map_err(|_| failed())?;
-        desk.0.above.store(above, Ordering::Release);
         if above == pinned {
             return Ok(pinned);
         }

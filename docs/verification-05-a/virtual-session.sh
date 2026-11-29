@@ -12,8 +12,38 @@ cleanup() {
 }
 trap cleanup EXIT
 printf %s fixture-keyring | gnome-keyring-daemon --unlock --components=secrets
-xfwm4 --replace >"$profile/xfwm.log" 2>&1 &
-children+=("$!")
+if [[ ${AGENT_CAPTION_FIXTURE_MODE:-} == wayland-focus ]]; then
+    export WLR_BACKENDS=x11 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+    cat >"$profile/sway.conf" <<'CONFIG'
+xwayland disable
+output * resolution 1280x860
+focus_follows_mouse no
+focus_on_window_activation focus
+for_window [title="^Live captions$"] floating enable, move position 80 100, focus
+for_window [title="^Caption focus peer$"] floating enable, move position 750 100
+CONFIG
+    sway -c "$profile/sway.conf" >"$profile/sway.log" 2>&1 &
+    children+=("$!")
+    for _ in {1..100}; do
+        sockets=("$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+        [[ -S "$XDG_RUNTIME_DIR/wayland-1" && -S "${sockets[0]}" ]] && break
+        sleep 0.03
+    done
+    export WAYLAND_DISPLAY=wayland-1 SWAYSOCK="${sockets[0]}"
+    unset DISPLAY
+    wayland-info >"$profile/wayland-info.log"
+else
+    wm_args=(--replace)
+    if [[ ${AGENT_CAPTION_FIXTURE_MODE:-} == x11-focus ]]; then wm_args+=(--compositor=on); fi
+    xfwm4 "${wm_args[@]}" >"$profile/xfwm.log" 2>&1 &
+    children+=("$!")
+fi
+case ${AGENT_CAPTION_FIXTURE_MODE:-} in
+    x11-focus|wayland-focus)
+        /usr/bin/python3 "$AGENT_CAPTION_FIXTURE_DIR/window_peer.py" serve >"$profile/peer.log" 2>&1 &
+        children+=("$!")
+        ;;
+esac
 pipewire >"$profile/pipewire.log" 2>&1 &
 children+=("$!")
 for _ in {1..100}; do

@@ -43,14 +43,15 @@ export function useTranslationOffers() {
   return { offers, problem, loading, refresh };
 }
 
-export function TranslationProvider({ offers, modelId, disabled, onChange }: {
+export function TranslationProvider({ offers, modelId, disabled, size, onChange }: {
   offers: TranslationOffer[];
   modelId: number | null;
   disabled?: boolean;
+  size?: number;
   onChange: (id: number) => void;
 }) {
   return <label>Translation provider
-    <select value={modelId ?? ""} disabled={disabled || offers.length === 0}
+    <select value={modelId ?? ""} disabled={disabled || offers.length === 0} size={size}
       onChange={(event) => onChange(Number(event.currentTarget.value))}>
       {!modelId && <option value="" disabled>{offers.length ? "Select a local model" : "No eligible local model"}</option>}
       {offers.map((offer) => <option key={offer.modelId} value={offer.modelId}>{offer.name}</option>)}

@@ -8,6 +8,9 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const LABEL: &str = "captions";
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod x11;
+
 fn error(code: ErrorCode, message: &str) -> InferenceError {
     InferenceError::new(code, message)
 }
