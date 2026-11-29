@@ -10,6 +10,7 @@ if (!root) {
 
 async function start(container: HTMLElement) {
   const query = new URLSearchParams(window.location.search);
+  const interpreter = query.get("interpreter") === "1";
   const captions = query.get("captions") === "1";
   const glance = query.get("glance") === "1";
   // Development-only synthetic IPC for inspecting the UI in an ordinary browser.
@@ -23,7 +24,8 @@ async function start(container: HTMLElement) {
       await installFixtures(query.get("fixture") ?? "default");
     }
   }
-  const { default: Surface } = captions ? await import("./LiveCaptions") : glance ? await import("./Glance") : await import("./App");
+  const { default: Surface } = captions ? await import("./LiveCaptions") : interpreter ? await import("./Interpreter")
+    : glance ? await import("./Glance") : await import("./App");
   createRoot(container).render(
     <StrictMode>
       <Surface />

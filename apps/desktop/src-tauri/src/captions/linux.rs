@@ -11,6 +11,7 @@ use agent_core::{
     audio::{LiveAudioKind, WindowSpeech},
     capability::{Locality, Retention},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
+    translation::{Language, TranslationSelection},
 };
 use engine::{
     Engine,
@@ -20,7 +21,10 @@ use gtk::{gdk, glib::translate::ToGlibPtr, prelude::*};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State, WebviewWindow};
 
-use super::{LABEL, error};
+use super::{
+    LABEL, error,
+    translation::{self, CaptionTranslations},
+};
 use crate::{
     caption_windows::{Window, Windows, ms},
     capture::pipewire::audio::{self, AudioFailure, Device},
@@ -40,21 +44,24 @@ struct Desk {
     current: Mutex<Option<Session>>,
     #[cfg(test)]
     fixture_delay_ms: AtomicU64,
+    #[cfg(test)]
+    fixture_translation_delay_ms: AtomicU64,
     sequence: AtomicU64,
     x11: AtomicBool,
     unobscured: AtomicBool,
     above: AtomicBool,
 }
 
-struct Session {
+pub(super) struct Session {
     id: u64,
     source: CaptionSource,
     language: Option<String>,
     started: Instant,
-    phase: Phase,
+    pub(super) phase: Phase,
     epoch: u32,
     run: Option<Arc<Run>>,
     transcript: Transcript,
+    pub(super) translations: CaptionTranslations,
     receipt: Receipt,
     notice: Option<String>,
     expires: Option<Instant>,
@@ -117,7 +124,7 @@ impl Run {
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase {
+pub(super) enum Phase {
     Starting,
     Listening,
     Pausing,
@@ -127,7 +134,7 @@ enum Phase {
 }
 
 impl Phase {
-    fn observing(self) -> bool {
+    pub(super) fn observing(self) -> bool {
         matches!(self, Self::Starting | Self::Listening)
     }
 }
@@ -200,6 +207,7 @@ pub(crate) struct Start {
     kind: LiveAudioKind,
     device: String,
     language: Option<String>,
+    translation: Option<TranslationSelection>,
 }
 
 #[derive(Serialize)]
@@ -211,9 +219,10 @@ pub(crate) struct Snapshot {
     notice: Option<String>,
     receipt: Receipt,
     retention_ms: Option<u64>,
+    translation: translation::Snapshot,
 }
 
-fn elapsed_ms(duration: Duration) -> u64 {
+pub(super) fn elapsed_ms(duration: Duration) -> u64 {
     duration.as_millis() as u64
 }
 
@@ -282,7 +291,7 @@ impl CaptionsDesk {
         })
     }
 
-    fn update(&self, id: u64, f: impl FnOnce(&mut Session)) {
+    pub(super) fn update(&self, id: u64, f: impl FnOnce(&mut Session)) {
         if let Ok(mut current) = self.lock()
             && let Some(session) = current.as_mut().filter(|session| session.id == id)
         {
@@ -313,16 +322,19 @@ impl CaptionsDesk {
 
     pub(crate) fn close(&self) {
         if let Ok(mut state) = self.lock()
-            && let Some(session) = state.take()
-            && let Some(run) = session.run
+            && let Some(mut session) = state.take()
         {
-            run.cancel();
+            session.translations.cancel();
+            if let Some(run) = session.run {
+                run.cancel();
+            }
         }
     }
 }
 
 impl Session {
     fn end(&mut self, reason: String) {
+        self.translations.cancel();
         self.notice = Some(reason);
         self.receipt.interruptions += 1;
         if let Some(run) = &self.run {
@@ -345,6 +357,7 @@ impl Session {
     }
 
     fn stop(&mut self) {
+        self.translations.cancel();
         self.phase = Phase::Stopped;
         self.receipt.duration_ms = elapsed_ms(self.started.elapsed());
         self.expires = Some(Instant::now() + RETENTION);
@@ -513,6 +526,15 @@ pub(crate) fn captions_start(
     {
         return Err(invalid());
     }
+    let mut translations = CaptionTranslations::default();
+    match validate_translation(
+        &desktop.engine,
+        request.language.as_deref(),
+        request.translation.as_ref(),
+    ) {
+        Ok(()) => translations.configure(request.translation),
+        Err(error) => translations.reject(error),
+    }
     let mut current = desk.lock()?;
     if current
         .as_ref()
@@ -537,6 +559,7 @@ pub(crate) fn captions_start(
         epoch: 1,
         run: Some(Arc::clone(&run)),
         transcript: Transcript::default(),
+        translations,
         receipt: Receipt::new(&source),
         notice: None,
         expires: None,
@@ -577,11 +600,13 @@ pub(crate) fn captions_control(
         .ok_or_else(invalid)?;
     match control {
         Control::Pause if session.phase.observing() => {
+            session.translations.cancel();
             session.phase = Phase::Pausing;
             session.receipt.interruptions += 1;
             session.run.as_ref().ok_or_else(invalid)?.cancel();
         }
         Control::Stop if session.phase != Phase::Stopped => {
+            session.translations.cancel();
             if let Some(run) = &session.run {
                 session.phase = Phase::Stopping;
                 run.cancel();
@@ -625,6 +650,7 @@ pub(crate) fn captions_update(
     after: u64,
     epoch: u32,
     indicator: bool,
+    translation_revision: Option<u64>,
 ) -> Result<Option<Snapshot>> {
     ensure_window(&window)?;
     let visible = desk.can_observe(&window);
@@ -666,11 +692,52 @@ pub(crate) fn captions_update(
             .cloned()
             .collect(),
         notice: session.notice.clone(),
+        translation: session.translations.snapshot(translation_revision),
         receipt: session.current_receipt(),
         retention_ms: session
             .expires
             .map(|expires| elapsed_ms(expires.saturating_duration_since(Instant::now()))),
     }))
+}
+
+fn validate_translation(
+    engine: &Engine,
+    language: Option<&str>,
+    selection: Option<&TranslationSelection>,
+) -> Result<()> {
+    if let Some(selection) = selection {
+        let source = language
+            .map(|code| Language::find(code).ok_or_else(engine::translation::unsupported))
+            .transpose()?;
+        let (_, target) = engine.translation_direction(source, selection)?;
+        if source == Some(target) {
+            return Err(engine::translation::unsupported());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn captions_translation(
+    window: WebviewWindow,
+    desk: State<'_, CaptionsDesk>,
+    desktop: State<'_, Desktop>,
+    id: u64,
+    selection: Option<TranslationSelection>,
+) -> Result<()> {
+    ensure_window(&window)?;
+    let mut state = desk.lock()?;
+    let session = state
+        .as_mut()
+        .filter(|session| session.id == id)
+        .ok_or_else(invalid)?;
+    validate_translation(
+        &desktop.engine,
+        session.language.as_deref(),
+        selection.as_ref(),
+    )?;
+    session.translations.configure(selection);
+    Ok(())
 }
 
 fn watch_expiry(desk: CaptionsDesk, id: u64) {
@@ -732,7 +799,7 @@ fn spawn(desk: CaptionsDesk, engine: Arc<Engine>, audio: AudioCaptureGuard, run:
     });
 }
 
-fn run_caption(desk: &CaptionsDesk, engine: &Engine, run: &Run) -> Result<()> {
+fn run_caption(desk: &CaptionsDesk, engine: &Arc<Engine>, run: &Run) -> Result<()> {
     let id = run.session_id;
     let started = run.session_start;
     while !run.marked() {
@@ -860,6 +927,7 @@ fn run_caption(desk: &CaptionsDesk, engine: &Engine, run: &Run) -> Result<()> {
             match recognized {
                 Ok(Some(result)) => append(
                     desk,
+                    engine,
                     run,
                     result,
                     offset_ms,
@@ -892,6 +960,7 @@ fn run_caption(desk: &CaptionsDesk, engine: &Engine, run: &Run) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn append(
     desk: &CaptionsDesk,
+    engine: &Arc<Engine>,
     run: &Run,
     result: WindowSpeech,
     offset_ms: u64,
@@ -902,7 +971,15 @@ fn append(
 ) {
     desk.update(run.session_id, |session| {
         if session.phase.observing() && !run.cancel.is_cancelled() && run.marked() {
-            let new = session.transcript.append(offset_ms, duration_ms, overlap_ms, result, session.source.kind).count();
+            let mut new = 0;
+            let mut schedule = false;
+            for segment in session.transcript.append(offset_ms, duration_ms, overlap_ms, result, session.source.kind) {
+                new += 1;
+                schedule |= session.translations.submit(segment);
+            }
+            if schedule {
+                translation::spawn(desk.clone(), Arc::clone(engine), run.session_id);
+            }
             if new > 0 {
                 let elapsed = elapsed_ms(run.session_start.elapsed());
                 session.receipt.first_caption_ms.get_or_insert(elapsed);
@@ -926,6 +1003,16 @@ impl CaptionsDesk {
             .store(milliseconds, Ordering::Relaxed);
     }
 
+    pub(crate) fn fixture_translation_delay(&self, milliseconds: u64) {
+        self.0
+            .fixture_translation_delay_ms
+            .store(milliseconds, Ordering::Relaxed);
+    }
+
+    pub(super) fn translation_delay(&self) -> u64 {
+        self.0.fixture_translation_delay_ms.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn fixture_stats(&self) -> serde_json::Value {
         self.lock()
             .unwrap()
@@ -935,6 +1022,7 @@ impl CaptionsDesk {
                     "phase": session.phase,
                     "receipt": session.current_receipt(),
                     "segments": session.transcript.segments().len(),
+                    "translation": session.translations.snapshot(None),
                     "waiting": session.run.as_ref().map(|run| run.waiting.load(Ordering::Relaxed)),
                 })
             })

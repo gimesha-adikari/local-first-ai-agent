@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { stateLabel } from "./agent";
 import type { TaskState } from "./agentTypes";
 import {
-  AgentIcon, BookIcon, ChatIcon, ChevronRightIcon, ComposeIcon, CubeIcon, GearIcon, MemoryIcon, MicIcon, PanelLeftIcon, QuoteIcon, SearchIcon, Spinner,
+  AgentIcon, BookIcon, ChatIcon, ChevronRightIcon, ComposeIcon, CubeIcon, GearIcon, LanguagesIcon, MemoryIcon, MicIcon, PanelLeftIcon, QuoteIcon, SearchIcon, Spinner,
 } from "./icons";
 import { IconButton } from "./ui";
 
@@ -15,10 +15,11 @@ export type RecordItem = { key: string; id: string; title: string; updatedAt: nu
 export default function Sidebar({
   collapsed, onToggle, onNewThread, newDisabled, searching, onSearching, query, onQuery, searchError,
   items, records, currentKey, navigationDisabled, onOpen, onOpenRecord, onModels, onSettings, loading,
-  onKnowledge, onMemory, onGlance, onCaptions,
+  onKnowledge, onMemory, onGlance, onCaptions, onInterpreter,
 }: {
   onKnowledge: () => void;
   onCaptions: () => void;
+  onInterpreter: () => void;
   onMemory: () => void;
   onGlance: () => void;
   collapsed: boolean;
@@ -60,6 +61,7 @@ export default function Sidebar({
           aria-current={currentKey === "memory" ? "page" : undefined}><MemoryIcon size={18} /></IconButton>
         <IconButton label="Contextual panel" onClick={onGlance}><QuoteIcon size={18} /></IconButton>
         <IconButton label="Live captions" onClick={onCaptions}><MicIcon size={18} /></IconButton>
+        <IconButton label="Interpreter" onClick={onInterpreter}><LanguagesIcon size={18} /></IconButton>
         <IconButton label="Models" onClick={onModels}><CubeIcon size={18} /></IconButton>
         <span className="spacer" />
         <IconButton label="Settings" onClick={onSettings}><GearIcon size={18} /></IconButton>
@@ -102,6 +104,9 @@ export default function Sidebar({
         </button>
         <button type="button" className="nav-item" onClick={onCaptions}>
           <MicIcon size={16} /><span>Live captions</span>
+        </button>
+        <button type="button" className="nav-item" onClick={onInterpreter}>
+          <LanguagesIcon size={16} /><span>Interpreter</span>
         </button>
         <button type="button" className="nav-item" onClick={onModels}>
           <CubeIcon size={16} /><span>Models</span>

@@ -7,6 +7,7 @@ use agent_core::{
     classification::{Classified, Labels, USER_INPUT},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
+use engine::{Engine, audio::SpeechPurpose};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -35,11 +36,22 @@ struct Desk {
     revoked: Vec<String>,
 }
 
-struct Job {
+pub(crate) struct Job {
     id: String,
-    cancel: Cancellation,
-    stop: AtomicBool,
-    heartbeat: Mutex<Option<Instant>>,
+    pub(crate) cancel: Cancellation,
+    pub(crate) stop: AtomicBool,
+    pub(crate) heartbeat: Mutex<Option<Instant>>,
+}
+
+impl Job {
+    pub(crate) fn new(id: String) -> Self {
+        Self {
+            id,
+            cancel: Cancellation::default(),
+            stop: AtomicBool::new(false),
+            heartbeat: Mutex::new(None),
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -188,9 +200,13 @@ pub(crate) async fn voice_setup(
     state: State<'_, Desktop>,
 ) -> Result<VoiceSetup> {
     main_only(&window)?;
+    setup(&state.engine).await
+}
+
+pub(crate) async fn setup(engine: &Engine) -> Result<VoiceSetup> {
     speech_process::executable()?;
 
-    let model_available = state.engine.speech_model_installed()?;
+    let model_available = engine.speech_model_installed()?;
     let devices = if model_available {
         tauri::async_runtime::spawn_blocking(audio::microphones)
             .await
@@ -243,12 +259,7 @@ pub(crate) async fn voice_start(
     let capture = window
         .state::<crate::speech_output::SpeechDesk>()
         .capture()?;
-    let job = Arc::new(Job {
-        id: request.id.clone(),
-        cancel: Cancellation::default(),
-        stop: AtomicBool::new(false),
-        heartbeat: Mutex::new(None),
-    });
+    let job = Arc::new(Job::new(request.id.clone()));
     // Register before rechecking focus, so a focus event during admission
     // either cancels this job or leaves the subsequent focus check false.
     {
@@ -274,57 +285,14 @@ pub(crate) async fn voice_start(
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_arch = "x86_64")]
         let _capture = capture;
-        let result = (|| {
-            let model = engine.open_speech_model(&worker_job.cancel)?;
-            let indicator = || {
-                worker_job
-                    .heartbeat
-                    .lock()
-                    .is_ok_and(|last| last.is_some_and(|last| last.elapsed() < INDICATOR_TIMEOUT))
-            };
-            let deadline = Instant::now() + INDICATOR_TIMEOUT;
-            while !indicator() {
-                if worker_job.cancel.is_cancelled() || Instant::now() >= deadline {
-                    return Err(cancelled());
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            let observation = engine.authorize_microphone(worker_job.cancel.clone())?;
-            let live = || observation.is_live() && indicator();
-            let mut last_update = Instant::now() - Duration::from_secs(1);
-            let recording = audio::record(
-                Microphone {
-                    device_id: &request.device,
-                },
-                &live,
-                &|| worker_job.stop.load(Ordering::Acquire),
-                &mut |samples, level| {
-                    if samples > 0 && last_update.elapsed() >= Duration::from_millis(100) {
-                        last_update = Instant::now();
-                        if events
-                            .send(Event::Recording {
-                                seconds: samples as f32 / CAPTURE_RATE as f32,
-                                level,
-                            })
-                            .is_err()
-                        {
-                            worker_job.cancel.cancel();
-                        }
-                    }
-                },
-            )
-            .map_err(capture_error)?;
-            drop(observation);
-            if events.send(Event::Recognizing).is_err() {
-                return Err(cancelled());
-            }
-            engine.transcribe(
-                recording,
-                &WhisperProcess(&model.file),
-                request.language.as_deref(),
-                worker_job.cancel.clone(),
-            )
-        })();
+        let result = record_turn(
+            &engine,
+            &worker_job,
+            &request.device,
+            request.language.as_deref(),
+            SpeechPurpose::Dictation,
+            |event| events.send(event).map_err(|_| cancelled()),
+        );
         let desk = app.state::<VoiceDesk>();
         let mut current = desk.lock()?;
         current.job = None;
@@ -351,6 +319,60 @@ pub(crate) async fn voice_start(
             "Voice input stopped unexpectedly.",
         )
     })?
+}
+
+pub(crate) fn record_turn(
+    engine: &Engine,
+    job: &Job,
+    device: &str,
+    language: Option<&str>,
+    purpose: SpeechPurpose,
+    mut notify: impl FnMut(Event) -> Result<()>,
+) -> Result<(SpeechText, Labels)> {
+    let model = engine.open_speech_model(&job.cancel)?;
+    let indicator = || {
+        job.heartbeat
+            .lock()
+            .is_ok_and(|last| last.is_some_and(|last| last.elapsed() < INDICATOR_TIMEOUT))
+    };
+    let deadline = Instant::now() + INDICATOR_TIMEOUT;
+    while !indicator() {
+        if job.cancel.is_cancelled() || Instant::now() >= deadline {
+            return Err(cancelled());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let observation = engine.authorize_microphone_for(job.cancel.clone(), purpose)?;
+    let live = || observation.is_live() && indicator();
+    let mut last_update = Instant::now() - Duration::from_secs(1);
+    let recording = audio::record(
+        Microphone { device_id: device },
+        &live,
+        &|| job.stop.load(Ordering::Acquire),
+        &mut |samples, level| {
+            if samples > 0 && last_update.elapsed() >= Duration::from_millis(100) {
+                last_update = Instant::now();
+                if notify(Event::Recording {
+                    seconds: samples as f32 / CAPTURE_RATE as f32,
+                    level,
+                })
+                .is_err()
+                {
+                    job.cancel.cancel();
+                }
+            }
+        },
+    )
+    .map_err(capture_error)?;
+    drop(observation);
+    notify(Event::Recognizing)?;
+    engine.transcribe_for(
+        recording,
+        &WhisperProcess(&model.file),
+        language,
+        job.cancel.clone(),
+        purpose,
+    )
 }
 
 #[tauri::command]

@@ -2101,3 +2101,6 @@ fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String) {
         let _ = child.wait();
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+mod translation_acceptance;

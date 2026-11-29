@@ -78,13 +78,15 @@ export function useSpeechPlayback(scope: string | null) {
     }
   }
 
-  async function play(target: SpeechTarget | null) {
-    const targetScope = speechScope(target);
+  async function play(target: SpeechTarget | { turnId: number; voice: string } | null) {
+    const turn = target && "turnId" in target ? target : null;
+    const chat = target && "conversationId" in target ? target : null;
+    const targetScope = turn ? "interpreter" : speechScope(chat);
     if (scope !== targetScope) return;
     retire();
     const job: Job = { id: operationId(), scope, native: null };
     current.current = job;
-    setPlayback({ id: job.id, scope, target, state: "preparing", pending: null, problem: null });
+    setPlayback({ id: job.id, scope, target: chat, turnId: turn?.turnId, state: "preparing", pending: null, problem: null });
     function report(state: SpeechPlaybackState["state"], problem: string | null = null) {
       if (current.current !== job) return;
       setPlayback((value) => updateSpeechPlayback(value, job.id, state, problem));
@@ -107,7 +109,9 @@ export function useSpeechPlayback(scope: string | null) {
       }
 
       const events = new Channel<SpeechEvent>(({ state }) => report(state));
-      const native = invoke<SpeechReceipt>("speech_play", { request: { id: job.id, ...target, ...selected }, events });
+      const native = turn
+        ? invoke<SpeechReceipt>("interpreter_play", { request: { id: job.id, ...turn }, events })
+        : invoke<SpeechReceipt>("speech_play", { request: { id: job.id, ...chat, ...selected }, events });
       job.native = native;
       setNativeBusy(true);
       switch ((await native).state) {

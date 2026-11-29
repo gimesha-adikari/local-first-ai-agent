@@ -7,6 +7,8 @@
     "allow-captions-pin",
     "allow-captions-start",
     "allow-captions-control",
-    "allow-captions-update"
+    "allow-captions-update",
+    "allow-captions-translation",
+    "allow-translation-offers"
   ]
 }

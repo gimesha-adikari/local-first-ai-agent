@@ -1429,6 +1429,7 @@ export default function App() {
         query={query} onQuery={setQuery} searchError={searchError} items={recent} records={records} currentKey={currentKey}
         navigationDisabled={generating || operation === "opening"} onOpen={(item) => void openConversation(item.id)}
         onOpenRecord={openRecord}
+        onInterpreter={() => { void invoke("interpreter_open").catch((error: unknown) => setError(errorMessage(error))); }}
         onCaptions={() => { void invoke("captions_open").catch((error: unknown) => setError(errorMessage(error))); }}
         onGlance={() => { void invoke("glance_show").catch((error: unknown) => setError(errorMessage(error))); }}
         onKnowledge={() => openDestination("knowledge")} onMemory={() => openDestination("memory")}

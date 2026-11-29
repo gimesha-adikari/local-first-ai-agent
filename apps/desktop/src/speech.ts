@@ -17,6 +17,7 @@ export type SpeechPlaybackState = {
   id: string;
   scope: string;
   target: SpeechTarget | null;
+  turnId?: number;
   state: SpeechPhase | "error" | "setup";
   pending: SpeechAction | null;
   problem: string | null;

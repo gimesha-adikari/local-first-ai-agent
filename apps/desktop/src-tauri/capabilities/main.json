@@ -9,6 +9,7 @@
     "allow-configure-shortcut",
     "allow-glance-show",
     "allow-captions-open",
+    "allow-interpreter-open",
     "allow-bootstrap",
     "allow-database-recovery-key",
     "allow-list-conversations",

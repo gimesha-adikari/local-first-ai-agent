@@ -19,7 +19,7 @@ use agent_core::{
 };
 use engine::{
     Engine,
-    synthesis::{KOKORO_VOICES, kokoro_offer, segments, speech_input},
+    synthesis::{KOKORO_VOICES, SpokenText, kokoro_offer, segments, speech_input},
 };
 use serde::{Deserialize, Serialize};
 use tauri::{State, WebviewWindow, ipc::Channel};
@@ -45,10 +45,11 @@ struct Admission {
     current: Option<Arc<Job>>,
     running: usize,
     capture: bool,
-    revoked: VecDeque<String>,
+    revoked: VecDeque<(&'static str, String)>,
 }
 
 struct Job {
+    owner: &'static str,
     id: String,
     stopped: Cancellation,
     paused: AtomicBool,
@@ -96,9 +97,18 @@ fn capture_busy() -> InferenceError {
 }
 
 impl SpeechDesk {
-    fn register(&self, id: String) -> Result<PlayGuard> {
+    fn register(
+        &self,
+        owner: &'static str,
+        id: String,
+        stopped: Cancellation,
+    ) -> Result<PlayGuard> {
         let mut state = self.0.state.lock().map_err(|_| unavailable())?;
-        if state.revoked.contains(&id) {
+        if state
+            .revoked
+            .iter()
+            .any(|entry| entry.0 == owner && entry.1 == id)
+        {
             return Err(cancelled());
         }
         if state.capture {
@@ -111,8 +121,9 @@ impl SpeechDesk {
             ));
         }
         let job = Arc::new(Job {
+            owner,
             id,
-            stopped: Cancellation::default(),
+            stopped,
             paused: AtomicBool::new(false),
         });
         if let Some(previous) = state.current.replace(Arc::clone(&job)) {
@@ -140,9 +151,9 @@ impl SpeechDesk {
         }
     }
 
-    pub(crate) fn cancel_active(&self) {
+    pub(crate) fn cancel_owner(&self, owner: &str) {
         if let Ok(state) = self.0.state.lock()
-            && let Some(job) = &state.current
+            && let Some(job) = state.current.as_ref().filter(|job| job.owner == owner)
         {
             job.stopped.cancel();
         }
@@ -195,6 +206,17 @@ fn main_only(window: &WebviewWindow) -> Result<()> {
     }
 }
 
+fn speech_owner(window: &WebviewWindow) -> Result<&'static str> {
+    match window.label() {
+        "main" => Ok("main"),
+        "interpreter" => Ok("interpreter"),
+        _ => Err(InferenceError::new(
+            ErrorCode::PolicyDenied,
+            "Speech output is unavailable in this window.",
+        )),
+    }
+}
+
 fn validate_id(id: &str) -> Result<()> {
     if id.len() == 36
         && id.bytes().enumerate().all(|(index, byte)| {
@@ -219,7 +241,7 @@ pub(crate) fn speech_settings(
     window: WebviewWindow,
     desktop: State<'_, Desktop>,
 ) -> Result<SpeechSettings> {
-    main_only(&window)?;
+    speech_owner(&window)?;
     Ok(SpeechSettings {
         installed: desktop.engine.synthesis_model_installed()?,
         available: kokoro_process::executable().is_ok(),
@@ -234,10 +256,14 @@ pub(crate) fn speech_control(
     id: String,
     action: Control,
 ) -> Result<bool> {
-    main_only(&window)?;
+    let owner = speech_owner(&window)?;
     validate_id(&id)?;
     let mut state = desk.0.state.lock().map_err(|_| unavailable())?;
-    if let Some(job) = state.current.as_ref().filter(|job| job.id == id) {
+    if let Some(job) = state
+        .current
+        .as_ref()
+        .filter(|job| job.id == id && job.owner == owner)
+    {
         match action {
             Control::Pause => job.paused.store(true, Ordering::Release),
             Control::Resume => job.paused.store(false, Ordering::Release),
@@ -246,11 +272,16 @@ pub(crate) fn speech_control(
     } else if !matches!(action, Control::Stop) {
         return Ok(false);
     }
-    if matches!(action, Control::Stop) && !state.revoked.contains(&id) {
+    if matches!(action, Control::Stop)
+        && !state
+            .revoked
+            .iter()
+            .any(|entry| entry.0 == owner && entry.1 == id)
+    {
         if state.revoked.len() == 64 {
             state.revoked.pop_front();
         }
-        state.revoked.push_back(id);
+        state.revoked.push_back((owner, id));
     }
     Ok(true)
 }
@@ -265,16 +296,7 @@ pub(crate) async fn speech_play(
 ) -> Result<Receipt> {
     main_only(&window)?;
     validate_id(&request.id)?;
-    let voice = KOKORO_VOICES
-        .iter()
-        .map(|(voice, _)| voice)
-        .find(|voice| voice.id == request.voice)
-        .ok_or_else(|| {
-            InferenceError::new(
-                ErrorCode::InvalidConfig,
-                "Choose a supported voice in Speech settings.",
-            )
-        })?;
+    let voice = supported_voice(&request.voice)?;
     if !(0.75..=1.5).contains(&request.rate)
         || request.conversation_id.is_some() != request.message_id.is_some()
         || request.conversation_id.is_some_and(|id| id <= 0)
@@ -286,10 +308,68 @@ pub(crate) async fn speech_play(
         ));
     }
     kokoro_process::executable()?;
-    let guard = desk.register(request.id.clone())?;
+    let guard = desk.register("main", request.id, Cancellation::default())?;
     let engine = Arc::clone(&desktop.engine);
     tauri::async_runtime::spawn_blocking(move || {
-        play(&engine, &guard, request, voice.language, &events)
+        play(&engine, &guard, voice, request.rate, &events, || {
+            match (request.conversation_id, request.message_id) {
+                (Some(conversation), Some(message)) => {
+                    engine.spoken_chat_answer(conversation, message)
+                }
+                _ => Ok(engine.speech_preview()),
+            }
+        })
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+fn supported_voice(id: &str) -> Result<&'static agent_core::synthesis::Voice> {
+    KOKORO_VOICES
+        .iter()
+        .map(|(voice, _)| voice)
+        .find(|voice| voice.id == id)
+        .ok_or_else(|| {
+            InferenceError::new(
+                ErrorCode::InvalidConfig,
+                "Choose a supported voice in Speech settings.",
+            )
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InterpreterPlay {
+    id: String,
+    turn_id: u64,
+    voice: String,
+}
+
+#[tauri::command]
+pub(crate) async fn interpreter_play(
+    window: WebviewWindow,
+    desktop: State<'_, Desktop>,
+    desk: State<'_, SpeechDesk>,
+    interpreter: State<'_, crate::interpreter::InterpreterDesk>,
+    request: InterpreterPlay,
+    events: Channel<Event>,
+) -> Result<Receipt> {
+    validate_id(&request.id)?;
+    let voice = supported_voice(&request.voice)?;
+    kokoro_process::executable()?;
+    let engine = Arc::clone(&desktop.engine);
+    let (guard, text) = interpreter.with_spoken_turn(
+        &window,
+        request.turn_id,
+        voice.language,
+        |result, remaining| {
+            let text = engine.spoken_translation(&result.text, &result.receipt.labels)?;
+            let stop = Cancellation::default().with_timeout(remaining);
+            Ok((desk.register("interpreter", request.id, stop)?, text))
+        },
+    )?;
+    tauri::async_runtime::spawn_blocking(move || {
+        play(&engine, &guard, voice, 1.0, &events, || Ok(text))
     })
     .await
     .map_err(|_| unavailable())?
@@ -298,9 +378,10 @@ pub(crate) async fn speech_play(
 fn play(
     engine: &Engine,
     guard: &PlayGuard,
-    request: Play,
-    language: &str,
+    voice: &agent_core::synthesis::Voice,
+    rate: f32,
     events: &Channel<Event>,
+    source: impl FnOnce() -> Result<SpokenText>,
 ) -> Result<Receipt> {
     let _worker = guard.desk.worker.lock().map_err(|_| unavailable())?;
     let job = &guard.job;
@@ -308,10 +389,7 @@ fn play(
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    let text = match (request.conversation_id, request.message_id) {
-        (Some(conversation), Some(message)) => engine.spoken_chat_answer(conversation, message)?,
-        _ => engine.speech_preview(),
-    };
+    let text = source()?;
     send(events, Event::Preparing)?;
     let mut synthesis = engine.local_synthesis(text.source.clone(), cancel.clone());
     let result = (|| {
@@ -368,7 +446,7 @@ fn play(
             }
             let audio = synthesis.segment(
                 &mut provider,
-                speech_input(segment, &text, language, &request.voice, request.rate),
+                speech_input(segment, &text, voice.language, voice.id, rate),
             )?;
             if playback.borrow().is_none() {
                 *playback.borrow_mut() = Some(Playback::open(KOKORO_PCM)?);
@@ -423,10 +501,14 @@ mod admission_tests {
         let desk = SpeechDesk::default();
         let capture = desk.capture().unwrap();
         assert!(matches!(desk.capture(), Err(error) if error.code == ErrorCode::Busy));
-        assert!(matches!(desk.register("one".into()), Err(error) if error.code == ErrorCode::Busy));
+        assert!(
+            matches!(desk.register("main", "one".into(), Cancellation::default()), Err(error) if error.code == ErrorCode::Busy)
+        );
         drop(capture);
 
-        let playback = desk.register("one".into()).unwrap();
+        let playback = desk
+            .register("main", "one".into(), Cancellation::default())
+            .unwrap();
         assert!(matches!(desk.capture(), Err(error) if error.code == ErrorCode::Busy));
         drop(playback);
         assert!(desk.capture().is_ok());

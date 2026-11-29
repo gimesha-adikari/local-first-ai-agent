@@ -28,12 +28,12 @@ export function ReadAloud({
   );
 }
 
-function PlaybackControls({
+export function PlaybackControls({
   playback, control, onSetup,
 }: {
   playback: NonNullable<SpeechPlayback["playback"]>;
   control: SpeechPlayback["control"];
-  onSetup: () => void;
+  onSetup?: () => void;
 }) {
   const { state, pending, problem } = playback;
   const label = pending === "stop" ? "Stopping…"
@@ -59,7 +59,7 @@ function PlaybackControls({
           <StopIcon size={14} />
         </IconButton>
       </>}
-      {state === "setup" && playback.target && (
+      {state === "setup" && playback.target && onSetup && (
         <button type="button" className="link-button" onClick={onSetup}>Open speech settings</button>
       )}
       {problem && <span className="speech-problem error-text" role="alert">{problem}</span>}

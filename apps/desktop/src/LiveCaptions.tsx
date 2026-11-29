@@ -2,6 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "./inference";
 import { recognitionLanguages } from "./speech";
+import {
+  indicatorVisible, LanguageOptions, TranslationProvider, useTranslationOffers,
+  type TranslationOffer, type TranslationSelection, type TranslationView,
+} from "./translation";
 
 type Source = "microphone" | "system_audio";
 type Phase = "starting" | "listening" | "pausing" | "paused" | "stopping" | "stopped";
@@ -12,9 +16,18 @@ type Receipt = {
   sourceName: string | null; durationMs: number; capturedMs: number; processedMs: number;
   skippedMs: number; discardedMs: number; interruptions: number;
 };
+type TranslationRow = { state: "cancelled" | "skipped" | "already_in_target" }
+  | { state: "translated"; result: TranslationView }
+  | { state: "failed"; error: { message: string } };
+type TranslationStatus = {
+  revision: number; activeId: number | null; waitingId: number | null; delayed: boolean; skipped: number;
+  rows: Record<number, TranslationRow> | null; lastError: { message: string } | null;
+};
+type Display = "original" | "translated" | "bilingual";
+
 type Snapshot = {
   phase: Phase; delayed: boolean; segments: Segment[]; notice: string | null; receipt: Receipt;
-  retentionMs: number | null;
+  retentionMs: number | null; translation: TranslationStatus;
 };
 
 const labels: Record<Phase, string> = {
@@ -32,15 +45,6 @@ function clock(milliseconds: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-function indicatorVisible(indicator: HTMLElement | null) {
-  if (!indicator || document.visibilityState !== "visible") return false;
-  const { left, right, top, bottom, width, height } = indicator.getBoundingClientRect();
-  const style = getComputedStyle(indicator);
-  return width > 0 && height > 0 && left >= 0 && top >= 0 && right <= window.innerWidth
-    && bottom <= window.innerHeight && style.visibility === "visible" && Number(style.opacity) > 0
-    && indicator.contains(document.elementFromPoint(left + width / 2, top + height / 2));
-}
-
 export default function LiveCaptions() {
   const [setup, setSetup] = useState<Setup | null>(null);
   const [discovering, setDiscovering] = useState(true);
@@ -53,6 +57,18 @@ export default function LiveCaptions() {
   const [segments, setSegments] = useState<Segment[]>([]);
   const [pending, setPending] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const translationOffers = useTranslationOffers();
+  const [selection, setSelection] = useState<TranslationSelection | null>(null);
+  const [changingTranslation, setChangingTranslation] = useState(false);
+  const [display, setDisplay] = useState<Display>("original");
+  const [translations, setTranslations] = useState<Record<number, TranslationRow>>({});
+  const selectedOffer = translationOffers.offers.find((offer) => offer.modelId === selection?.modelId);
+  const translationRevision = useRef<number | undefined>(undefined);
+  const translationChange = useRef(0);
+  const statusTranslation = view?.translation;
+  const sourceEligible = !selection || !!selectedOffer?.languages.some(
+    ({ code }) => code === selection.targetLanguage && code !== language,
+  ) && (!language || selectedOffer.languages.some(({ code }) => code === language));
   const skippedMs = view?.receipt.skippedMs ?? 0;
   const phase = view?.phase ?? (id !== null ? "starting" : null);
   const active = phase !== null && phase !== "stopped";
@@ -89,19 +105,26 @@ export default function LiveCaptions() {
     let timer: number;
     async function poll() {
       const request = generation.current;
+      const translateRequest = translationChange.current;
       let delay = 65;
       try {
         const next = await invoke<Snapshot | null>("captions_update", {
           id: session, epoch: epoch.current, after: cursor.current, indicator: indicatorVisible(indicator.current),
+          translationRevision: translationRevision.current,
         });
         if (ended || request !== generation.current) return;
         if (!next) {
           setId(null);
           setView(null);
           setSegments([]);
+          setTranslations({});
           return;
         }
         setView(next);
+        if (translateRequest === translationChange.current && next.translation.rows) {
+          translationRevision.current = next.translation.revision;
+          setTranslations(next.translation.rows);
+        }
         if (next.segments.length > 0) {
           cursor.current = next.segments.at(-1)?.id ?? cursor.current;
           setSegments((previous) => [...previous, ...next.segments].slice(-limit));
@@ -121,17 +144,21 @@ export default function LiveCaptions() {
 
   useEffect(() => {
     if (atBottom.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [segments]);
+  }, [segments, translations]);
 
   async function start() {
     if (pending || !device || !setup) return;
     setPending("start");
     setProblem(null);
     try {
-      const started = await invoke<number>("captions_start", { request: { graph: setup.graph, kind, device, language: language || null } });
+      const started = await invoke<number>("captions_start", {
+        request: { graph: setup.graph, kind, device, language: language || null, translation: selection },
+      });
       ++generation.current;
       epoch.current = 1;
       cursor.current = 0;
+      translationRevision.current = undefined;
+      setTranslations({});
       atBottom.current = true;
       setSegments([]);
       setView(null);
@@ -155,6 +182,33 @@ export default function LiveCaptions() {
       setProblem(errorMessage(error));
     } finally {
       setPending(null);
+    }
+  }
+
+  function choice(offer: TranslationOffer | undefined) {
+    if (!offer || language && !offer.languages.some(({ code }) => code === language)) return null;
+    const target = offer.languages.find(({ code }) => code === selection?.targetLanguage && code !== language)
+      ?? offer.languages.find(({ code }) => code === (language === "en" ? "es" : "en"))
+      ?? offer.languages.find(({ code }) => code !== language);
+    return target ? { modelId: offer.modelId, targetLanguage: target.code } : null;
+  }
+
+  async function selectTranslation(next: TranslationSelection | null) {
+    setChangingTranslation(true);
+    setProblem(null);
+    ++translationChange.current;
+    try {
+      if (id !== null) await invoke("captions_translation", { id, selection: next });
+      ++translationChange.current;
+      translationRevision.current = undefined;
+      setTranslations({});
+      setSelection(next);
+      if (!next) setDisplay("original");
+      else if (!selection) setDisplay("bilingual");
+    } catch (error) {
+      setProblem(errorMessage(error));
+    } finally {
+      setChangingTranslation(false);
     }
   }
 
@@ -193,7 +247,7 @@ export default function LiveCaptions() {
           {recognitionLanguages.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
         </select></label>
         <button type="button" className="caption-button" disabled={discovering || pending !== null}
-          onClick={() => void discover()}>Refresh devices</button>
+          onClick={() => { void discover(); void translationOffers.refresh(); }}>Refresh devices</button>
       </div>
       {kind === "system_audio" && <p className="hint">Captions can include sound from any app playing through this output.</p>}
       {setup && !setup.modelAvailable && <p className="hint">Install Whisper Base under Models to start captions.</p>}
@@ -206,7 +260,7 @@ export default function LiveCaptions() {
       </span>
       <div className="caption-controls">
         {!active && <button type="button" className="caption-button caption-primary" onClick={() => void start()}
-          disabled={!device || discovering || !setup?.modelAvailable || pending !== null}>Start</button>}
+          disabled={!device || discovering || !setup?.modelAvailable || changingTranslation || pending !== null}>Start</button>}
         {active && <>
           {phase === "paused"
             ? <button type="button" className="caption-button" disabled={pending !== null} onClick={() => void control("resume")}>Resume</button>
@@ -218,12 +272,48 @@ export default function LiveCaptions() {
       </div>
     </div>
 
+    <section className="caption-translation" aria-label="Caption translation">
+      <div className="caption-translation-heading">
+        <button type="button" className="caption-button" aria-pressed={selection !== null}
+          disabled={changingTranslation || !!pending || (!selection && !translationOffers.offers.some((offer) => choice(offer)))}
+          onClick={() => void selectTranslation(selection ? null : translationOffers.offers.map(choice).find(Boolean) ?? null)}>
+          Translate captions
+        </button>
+        {selection && <span role="status">On device · {!sourceEligible ? "Unsupported direction"
+          : statusTranslation?.delayed ? "Translation delayed"
+          : statusTranslation?.activeId ? "Translating…" : "Translation on"}</span>}
+      </div>
+      {selection && <div className="caption-selects caption-translation-fields">
+        <TranslationProvider offers={translationOffers.offers.filter((offer) => choice(offer))}
+          modelId={selection.modelId} disabled={changingTranslation || !!pending}
+          onChange={(id) => void selectTranslation(choice(translationOffers.offers.find((offer) => offer.modelId === id)))} />
+        <label>Translate to<select value={selection.targetLanguage} disabled={changingTranslation || !!pending}
+          onChange={(event) => void selectTranslation({ ...selection, targetLanguage: event.currentTarget.value })}>
+          <LanguageOptions languages={selectedOffer?.languages ?? []} exclude={language} />
+        </select></label>
+        <label>Display<select value={display} onChange={(event) => setDisplay(event.currentTarget.value as Display)}>
+          <option value="original">Original only</option><option value="translated">Translated only</option>
+          <option value="bilingual">Bilingual</option>
+        </select></label>
+      </div>}
+      {translationOffers.problem && <p className="hint" role="alert">{translationOffers.problem}</p>}
+      {!translationOffers.loading && !translationOffers.offers.length && <p className="hint">Install or import LFM2.5 or Qwen3.5 in Models to translate captions.</p>}
+      {translationOffers.offers.length > 0 && (!sourceEligible || !translationOffers.offers.some((offer) => choice(offer)))
+        && <p className="hint">The selected spoken language has no compatible translation direction.</p>}
+      {selection && !changingTranslation && statusTranslation?.lastError && <p className="error-text caption-notice" role="alert">
+        {statusTranslation.lastError.message}
+      </p>}
+      {selection && !!statusTranslation?.skipped && <p className="caption-warning" role="status">
+        {statusTranslation.skipped} {statusTranslation.skipped === 1 ? "translation skipped" : "translations skipped"} while keeping captions current.
+      </p>}
+    </section>
+
     {(view?.delayed || skippedMs > 0) && <p className="caption-warning" role="status">
       {view?.delayed && "Recognition is running behind. "}
       {skippedMs > 0 && `${(skippedMs / 1000).toFixed(1)} seconds of audio were skipped.`}
     </p>}
     {(problem || view?.notice) && <p className="error-text caption-notice" role="alert">{problem ?? view?.notice}</p>}
-    <div ref={scroll} className="caption-transcript" role="log" aria-label="Original-language transcript"
+    <div ref={scroll} className="caption-transcript" role="log" aria-label="Caption transcript"
       tabIndex={0} onScroll={(event) => {
         const pane = event.currentTarget;
         atBottom.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 26;
@@ -231,10 +321,26 @@ export default function LiveCaptions() {
       {segments.length === 0 ? <p className="caption-empty">
         {active ? "Finalized speech will appear here." : "Choose a source and start listening."}
       </p> : <ol>
-        {segments.map((segment) => <li key={segment.id}>
-          <span className="caption-time">{clock(segment.startMs)}</span>
-          <p dir="auto" lang={segment.language}>{segment.text}</p>
-        </li>)}
+        {segments.map((segment) => {
+          const row = changingTranslation ? undefined : translations[segment.id];
+          const visibleTranslation = selection && sourceEligible && display !== "original";
+          const message = row?.state === "failed" ? row.error.message
+            : row?.state === "skipped" ? "Translation skipped"
+              : row?.state === "cancelled" ? "Translation cancelled"
+                : !changingTranslation && statusTranslation?.activeId === segment.id ? "Translating…"
+                  : !changingTranslation && statusTranslation?.waitingId === segment.id ? "Translation queued" : null;
+          return <li key={segment.id} data-caption-id={segment.id}>
+            <span className="caption-time">{clock(segment.startMs)}</span>
+            <div className="caption-lines">
+              {(!visibleTranslation || display === "bilingual" || row?.state === "already_in_target")
+                && <p dir="auto" lang={segment.language}>{segment.text}</p>}
+              {visibleTranslation && row?.state === "translated" && <p className="caption-translated"
+                dir="auto" lang={row.result.receipt.targetLanguage.code}>{row.result.text}</p>}
+              {visibleTranslation && row?.state !== "translated" && row?.state !== "already_in_target"
+                && <span className="caption-line-status">{message ?? "Translation unavailable for this caption"}</span>}
+            </div>
+          </li>;
+        })}
       </ol>}
     </div>
     <footer className="caption-footer">

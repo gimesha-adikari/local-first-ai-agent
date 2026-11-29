@@ -1354,7 +1354,7 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
 .voice-status meter { width: 4.5rem; }
 .voice-status time, .voice-status meter { font-variant-numeric: tabular-nums; }
 
-/* Standalone live captions */
+/* Standalone audio windows */
 .caption-window {
   display: flex;
   flex-direction: column;
@@ -1451,3 +1451,47 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
 .caption-empty { margin: 5px 0; color: var(--text-tertiary); font-size: 13px; }
 .caption-footer { font-size: 11px; color: var(--text-secondary); }
 .caption-footer summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.caption-translation { display: grid; gap: 6px; }
+.caption-translation-heading, .interpreter-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+}
+.caption-translation-heading span, .caption-line-status {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.caption-translation-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.caption-lines, .interpreter-turns .interpreter-turn { display: grid; gap: 5px; }
+.caption-transcript p.caption-translated { color: var(--accent); }
+.caption-lines .caption-translated + .caption-line-status { margin-top: 2px; }
+.interpreter-turn-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.interpreter-turns .interpreter-turn { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.interpreter-settings-actions, .interpreter-play-actions { justify-content: flex-start; flex-wrap: wrap; }
+.interpreter-footer label { display: flex; align-items: center; gap: 5px; }
+.interpreter-footer select {
+  max-width: 115px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+@media (max-width: 380px) {
+  .caption-translation-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .interpreter-settings-actions {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 6px;
+  }
+}
+@media (max-height: 420px) {
+  .interpreter-window {
+    gap: 6px;
+    padding: 10px 12px 8px;
+    overflow-y: auto;
+  }
+  .interpreter-window .caption-header h1 { font-size: 24px; }
+}

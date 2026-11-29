@@ -16,6 +16,8 @@ mod database_startup;
 #[cfg(all(test, target_os = "linux"))]
 mod desktop_acceptance;
 mod downloads;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod interpreter;
 mod knowledge;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kokoro_process;
@@ -31,6 +33,8 @@ mod speech_output;
 #[cfg(target_os = "linux")]
 mod speech_process;
 mod summon;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod translation;
 #[cfg(target_os = "linux")]
 mod voice;
 
@@ -104,6 +108,8 @@ fn run_desktop_instance(
             app.manage(camera::CameraDesk::default());
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             app.manage(captions::linux::CaptionsDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(interpreter::InterpreterDesk::default());
             #[cfg(target_os = "linux")]
             app.manage(voice::VoiceDesk::default());
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -123,11 +129,23 @@ fn run_desktop_instance(
         })
         .on_window_event(|window, event| {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if window.label() == "interpreter"
+                && let Some(interpreter) = window.try_state::<interpreter::InterpreterDesk>()
+            {
+                match event {
+                    tauri::WindowEvent::Focused(false) => interpreter.lose_focus(),
+                    tauri::WindowEvent::Destroyed => {
+                        interpreter.close(&window.state::<speech_output::SpeechDesk>())
+                    }
+                    _ => {}
+                }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if window.label() == "main"
                 && matches!(event, tauri::WindowEvent::Destroyed)
                 && let Some(speech) = window.try_state::<speech_output::SpeechDesk>()
             {
-                speech.cancel_active();
+                speech.cancel_owner("main");
             }
             #[cfg(target_os = "linux")]
             if window.label() == "main"
@@ -145,6 +163,21 @@ fn run_desktop_instance(
             summon::configure_shortcut,
             panel::glance_show,
             captions::captions_open,
+            captions::interpreter_open,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_setup,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_start,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_update,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_control,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::interpreter_play,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            translation::translation_offers,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_translation,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             captions::linux::captions_setup,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
