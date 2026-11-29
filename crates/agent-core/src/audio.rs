@@ -182,3 +182,44 @@ mod tests {
         ));
     }
 }
+
+/// Caption source classes refer to selected PipeWire nodes, never a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveAudioKind {
+    Microphone,
+    SystemAudio,
+}
+
+impl LiveAudioKind {
+    pub fn labels(self) -> Labels {
+        match self {
+            Self::Microphone => microphone_labels(),
+            Self::SystemAudio => {
+                let mut labels = Labels::from_source(crate::classification::AUDIO_SYSTEM);
+                labels.insert(AUDIO_OTHERS);
+                labels
+            }
+        }
+    }
+}
+
+/// Bounded private protocol shared by the isolated worker and its host.
+/// Requests are little-endian u32 PCM byte length followed by mono PCM16.
+/// Replies are little-endian u32 JSON byte length followed by WindowSpeech.
+pub const MAX_SPEECH_REPLY: usize = MAX_TRANSCRIPT_BYTES * 6 + 8192;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSpeech {
+    pub language: String,
+    pub segments: Vec<RecognizedSegment>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecognizedSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}

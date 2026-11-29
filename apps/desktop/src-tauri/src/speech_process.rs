@@ -3,7 +3,6 @@
 
 use std::{
     io::{self, Read, Write},
-    net::Shutdown,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
@@ -14,10 +13,13 @@ use std::{
 };
 
 use agent_core::{
-    audio::{MAX_TRANSCRIPT_BYTES, SpeechAudio, SpeechRecognizer, SpeechText},
+    audio::{
+        MAX_SPEECH_REPLY, MAX_SPEECH_SAMPLES, MAX_TRANSCRIPT_BYTES, SpeechAudio, SpeechRecognizer,
+        SpeechText, WindowSpeech,
+    },
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub(crate) struct WhisperProcess<'a>(pub(crate) &'a std::fs::File);
 
@@ -69,18 +71,41 @@ impl SpeechRecognizer for WhisperProcess<'_> {
         language: Option<&str>,
         cancel: &Cancellation,
     ) -> Result<SpeechText> {
-        const MAX_REPLY: usize = MAX_TRANSCRIPT_BYTES * 6 + 128;
+        let reply = WhisperSession::open(self.0, language, false)?.recognize(audio, cancel)?;
+        let text = reply
+            .segments
+            .into_iter()
+            .map(|part| part.text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(SpeechText {
+            text,
+            language: reply.language,
+        })
+    }
+}
+
+/// One isolated process retains its verified model and Whisper state across
+/// bounded windows. Dropping it kills and reaps any current recognition.
+pub(crate) struct WhisperSession {
+    socket: UnixStream,
+    _child: Worker,
+}
+
+impl WhisperSession {
+    pub(crate) fn open(model: &std::fs::File, language: Option<&str>, live: bool) -> Result<Self> {
         let mut command = Command::new(executable()?);
-        let (mut socket, remote) = UnixStream::pair().map_err(|_| failed())?;
+        let (socket, remote) = UnixStream::pair().map_err(|_| failed())?;
         socket.set_nonblocking(true).map_err(|_| failed())?;
         let stdin: OwnedFd = remote.try_clone().map_err(|_| failed())?.into();
         let stdout: OwnedFd = remote.into();
         command
             .arg(language.unwrap_or("auto"))
+            .arg(if live { "live" } else { "dictation" })
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
-        let fd = self.0.as_raw_fd();
+        let fd = model.as_raw_fd();
         let parent = std::process::id();
         // SAFETY: only async-signal-safe syscalls run between fork and exec.
         // File stays open in the parent through spawn. The child gets a fixed
@@ -111,23 +136,72 @@ impl SpeechRecognizer for WhisperProcess<'_> {
                 Ok(())
             });
         }
-        let mut child = Worker(command.spawn().map_err(|_| unavailable())?);
+        let child = Worker(command.spawn().map_err(|_| unavailable())?);
         drop(command); // Close the parent's copies of the worker's socket.
-        let deadline = Instant::now() + Duration::from_secs(45);
-        let mut pcm = Zeroizing::new(Vec::with_capacity(audio.samples.len() * 2));
-        for sample in audio.samples.iter() {
-            pcm.extend_from_slice(&sample.to_le_bytes());
+        Ok(Self {
+            socket,
+            _child: child,
+        })
+    }
+
+    pub(crate) fn recognize(
+        &mut self,
+        audio: &SpeechAudio,
+        cancel: &Cancellation,
+    ) -> Result<WindowSpeech> {
+        if audio.samples.is_empty() || audio.samples.len() > MAX_SPEECH_SAMPLES {
+            return Err(failed());
         }
+        let mut request = Zeroizing::new(Vec::with_capacity(4 + audio.samples.len() * 2));
+        request.extend_from_slice(&((audio.samples.len() * 2) as u32).to_le_bytes());
+        for sample in audio.samples.iter() {
+            request.extend_from_slice(&sample.to_le_bytes());
+        }
+        let deadline = Instant::now() + Duration::from_secs(45);
+        Self::transfer(&mut request, cancel, deadline, |remaining| {
+            self.socket.write(remaining)
+        })?;
+        drop(request);
+        let mut header = [0; 4];
+        Self::transfer(&mut header, cancel, deadline, |remaining| {
+            self.socket.read(remaining)
+        })?;
+        let size = u32::from_le_bytes(header) as usize;
+        if size == 0 || size > MAX_SPEECH_REPLY {
+            return Err(failed());
+        }
+        let mut reply = Zeroizing::new(vec![0; size]);
+        Self::transfer(&mut reply[..], cancel, deadline, |remaining| {
+            self.socket.read(remaining)
+        })?;
+        let response: WindowSpeech = serde_json::from_slice(&reply).map_err(|_| failed())?;
+        let text_bytes: usize = response
+            .segments
+            .iter()
+            .map(|part| part.text.len() + 1)
+            .sum();
+        if text_bytes.saturating_sub(1) > MAX_TRANSCRIPT_BYTES
+            || response.segments.len() > 64
+            || !(2..=3).contains(&response.language.len())
+            || !response.language.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return Err(failed());
+        }
+        Ok(response)
+    }
+
+    fn transfer(
+        buffer: &mut [u8],
+        cancel: &Cancellation,
+        deadline: Instant,
+        mut operation: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    ) -> Result<()> {
         let mut offset = 0;
-        let mut wrote_eof = false;
-        let mut reply = Zeroizing::new(Vec::with_capacity(MAX_REPLY));
-        let mut buffer = Zeroizing::new([0u8; 4096]);
-        let mut received_eof = false;
-        loop {
+        while offset < buffer.len() {
             if cancel.is_cancelled() {
                 return Err(InferenceError::new(
                     ErrorCode::Cancelled,
-                    "Dictation was cancelled.",
+                    "Speech recognition was cancelled.",
                 ));
             }
             if Instant::now() >= deadline {
@@ -136,55 +210,16 @@ impl SpeechRecognizer for WhisperProcess<'_> {
                     "Local speech recognition took too long.",
                 ));
             }
-            if !wrote_eof {
-                if offset < pcm.len() {
-                    match socket.write(&pcm[offset..]) {
-                        Ok(count) => offset += count,
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => return Err(failed()),
-                    }
+            match operation(&mut buffer[offset..]) {
+                Ok(0) => return Err(failed()),
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                if offset == pcm.len() {
-                    socket.shutdown(Shutdown::Write).map_err(|_| failed())?;
-                    pcm.zeroize();
-                    wrote_eof = true;
-                }
+                Err(_) => return Err(failed()),
             }
-            if !received_eof {
-                match socket.read(&mut buffer[..]) {
-                    Ok(0) => received_eof = true,
-                    Ok(count) if reply.len() + count <= MAX_REPLY => {
-                        reply.extend_from_slice(&buffer[..count])
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    _ => return Err(failed()),
-                }
-            }
-            if let Some(status) = child.0.try_wait().map_err(|_| failed())? {
-                if !status.success() {
-                    return Err(failed());
-                }
-                if received_eof {
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
-        let response: SpeechText = serde_json::from_slice(&reply).map_err(|_| failed())?;
-        if response.text.len() > MAX_TRANSCRIPT_BYTES
-            || !(2..=3).contains(&response.language.len())
-            || !response.language.bytes().all(|b| b.is_ascii_lowercase())
-        {
-            return Err(failed());
-        }
-        Ok(response)
+        Ok(())
     }
 }

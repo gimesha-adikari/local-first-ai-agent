@@ -88,6 +88,10 @@ pub const AUDIO_MIC: DataClass = DataClass {
     id: "core.audio-mic/1",
     sensitivity: Sensitivity::RawSensor,
 };
+pub const AUDIO_SYSTEM: DataClass = DataClass {
+    id: "core.audio-system/1",
+    sensitivity: Sensitivity::RawSensor,
+};
 pub const AUDIO_OTHERS: DataClass = DataClass {
     id: "core.audio-others/1",
     sensitivity: Sensitivity::OtherPeople,
@@ -139,6 +143,7 @@ impl Default for DataClasses {
             CAMERA_IMAGE,
             CAMERA_TEXT,
             AUDIO_MIC,
+            AUDIO_SYSTEM,
             AUDIO_OTHERS,
             SYNTHESIZED_AUDIO,
             TRANSCRIPT,
