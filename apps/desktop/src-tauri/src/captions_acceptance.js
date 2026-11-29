@@ -102,7 +102,8 @@ void (async () => {
         }, "Sway did not focus the independent Wayland client");
         check(peer.captionVisible, "Sway did not keep the floating caption window mapped");
         await status("stopped");
-        check(/cannot verify.*unfocused/.test(alert()), "Wayland fallback reason was missing");
+        check(alert().includes("Listening stopped because this window lost focus. Press Start to begin a new session."),
+          "Wayland focus-loss recovery message was missing");
         const stopped = await native("quiet");
         check(stopped.receipt.captureStopMs <= 250, "Wayland focus fallback exceeded its capture bound");
         steps.push({ waylandPeer: peer, fallback: alert(), captureStopMs: stopped.receipt.captureStopMs });

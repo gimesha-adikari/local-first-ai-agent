@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
+import { captionMessages } from "./caption-messages";
 import { errorMessage } from "./inference";
 import { recognitionLanguages } from "./speech";
 import {
@@ -226,6 +227,7 @@ export default function LiveCaptions() {
   }
 
   const status = phase ? labels[phase] : pending === "start" ? labels.starting : "Ready";
+  const { focusHint, alert } = captionMessages(setup?.canBackground, problem, view?.notice);
   // Keep listening settings inside the WebView. GTK opens single-row selects
   // in separate native popup windows that can cover the caption surface.
   const settingsRows = active ? 3 : undefined;
@@ -263,6 +265,7 @@ export default function LiveCaptions() {
       </div>
       {kind === "system_audio" && <p className="hint">Captions can include sound from any app playing through this output.</p>}
       {setup && !setup.modelAvailable && <p className="hint">Install Whisper Base under Models to start captions.</p>}
+      {focusHint && <p className="hint">{focusHint}</p>}
     </section>}
 
     <div className="caption-transport">
@@ -327,7 +330,7 @@ export default function LiveCaptions() {
       {view?.delayed && "Recognition is running behind. "}
       {skippedMs > 0 && `${(skippedMs / 1000).toFixed(1)} seconds of audio were skipped.`}
     </p>}
-    {(problem || view?.notice) && <p className="error-text caption-notice" role="alert">{problem ?? view?.notice}</p>}
+    {alert && <p className="error-text caption-notice" role="alert">{alert}</p>}
     <div ref={scroll} className="caption-transcript" role="log" aria-label="Caption transcript"
       tabIndex={0} onScroll={(event) => {
         const pane = event.currentTarget;
@@ -369,8 +372,7 @@ export default function LiveCaptions() {
         <p>{clock(view.receipt.durationMs)} elapsed · {clock(view.receipt.capturedMs)} captured · {clock(view.receipt.processedMs)} processed</p>
         <p>{view.receipt.interruptions} interruptions · {(view.receipt.discardedMs / 1000).toFixed(1)} seconds discarded</p>
         <p>{phase === "stopped" ? "Captions clear after two minutes or when closed." : "Captions are temporary. Session limit 30 minutes."}</p>
-      </details> : setup && <p>{setup.canBackground ? "Keep this window visible while listening."
-        : "This desktop can verify the listening indicator while this window has focus."}</p>}
+      </details> : setup?.canBackground && <p>Keep this window visible while listening.</p>}
     </footer>
   </main>;
 }

@@ -420,7 +420,7 @@ pub(crate) fn observe_window(window: &WebviewWindow) -> tauri::Result<()> {
         tauri::WindowEvent::Focused(false) if !x11 => {
             event_desk.lose_indicator(error(
                 ErrorCode::PolicyDenied,
-                "Listening ended because this desktop cannot verify the caption indicator when the window is unfocused.",
+                "Listening stopped because this window lost focus. Press Start to begin a new session.",
             ));
         }
         tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
