@@ -58,6 +58,13 @@ impl Engine {
 
     pub fn open_speech_model(&self, cancel: &Cancellation) -> Result<SpeechModel> {
         let lease = self.reserve()?;
+        Ok(SpeechModel {
+            file: self.verified_recognition_file(cancel)?,
+            _lease: lease,
+        })
+    }
+
+    pub(crate) fn verified_recognition_file(&self, cancel: &Cancellation) -> Result<File> {
         if self
             .platform
             .available_memory()
@@ -74,10 +81,7 @@ impl Engine {
                 "Install Whisper Base in Models to use voice input.",
             ));
         }
-        Ok(SpeechModel {
-            file: self.open_verified_speech_model(cancel)?,
-            _lease: lease,
-        })
+        self.open_verified_speech_model(cancel)
     }
 
     pub fn transcribe(

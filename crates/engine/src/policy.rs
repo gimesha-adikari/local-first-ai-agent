@@ -521,6 +521,19 @@ impl Policy {
         if operation.destination.is_some() {
             return Err(Denial::Locality);
         }
+        if operation.capability == TRANSCRIBE
+            && permission == Permission::Process
+            && operation.purpose == crate::captions::PURPOSE
+            && operation.retention == Retention::Session
+            && [
+                agent_core::audio::LiveAudioKind::Microphone,
+                agent_core::audio::LiveAudioKind::SystemAudio,
+            ]
+            .iter()
+            .any(|kind| operation.labels == kind.labels())
+        {
+            return Ok("builtin.live-captions/1");
+        }
         self.check_builtin_classes(&operation.labels)?;
         if operation.capability == TRANSCRIBE
             && permission == Permission::Process

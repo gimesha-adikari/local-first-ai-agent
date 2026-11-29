@@ -31,6 +31,7 @@ use storage::SqliteStore;
 
 pub mod attachments;
 pub mod audio;
+pub mod captions;
 pub mod chat;
 mod chat_session;
 pub mod credentials;

@@ -4,6 +4,9 @@ mod agent;
 mod attachments;
 mod bundled_model;
 mod camera;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod caption_windows;
+mod captions;
 mod capture;
 mod chat_context;
 mod commands;
@@ -99,6 +102,8 @@ fn run_desktop_instance(
             app.manage(Desktop { engine, agent });
             app.manage(panel::Panel::default());
             app.manage(camera::CameraDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(captions::linux::CaptionsDesk::default());
             #[cfg(target_os = "linux")]
             app.manage(voice::VoiceDesk::default());
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -139,6 +144,17 @@ fn run_desktop_instance(
             summon::shortcut_status,
             summon::configure_shortcut,
             panel::glance_show,
+            captions::captions_open,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_setup,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_pin,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_start,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_control,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_update,
             panel::glance_state,
             panel::glance_clipboard,
             panel::glance_run,

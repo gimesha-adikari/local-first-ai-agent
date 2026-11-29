@@ -52,3 +52,9 @@ export function speechPreferences(value: unknown, offer?: SpeechSettingsView["of
     rate: offer?.rate ? Math.max(offer.rate.min, Math.min(offer.rate.max, rate)) : offer ? 1 : rate,
   };
 }
+
+export const recognitionLanguages = [
+  ["", "Detect language"], ["en", "English"], ["es", "Spanish"], ["fr", "French"], ["de", "German"],
+  ["it", "Italian"], ["pt", "Portuguese"], ["ar", "Arabic"], ["hi", "Hindi"], ["ta", "Tamil"],
+  ["si", "Sinhala"], ["ja", "Japanese"], ["ko", "Korean"], ["zh", "Chinese"],
+];

@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDownIcon, MicIcon, Spinner, StopIcon } from "./icons";
 import { errorMessage } from "./inference";
 import { IconButton } from "./ui";
+import { recognitionLanguages } from "./speech";
 
 type Device = { id: string; name: string };
 type Setup = { modelAvailable: boolean; devices: Device[] };
@@ -11,11 +12,6 @@ type VoiceEvent = { stage: "recording"; seconds: number; level: number } | { sta
 type Session = { id: string; timer: number; cancelled: boolean };
 type Phase = "idle" | "loading" | "setup" | "starting" | "recording" | "stopping" | "recognizing";
 
-const languages = [
-  ["", "Detect language"], ["en", "English"], ["es", "Spanish"], ["fr", "French"], ["de", "German"],
-  ["it", "Italian"], ["pt", "Portuguese"], ["ar", "Arabic"], ["hi", "Hindi"], ["ta", "Tamil"],
-  ["si", "Sinhala"], ["ja", "Japanese"], ["ko", "Korean"], ["zh", "Chinese"],
-];
 
 export function VoiceInput(props: {
   conversationId: number | null;
@@ -196,7 +192,7 @@ export function VoiceInput(props: {
               {setup.devices.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
             </select></label>
             <label>Language <select value={language} onChange={(event) => setLanguage(event.currentTarget.value)}>
-              {languages.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              {recognitionLanguages.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select></label>
             <button type="button" className="primary-button small" disabled={!device} onClick={() => void record(device)}>Record</button>
           </>}

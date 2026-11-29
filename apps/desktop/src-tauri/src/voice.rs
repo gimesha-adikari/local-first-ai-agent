@@ -137,7 +137,7 @@ fn capture_error(failure: AudioFailure) -> InferenceError {
             ErrorCode::TimedOut,
             "The microphone delivered no audio. Check access and try again.",
         ),
-        AudioFailure::Unsupported => error(
+        AudioFailure::RouteUnverified | AudioFailure::Unsupported => error(
             ErrorCode::UnsupportedCapability,
             "The microphone returned an unsupported format.",
         ),
@@ -240,9 +240,9 @@ pub(crate) async fn voice_start(
     }
     speech_process::executable()?;
     #[cfg(target_arch = "x86_64")]
-    let microphone = window
+    let capture = window
         .state::<crate::speech_output::SpeechDesk>()
-        .microphone()?;
+        .capture()?;
     let job = Arc::new(Job {
         id: request.id.clone(),
         cancel: Cancellation::default(),
@@ -273,7 +273,7 @@ pub(crate) async fn voice_start(
     let worker_job = Arc::clone(&job);
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_arch = "x86_64")]
-        let _microphone = microphone;
+        let _capture = capture;
         let result = (|| {
             let model = engine.open_speech_model(&worker_job.cancel)?;
             let indicator = || {

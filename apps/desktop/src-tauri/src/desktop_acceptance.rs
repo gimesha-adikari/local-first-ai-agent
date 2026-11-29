@@ -1816,3 +1816,288 @@ fn speech_output_desktop_fixture() {
         Duration::from_secs(175),
     );
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "uses virtual PipeWire inputs and sinks, supplied Whisper and Chat models, and the packaged Live captions WebView"]
+fn captions_desktop_fixture() {
+    use std::io;
+
+    let profile = isolated_profile();
+    std::fs::write(profile.join("fixture-pid"), std::process::id().to_string()).unwrap();
+    let mode = std::env::var("AGENT_CAPTION_FIXTURE_MODE").unwrap_or_else(|_| "lifecycle".into());
+    run_webview_fixture_with_worker(
+        profile,
+        format!(
+            "window.__captionFixtureMode = {mode:?};\n{}",
+            include_str!("captions_acceptance.js")
+        ),
+        "document.documentElement.dataset.captionResult || ''",
+        move |main| {
+            let desktop = main.state::<crate::commands::Desktop>();
+            let engine = &desktop.engine;
+            let whisper = std::env::var_os("AGENT_CAPTION_FIXTURE_MODEL").unwrap();
+            let mut path = engine.database_path().as_os_str().to_owned();
+            path.push(".models");
+            let files = crate::model_files::PrivateModelFiles::open(&PathBuf::from(path)).unwrap();
+            let artifact = engine::manifest::WHISPER_BASE;
+            let mut staged = files
+                .open(&format!("{}.partial.bin", artifact.key), true, true)
+                .unwrap();
+            io::copy(&mut std::fs::File::open(whisper).unwrap(), &mut staged).unwrap();
+            staged.sync_all().unwrap();
+            let chat = PathBuf::from(std::env::var_os("AGENT_CAPTION_FIXTURE_CHAT").unwrap());
+            let settings = ModelSettings {
+                model: ModelConfig {
+                    context_length: 1024,
+                    threads: 2,
+                },
+                max_tokens: 16,
+                ..ModelSettings::default()
+            };
+            let model = {
+                let mut db = engine.store().lock().unwrap();
+                db.begin_model_download(artifact.key, artifact.sha256)
+                    .unwrap();
+                db.set_model_download_phase(artifact.key, "ready", None)
+                    .unwrap();
+                let model = db
+                    .remember_model(&chat, "fixture-chat.gguf", settings)
+                    .unwrap();
+                db.set_model_settings(model.id, settings, false).unwrap();
+                model
+            };
+            tauri::async_runtime::block_on(engine.load_model(model.id, settings)).unwrap();
+            let main = main.app_handle().get_webview_window("main").unwrap();
+            let mode = mode.clone();
+            thread::spawn(move || caption_fixture_drive(main, mode));
+        },
+        || InferenceWorker::spawn(inference::LlamaProvider::default),
+        Duration::from_secs(185),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn caption_fixture_graph() -> Value {
+    let output = std::process::Command::new("pw-dump").output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn caption_fixture_route() -> Option<Value> {
+    let graph = caption_fixture_graph();
+    let objects = graph.as_array().unwrap();
+    let capture = objects.iter().find(|node| {
+        node["type"] == "PipeWire:Interface:Node"
+            && node["info"]["props"]["media.name"] == "Live captions"
+    })?;
+    let route = objects.iter().find(|link| {
+        link["type"] == "PipeWire:Interface:Link" && link["info"]["input-node-id"] == capture["id"]
+    })?;
+    let source = objects
+        .iter()
+        .find(|node| node["id"] == route["info"]["output-node-id"])?;
+    let port = objects
+        .iter()
+        .find(|node| node["id"] == route["info"]["output-port-id"])?;
+    Some(json!({
+        "target": source["info"]["props"]["node.name"],
+        "monitor": port["info"]["props"]["port.monitor"].as_bool().unwrap_or(false)
+            || port["info"]["props"]["port.monitor"] == "true",
+    }))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String) {
+    let app = main.app_handle().clone();
+    let desk = app.state::<crate::captions::linux::CaptionsDesk>();
+    let samples = PathBuf::from(std::env::var_os("AGENT_CAPTION_FIXTURE_SAMPLES").unwrap());
+    let started = Instant::now();
+    let mut opened = false;
+    let mut closed = false;
+    let mut previous = String::new();
+    let mut children: Vec<std::process::Child> = Vec::new();
+    if mode == "overload" {
+        desk.fixture_delay(8500);
+    }
+    let play = |file: &str, target: &str| {
+        std::process::Command::new("pw-play")
+            .arg(format!("--target=fixture-sink-{target}"))
+            .arg(samples.join(file))
+            .spawn()
+            .unwrap()
+    };
+    while started.elapsed() < Duration::from_secs(180) {
+        children.retain_mut(|child| child.try_wait().unwrap().is_none());
+        let Some(pane) = app.get_webview_window("captions") else {
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        };
+        if !opened {
+            if eval_json(
+                &pane,
+                "JSON.stringify(Boolean(document.querySelector('.caption-window')))",
+            ) != Some(json!(true))
+            {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            let stage = if closed { "reopened" } else { &mode };
+            pane.eval(format!(
+                "window.__captionFixtureMode = {stage:?};\n{}",
+                include_str!("captions_acceptance.js")
+            ))
+            .unwrap();
+            opened = true;
+            previous.clear();
+        }
+        let command = eval_json(
+            &pane,
+            "JSON.stringify(document.documentElement.dataset.captionRequest || '')",
+        )
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+        if command.is_empty() || command == previous {
+            thread::sleep(Duration::from_millis(45));
+            continue;
+        }
+        previous = command.clone();
+        let (serial, action) = command.split_once(':').unwrap();
+        let reply = match action {
+            "mic-speech" => {
+                children.push(play("en.wav", "A"));
+                children.push(play("es.wav", "B"));
+                json!({})
+            }
+            "system-speech" => {
+                children.push(play("es.wav", "B"));
+                children.push(play("en.wav", "A"));
+                json!({})
+            }
+            "paused-audio" => {
+                children.push(play("en.wav", "A"));
+                json!({})
+            }
+            "noise" => {
+                for child in &mut children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                children.clear();
+                children.push(play("noise.wav", "A"));
+                json!({})
+            }
+            "continuous" => {
+                children.push(play("continuous.wav", "B"));
+                json!({})
+            }
+            "route" => caption_fixture_route()
+                .unwrap_or_else(|| json!({"error":"No linked PipeWire capture route"})),
+            "stats" => desk.fixture_stats(),
+            "quiet" => {
+                let graph = caption_fixture_graph();
+                if graph.as_array().unwrap().iter().any(|node| {
+                    node["type"] == "PipeWire:Interface:Node"
+                        && node["info"]["props"]["media.name"] == "Live captions"
+                }) {
+                    json!({"error":"Capture node still present"})
+                } else {
+                    desk.fixture_stats()
+                }
+            }
+            "chat" => {
+                let desktop = app.state::<crate::commands::Desktop>();
+                let engine = &desktop.engine;
+                let original = engine.inference_status().unwrap();
+                main.set_focus().unwrap();
+                let conversation = engine.create_conversation().unwrap();
+                struct DiscardEvents;
+                impl engine::chat::ChatEventSink for DiscardEvents {
+                    fn send(&self, _: engine::chat::ChatEvent) {}
+                }
+                let answer = tauri::async_runtime::block_on(engine.send_message(
+                    conversation.id,
+                    "Reply with the word ready.".into(),
+                    Default::default(),
+                    std::sync::Arc::new(DiscardEvents),
+                ));
+                let still_listening = desk.fixture_stats()["phase"] == "listening";
+                pane.set_focus().unwrap();
+                json!({"activeChatModel": original.model.is_some(), "chatGenerated": answer.is_ok(), "captionStillVisible": still_listening})
+            }
+            "disconnect" => {
+                let graph = caption_fixture_graph();
+                let objects = graph.as_array().unwrap();
+                let sink = objects
+                    .iter()
+                    .find(|node| node["info"]["props"]["node.name"] == "fixture-sink-B")
+                    .unwrap();
+                let client = objects
+                    .iter()
+                    .find(|node| node["id"] == sink["info"]["props"]["client.id"])
+                    .unwrap();
+                let props = &client["info"]["props"];
+                let pid = props
+                    .get("pipewire.sec.pid")
+                    .unwrap_or(&props["application.process.id"]);
+                let pid = pid
+                    .as_u64()
+                    .map_or_else(|| pid.as_str().unwrap().to_owned(), |pid| pid.to_string());
+                assert!(
+                    std::process::Command::new("kill")
+                        .arg(pid)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                json!({})
+            }
+            "reopened" => {
+                main.eval("document.documentElement.dataset.captionReopened = 'yes'")
+                    .unwrap();
+                break;
+            }
+            action if action.starts_with("done=") => {
+                let payload: Value = serde_json::from_str(&action[5..]).unwrap();
+                let result = if payload.is_array() {
+                    json!({"pass": true, "steps": payload})
+                } else {
+                    payload
+                };
+                main.eval(format!(
+                    "document.documentElement.dataset.captionResult = {:?};",
+                    result.to_string()
+                ))
+                .unwrap();
+                break;
+            }
+            action if action.starts_with("close=") => {
+                pane.close().unwrap();
+                let until = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < until
+                    && (app.get_webview_window("captions").is_some()
+                        || caption_fixture_route().is_some())
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert!(desk.fixture_stats().is_null());
+                assert!(caption_fixture_route().is_none());
+                closed = true;
+                opened = false;
+                main.eval(format!("document.documentElement.dataset.captionSteps = {:?}; document.documentElement.dataset.captionClosed = 'yes';", &action[6..])).unwrap();
+                continue;
+            }
+            _ => json!({"error":"Unexpected fixture action"}),
+        };
+        pane.eval(format!(
+            "document.documentElement.dataset.captionReply = {:?};",
+            format!("{serial}:{reply}")
+        ))
+        .unwrap();
+    }
+    for mut child in children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

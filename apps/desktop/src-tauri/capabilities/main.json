@@ -8,6 +8,7 @@
     "allow-shortcut-status",
     "allow-configure-shortcut",
     "allow-glance-show",
+    "allow-captions-open",
     "allow-bootstrap",
     "allow-database-recovery-key",
     "allow-list-conversations",

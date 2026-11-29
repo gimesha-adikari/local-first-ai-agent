@@ -44,7 +44,7 @@ struct Desk {
 struct Admission {
     current: Option<Arc<Job>>,
     running: usize,
-    microphone: bool,
+    capture: bool,
     revoked: VecDeque<String>,
 }
 
@@ -74,12 +74,12 @@ impl Drop for PlayGuard {
     }
 }
 
-pub(crate) struct MicrophoneGuard(Arc<Desk>);
+pub(crate) struct AudioCaptureGuard(Arc<Desk>);
 
-impl Drop for MicrophoneGuard {
+impl Drop for AudioCaptureGuard {
     fn drop(&mut self) {
         if let Ok(mut state) = self.0.state.lock() {
-            state.microphone = false;
+            state.capture = false;
         }
     }
 }
@@ -88,10 +88,10 @@ fn unavailable() -> InferenceError {
     InferenceError::new(ErrorCode::WorkerStopped, "Read aloud stopped unexpectedly.")
 }
 
-fn mic_busy() -> InferenceError {
+fn capture_busy() -> InferenceError {
     InferenceError::new(
         ErrorCode::Busy,
-        "Finish voice input or stop playback before using the other.",
+        "Stop captions, finish dictation, or stop playback before starting another speech operation.",
     )
 }
 
@@ -101,8 +101,8 @@ impl SpeechDesk {
         if state.revoked.contains(&id) {
             return Err(cancelled());
         }
-        if state.microphone {
-            return Err(mic_busy());
+        if state.capture {
+            return Err(capture_busy());
         }
         if state.running >= 2 || state.current.as_ref().is_some_and(|job| job.id == id) {
             return Err(InferenceError::new(
@@ -125,13 +125,13 @@ impl SpeechDesk {
         })
     }
 
-    pub(crate) fn microphone(&self) -> Result<MicrophoneGuard> {
+    pub(crate) fn capture(&self) -> Result<AudioCaptureGuard> {
         let mut state = self.0.state.lock().map_err(|_| unavailable())?;
-        if state.microphone || state.running != 0 {
-            return Err(mic_busy());
+        if state.capture || state.running != 0 {
+            return Err(capture_busy());
         }
-        state.microphone = true;
-        Ok(MicrophoneGuard(Arc::clone(&self.0)))
+        state.capture = true;
+        Ok(AudioCaptureGuard(Arc::clone(&self.0)))
     }
 
     pub(crate) fn clear_assets(&self) {
@@ -412,4 +412,23 @@ fn play(
 
 fn send(events: &Channel<Event>, event: Event) -> Result<()> {
     events.send(event).map_err(|_| cancelled())
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn capture_and_read_aloud_share_one_admission_slot() {
+        let desk = SpeechDesk::default();
+        let capture = desk.capture().unwrap();
+        assert!(matches!(desk.capture(), Err(error) if error.code == ErrorCode::Busy));
+        assert!(matches!(desk.register("one".into()), Err(error) if error.code == ErrorCode::Busy));
+        drop(capture);
+
+        let playback = desk.register("one".into()).unwrap();
+        assert!(matches!(desk.capture(), Err(error) if error.code == ErrorCode::Busy));
+        drop(playback);
+        assert!(desk.capture().is_ok());
+    }
 }

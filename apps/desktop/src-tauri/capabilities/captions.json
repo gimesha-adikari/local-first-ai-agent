@@ -1,0 +1,12 @@
+{
+  "identifier": "captions",
+  "description": "Create and control an ephemeral local transcription session for one selected audio source.",
+  "windows": ["captions"],
+  "permissions": [
+    "allow-captions-setup",
+    "allow-captions-pin",
+    "allow-captions-start",
+    "allow-captions-control",
+    "allow-captions-update"
+  ]
+}
