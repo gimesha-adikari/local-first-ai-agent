@@ -2,7 +2,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, RecvTimeoutError, TrySendError},
+        mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError},
     },
     time::{Duration, Instant},
 };
@@ -15,7 +15,7 @@ use agent_core::{
 };
 use engine::{
     Engine,
-    captions::{CaptionSegment, CaptionSource, MAX_SESSION, RETENTION, Transcript},
+    captions::{CaptionPreview, CaptionSegment, CaptionSource, MAX_SESSION, RETENTION, Transcript},
 };
 use gtk::{gdk, glib::translate::ToGlibPtr, prelude::*};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,7 @@ use crate::{
 
 const INDICATOR: Duration = Duration::from_millis(195);
 const ARM_TIMEOUT: Duration = Duration::from_secs(2);
+const PREVIEW_INTERVAL_MS: u64 = 800;
 
 #[derive(Clone, Default)]
 pub(crate) struct CaptionsDesk(Arc<Desk>);
@@ -78,6 +79,7 @@ struct Run {
     started: Instant,
     captured: AtomicU64,
     waiting: AtomicU64,
+    preview_interval: AtomicU64,
 }
 
 impl Run {
@@ -98,6 +100,7 @@ impl Run {
             started: Instant::now(),
             captured: AtomicU64::new(0),
             waiting: AtomicU64::new(0),
+            preview_interval: AtomicU64::new(PREVIEW_INTERVAL_MS),
         })
     }
 
@@ -156,6 +159,9 @@ struct Receipt {
     discarded_ms: u64,
     recognition_ms: u64,
     windows: u64,
+    partial_updates: u64,
+    partial_recognition_ms: u64,
+    first_partial_ms: Option<u64>,
     interruptions: u32,
     ready_ms: Option<u64>,
     first_caption_ms: Option<u64>,
@@ -181,6 +187,9 @@ impl Receipt {
             discarded_ms: 0,
             recognition_ms: 0,
             windows: 0,
+            partial_updates: 0,
+            partial_recognition_ms: 0,
+            first_partial_ms: None,
             interruptions: 0,
             ready_ms: None,
             first_caption_ms: None,
@@ -216,6 +225,7 @@ pub(crate) struct Snapshot {
     phase: Phase,
     delayed: bool,
     segments: Vec<CaptionSegment>,
+    provisional: Option<CaptionPreview>,
     notice: Option<String>,
     receipt: Receipt,
     retention_ms: Option<u64>,
@@ -334,6 +344,7 @@ impl CaptionsDesk {
 
 impl Session {
     fn end(&mut self, reason: String) {
+        self.transcript.clear_preview();
         self.translations.cancel();
         self.notice = Some(reason);
         self.receipt.interruptions += 1;
@@ -357,6 +368,7 @@ impl Session {
     }
 
     fn stop(&mut self) {
+        self.transcript.clear_preview();
         self.translations.cancel();
         self.phase = Phase::Stopped;
         self.receipt.duration_ms = elapsed_ms(self.started.elapsed());
@@ -600,12 +612,14 @@ pub(crate) fn captions_control(
         .ok_or_else(invalid)?;
     match control {
         Control::Pause if session.phase.observing() => {
+            session.transcript.clear_preview();
             session.translations.cancel();
             session.phase = Phase::Pausing;
             session.receipt.interruptions += 1;
             session.run.as_ref().ok_or_else(invalid)?.cancel();
         }
         Control::Stop if session.phase != Phase::Stopped => {
+            session.transcript.clear_preview();
             session.translations.cancel();
             if let Some(run) = &session.run {
                 session.phase = Phase::Stopping;
@@ -691,6 +705,7 @@ pub(crate) fn captions_update(
             .filter(|segment| segment.id > after)
             .cloned()
             .collect(),
+        provisional: session.transcript.provisional().cloned(),
         notice: session.notice.clone(),
         translation: session.translations.snapshot(translation_revision),
         receipt: session.current_receipt(),
@@ -811,10 +826,14 @@ fn run_caption(desk: &CaptionsDesk, engine: &Arc<Engine>, run: &Run) -> Result<(
     let remaining = MAX_SESSION.saturating_sub(started.elapsed());
     let lease = engine.authorize_captions(run.source.clone(), remaining, run.cancel.clone())?;
     let file = engine.open_caption_model(&lease)?;
-    let mut worker = WhisperSession::open(&file, run.language.as_deref(), true)?;
+    let mut worker = WhisperSession::open_live(&file, run.language.as_deref(), &run.cancel)?;
     let live = || !run.cancel.is_cancelled() && run.marked() && lease.is_live();
 
     let (send, receive) = mpsc::sync_channel::<Window>(1);
+    let latest_preview = Mutex::new(None::<Window>);
+    // A close watermark prevents a slow preview from publishing after the
+    // capture thread has already queued or dropped its final window.
+    let closed_window = AtomicU64::new(0);
     std::thread::scope(|scope| {
         let capture = scope.spawn(|| {
             let mut windowing = None;
@@ -836,18 +855,31 @@ fn run_caption(desk: &CaptionsDesk, engine: &Arc<Engine>, run: &Run) -> Result<(
                         });
                         let offset =
                             elapsed_ms(started.elapsed()).saturating_sub(ms(samples.len() as u64));
-                        Windows::new(device.kind, offset)
+                        Windows::new(device.kind, offset, run.language.is_none())
                     });
-                    windows.push(samples, |window| {
-                        let unique_ms = window.duration_ms - window.overlap_ms;
-                        run.waiting.fetch_add(1, Ordering::Relaxed);
-                        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-                            send.try_send(window)
-                        {
-                            run.waiting.fetch_sub(1, Ordering::Relaxed);
-                            desk.update(id, |session| session.receipt.skipped_ms += unique_ms);
-                        }
-                    });
+                    windows.push(
+                        samples,
+                        run.preview_interval.load(Ordering::Relaxed),
+                        |window| {
+                            if !window.finalized {
+                                if run.waiting.load(Ordering::Relaxed) == 0
+                                    && let Ok(mut latest) = latest_preview.try_lock()
+                                {
+                                    *latest = Some(window);
+                                }
+                                return;
+                            }
+                            closed_window.store(window.offset_ms + 1, Ordering::Release);
+                            let unique_ms = window.duration_ms - window.overlap_ms;
+                            run.waiting.fetch_add(1, Ordering::Relaxed);
+                            if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
+                                send.try_send(window)
+                            {
+                                run.waiting.fetch_sub(1, Ordering::Relaxed);
+                                desk.update(id, |session| session.receipt.skipped_ms += unique_ms);
+                            }
+                        },
+                    );
                 },
             );
             // The PipeWire handle and its callback buffers have already dropped.
@@ -871,16 +903,38 @@ fn run_caption(desk: &CaptionsDesk, engine: &Arc<Engine>, run: &Run) -> Result<(
             if !live() {
                 break Ok(());
             }
-            let window = match receive.recv_timeout(Duration::from_millis(20)) {
+            let window = match receive.try_recv() {
                 Ok(window) => window,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break Ok(()),
+                Err(TryRecvError::Disconnected) => break Ok(()),
+                Err(TryRecvError::Empty) => {
+                    let pending = latest_preview
+                        .lock()
+                        .ok()
+                        .and_then(|mut latest| latest.take());
+                    if let Some(window) = pending {
+                        window
+                    } else {
+                        match receive.recv_timeout(Duration::from_millis(15)) {
+                            Ok(window) => window,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => break Ok(()),
+                        }
+                    }
+                }
             };
-            run.waiting.fetch_sub(1, Ordering::Relaxed);
+            if window.finalized {
+                run.waiting.fetch_sub(1, Ordering::Relaxed);
+            } else if run.waiting.load(Ordering::Relaxed) > 0
+                || closed_window.load(Ordering::Acquire) > window.offset_ms
+            {
+                continue;
+            }
             if !live() {
-                desk.update(id, |session| {
-                    session.receipt.discarded_ms += window.duration_ms - window.overlap_ms
-                });
+                if window.finalized {
+                    desk.update(id, |session| {
+                        session.receipt.discarded_ms += window.duration_ms - window.overlap_ms
+                    });
+                }
                 break Ok(());
             }
             #[cfg(test)]
@@ -894,18 +948,72 @@ fn run_caption(desk: &CaptionsDesk, engine: &Arc<Engine>, run: &Run) -> Result<(
             let Window {
                 audio,
                 offset_ms,
+                speech_start_ms,
                 speech_end_ms,
                 overlap_ms,
                 duration_ms,
+                finalized,
                 submitted,
             } = window;
             let mut elapsed = None;
             let recognized = engine.recognize_caption_window(&lease, audio, |audio, cancel| {
                 let decode = Instant::now();
-                let response = worker.recognize(audio, cancel);
+                let response = worker.recognize(audio, cancel, !finalized);
                 elapsed = Some(elapsed_ms(decode.elapsed()));
                 response
             });
+            if !finalized {
+                #[cfg(test)]
+                if std::env::var_os("AGENT_CAPTION_FIXTURE_METRICS").is_some() {
+                    eprintln!(
+                        "caption preview request: id={id} audio_ms={duration_ms} decode_ms={elapsed:?} reply_segments={:?}",
+                        recognized
+                            .as_ref()
+                            .ok()
+                            .and_then(|result| result.as_ref())
+                            .map(|reply| reply.segments.len())
+                    );
+                }
+                if let Some(elapsed) = elapsed {
+                    let interval = (elapsed * 2 + 120).clamp(PREVIEW_INTERVAL_MS, 2_400);
+                    let previous = run.preview_interval.load(Ordering::Relaxed);
+                    run.preview_interval
+                        .store((interval + previous) / 2, Ordering::Relaxed);
+                    desk.update(id, |session| {
+                        session.receipt.partial_recognition_ms += elapsed
+                    });
+                } else if recognized
+                    .as_ref()
+                    .is_err_and(|failure| failure.code == ErrorCode::Busy)
+                {
+                    run.preview_interval.fetch_max(1_600, Ordering::Relaxed);
+                }
+                // Recheck in the session lock before publishing.
+                match recognized {
+                    Ok(Some(result)) => publish(
+                        desk,
+                        engine,
+                        run,
+                        result,
+                        CaptionWindow {
+                            offset_ms,
+                            duration_ms,
+                            overlap_ms,
+                            speech_start_ms,
+                            speech_end_ms,
+                            submitted,
+                        },
+                        Some(&closed_window),
+                    ),
+                    Ok(None)
+                    | Err(InferenceError {
+                        code: ErrorCode::Busy | ErrorCode::Cancelled,
+                        ..
+                    }) => {}
+                    Err(error) => break Err(error),
+                }
+                continue;
+            }
             desk.update(id, |session| {
                 if let Some(elapsed) = elapsed {
                     session.receipt.attempted_ms += duration_ms;
@@ -925,19 +1033,28 @@ fn run_caption(desk: &CaptionsDesk, engine: &Arc<Engine>, run: &Run) -> Result<(
                 }
             });
             match recognized {
-                Ok(Some(result)) => append(
+                Ok(Some(result)) => publish(
                     desk,
                     engine,
                     run,
                     result,
-                    offset_ms,
-                    speech_end_ms,
-                    duration_ms,
-                    overlap_ms,
-                    submitted,
+                    CaptionWindow {
+                        offset_ms,
+                        duration_ms,
+                        overlap_ms,
+                        speech_start_ms,
+                        speech_end_ms,
+                        submitted,
+                    },
+                    None,
                 ),
-                Ok(None) => {}
-                Err(error) if matches!(error.code, ErrorCode::Busy | ErrorCode::Cancelled) => {}
+                Ok(None)
+                | Err(InferenceError {
+                    code: ErrorCode::Busy | ErrorCode::Cancelled,
+                    ..
+                }) => {
+                    desk.update(id, |session| session.transcript.clear_preview());
+                }
                 Err(error) => break Err(error),
             }
         };
@@ -957,42 +1074,68 @@ fn run_caption(desk: &CaptionsDesk, engine: &Arc<Engine>, run: &Run) -> Result<(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append(
+struct CaptionWindow {
+    offset_ms: u64,
+    duration_ms: u64,
+    overlap_ms: u64,
+    speech_start_ms: u64,
+    speech_end_ms: u64,
+    submitted: Instant,
+}
+
+fn publish(
     desk: &CaptionsDesk,
     engine: &Arc<Engine>,
     run: &Run,
     result: WindowSpeech,
-    offset_ms: u64,
-    speech_end_ms: u64,
-    duration_ms: u64,
-    overlap_ms: u64,
-    submitted: Instant,
+    window: CaptionWindow,
+    preview_watermark: Option<&AtomicU64>,
 ) {
     desk.update(run.session_id, |session| {
-        if session.phase.observing() && !run.cancel.is_cancelled() && run.marked() {
-            let mut new = 0;
-            let mut schedule = false;
-            for segment in session.transcript.append(offset_ms, duration_ms, overlap_ms, result, session.source.kind) {
-                new += 1;
-                schedule |= session.translations.submit(segment);
-            }
-            if schedule {
-                translation::spawn(desk.clone(), Arc::clone(engine), run.session_id);
-            }
-            if new > 0 {
-                let elapsed = elapsed_ms(run.session_start.elapsed());
-                session.receipt.first_caption_ms.get_or_insert(elapsed);
-                session.receipt.last_finalization_ms = Some(elapsed.saturating_sub(speech_end_ms));
-            }
+        if !session.phase.observing() || run.cancel.is_cancelled() || !run.marked()
+            || preview_watermark.is_some_and(|closed| closed.load(Ordering::Acquire) > window.offset_ms)
+        {
+            return;
+        }
+        let CaptionWindow {offset_ms, duration_ms, overlap_ms, speech_start_ms, speech_end_ms, submitted} = window;
+        let before = session.transcript.provisional().cloned();
+        let mut new = 0;
+        let mut schedule = false;
+        let mut accept = |segment: &CaptionSegment| {
+            new += 1;
+            schedule |= session.translations.submit(segment);
+        };
+        if preview_watermark.is_some() {
+            session.transcript.preview(offset_ms, duration_ms, overlap_ms, result, session.source.kind).for_each(&mut accept);
+        } else {
+            session.transcript.append(offset_ms, duration_ms, overlap_ms, result, session.source.kind).for_each(&mut accept);
+        }
+        if schedule {
+            translation::spawn(desk.clone(), Arc::clone(engine), run.session_id);
+        }
+        let elapsed = elapsed_ms(run.session_start.elapsed());
+        if let Some(provisional) = session.transcript.provisional()
+            && before.as_ref() != Some(provisional)
+        {
+            session.receipt.partial_updates += 1;
+            session.receipt.first_partial_ms.get_or_insert(elapsed);
             #[cfg(test)]
             if std::env::var_os("AGENT_CAPTION_FIXTURE_METRICS").is_some() {
-                eprintln!("caption window: audio_ms={duration_ms} end_to_final_ms={} queued_and_decode_ms={} segments={new}",
-                    elapsed_ms(run.session_start.elapsed()).saturating_sub(speech_end_ms), elapsed_ms(submitted.elapsed()));
+                eprintln!("caption partial: id={} at_ms={elapsed} onset_to_preview_ms={} decode_queue_ms={} language={}",
+                    run.session_id, elapsed.saturating_sub(speech_start_ms), elapsed_ms(submitted.elapsed()), provisional.language);
             }
         }
+        if new > 0 {
+            session.receipt.first_caption_ms.get_or_insert(elapsed);
+            session.receipt.last_finalization_ms = Some(elapsed.saturating_sub(speech_end_ms));
+        }
+        #[cfg(test)]
+        if preview_watermark.is_none() && std::env::var_os("AGENT_CAPTION_FIXTURE_METRICS").is_some() {
+            eprintln!("caption window: audio_ms={duration_ms} end_to_final_ms={} queued_and_decode_ms={} segments={new}",
+                elapsed.saturating_sub(speech_end_ms), elapsed_ms(submitted.elapsed()));
+        }
+        let _ = (speech_start_ms, submitted);
     });
-    let _ = submitted;
 }
 
 #[cfg(test)]
@@ -1022,6 +1165,8 @@ impl CaptionsDesk {
                     "phase": session.phase,
                     "receipt": session.current_receipt(),
                     "segments": session.transcript.segments().len(),
+                    "transcript": session.transcript.segments(),
+                    "provisional": session.transcript.provisional(),
                     "translation": session.translations.snapshot(None),
                     "waiting": session.run.as_ref().map(|run| run.waiting.load(Ordering::Relaxed)),
                 })

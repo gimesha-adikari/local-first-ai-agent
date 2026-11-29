@@ -6,16 +6,29 @@ fn main() {
     use std::io::{self, Read, Write};
 
     use agent_core::audio::{
-        MAX_SPEECH_REPLY, MAX_SPEECH_SAMPLES, MAX_TRANSCRIPT_BYTES, RecognizedSegment, SPEECH_RATE,
-        WindowSpeech,
+        MAX_SPEECH_REPLY, MAX_SPEECH_SAMPLES, MAX_TRANSCRIPT_BYTES, RecognizedSegment,
+        SPEECH_PREVIEW_FLAG, SPEECH_RATE, WindowSpeech,
     };
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
     use zeroize::Zeroizing;
 
+    fn params(threads: usize, language: Option<&str>) -> FullParams<'_, 'static> {
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_n_threads(threads as i32);
+        params.set_language(language);
+        params.set_no_context(true);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        params
+    }
+
     fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut args = std::env::args().skip(1);
         let language = args.next().ok_or("missing language")?;
-        let live = args.next().as_deref() == Some("live");
+        let mode = args.next();
+        let progressive = mode.as_deref() == Some("progressive");
+        let live = progressive || mode.as_deref() == Some("live");
         let language = if language == "auto" {
             None
         } else if language.len() <= 3
@@ -34,6 +47,22 @@ fn main() {
         let mut state = model.create_state()?;
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(3));
+        let mut candidate = None;
+        let mut stable = None;
+
+        if progressive {
+            if language.is_none() {
+                // Whisper auto-detection runs before applying the request's
+                // context. Prime the resident state with a compact context
+                // before processing any real audio.
+                let mut warm = params(threads, Some("en"));
+                warm.set_audio_ctx(160);
+                state.full(warm, &[0.0; SPEECH_RATE / 4])?;
+            }
+            output.write_all(b"R")?;
+            output.flush()?;
+        }
 
         loop {
             let mut header = [0; 4];
@@ -41,7 +70,12 @@ fn main() {
                 return Ok(());
             }
             input.read_exact(&mut header[1..])?;
-            let size = u32::from_le_bytes(header) as usize;
+            let mut size = u32::from_le_bytes(header);
+            let provisional = progressive && size & SPEECH_PREVIEW_FLAG != 0;
+            if provisional {
+                size &= !SPEECH_PREVIEW_FLAG;
+            }
+            let size = size as usize;
             if !(SPEECH_RATE / 2..=MAX_SPEECH_SAMPLES * 2).contains(&size)
                 || !size.is_multiple_of(2)
             {
@@ -59,15 +93,20 @@ fn main() {
             );
             drop(bytes);
 
-            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-            params.set_n_threads(
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(3)) as i32,
-            );
-            params.set_language(language);
-            params.set_no_context(true);
-            params.set_print_progress(false);
-            params.set_print_realtime(false);
-            params.set_print_timestamps(false);
+            let identified = if progressive && language.is_none() && stable.is_none() {
+                state.pcm_to_mel(&pcm, threads)?;
+                let (id, probabilities) = state.lang_detect(0, threads)?;
+                whisper_rs::get_lang_str(id).zip(probabilities.get(id as usize).copied())
+            } else {
+                None
+            };
+            let selected = language.or(stable).or(identified.map(|(code, _)| code));
+            let mut params = params(threads, selected);
+            if provisional {
+                // Short prefixes often trigger several expensive fallback
+                // decodes. Reserve those retries for the final window.
+                params.set_temperature_inc(0.0);
+            }
             if live {
                 // 20 ms encoder frames, with silence padding at the end.
                 // Keep context far below the default 30 seconds for short windows.
@@ -75,6 +114,7 @@ fn main() {
                 params.set_audio_ctx((frames + 64).clamp(128, 1500) as i32);
             }
             state.full(params, &pcm)?;
+            let sample_count = pcm.len();
             drop(pcm);
 
             let mut segments = Vec::new();
@@ -98,12 +138,21 @@ fn main() {
                     text: value.to_owned(),
                 });
             }
-            let detected = language
+            let detected = selected
                 .or_else(|| whisper_rs::get_lang_str(state.full_lang_id_from_state()))
-                .unwrap_or("und")
-                .to_owned();
+                .unwrap_or("und");
+            if let Some((code, confidence)) = identified {
+                let evidence = (confidence >= 0.50 && !segments.is_empty()).then_some(code);
+                if evidence.is_some()
+                    && candidate == evidence
+                    && sample_count >= SPEECH_RATE * 17 / 10
+                {
+                    stable = evidence;
+                }
+                candidate = evidence;
+            }
             let reply = Zeroizing::new(serde_json::to_vec(&WindowSpeech {
-                language: detected,
+                language: detected.to_owned(),
                 segments,
             })?);
             if reply.len() > MAX_SPEECH_REPLY {

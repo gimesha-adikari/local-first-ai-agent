@@ -22,6 +22,7 @@ void (async () => {
   const click = async (name) => (await waitFor(() => button(name), `Missing ${name}`)).click();
   const phase = () => document.querySelector("[data-caption-phase]")?.dataset.captionPhase;
   const status = (expected) => waitFor(() => phase() === expected, `Expected ${expected}`);
+  const provisional = () => document.querySelector(".caption-provisional p");
   const text = () => document.querySelector(".caption-transcript ol")?.textContent ?? "";
   const alert = () => document.querySelector(".caption-notice")?.textContent ?? "";
   function select(element, value) {
@@ -97,12 +98,29 @@ void (async () => {
     const denied = await invoke("bootstrap").then(() => false, () => true);
     check(denied, "Caption window has Chat privileges");
     await source("microphone", "FixtureMicA");
+    const canTranslate = (await invoke("translation_offers")).length > 0;
+    if (canTranslate) {
+      await click("Translate captions");
+      const target = await waitFor(() => document.querySelector(".caption-translation-fields label:nth-child(2) select"),
+        "Target-language selector did not open");
+      select(target, "es");
+      await waitFor(() => !target.disabled, "Target-language selection did not finish");
+    }
     await start();
     await native("mic-speech");
+    const draft = await waitFor(() => provisional()?.textContent && provisional(), "English provisional caption missing");
+    const firstDraft = draft.textContent;
+    check(!text() && !document.querySelector(".caption-translated"), "Unstable text was finalized or translated");
+    await waitFor(() => provisional() === draft && draft.textContent !== firstDraft, "The provisional row was not revised in place");
     await waitFor(() => /glass of water/i.test(text()), "English microphone speech missing");
+    check(!provisional(), "Final result left a duplicate provisional row");
+    if (canTranslate) {
+      await waitFor(() => /ventana/i.test(document.querySelector(".caption-translated")?.textContent ?? ""),
+        "The finalized segment did not reach translation", 20000);
+    }
     check(!/gracias|buenos/i.test(text()), "Another fixture sink leaked into the selected microphone");
     const beforePause = text();
-    steps.push({ microphone: await native("stats") });
+    steps.push({ microphone: await native("stats"), firstDraft, translatedFinal: canTranslate });
     await click("Pause");
     await status("paused");
     const paused = await native("quiet");
@@ -115,13 +133,20 @@ void (async () => {
     await native("route");
     await native("noise");
     await sleep(3350);
-    check(text() === beforePause, "Silence or broadband noise changed captions");
+    check(text() === beforePause && !provisional(), "Silence or broadband noise changed captions");
+    await native("mic-speech");
+    await waitFor(provisional, "Provisional caption missing before Pause");
+    await click("Pause");
+    await status("paused");
+    check(!provisional() && text() === beforePause, "Pause retained an unfinished hypothesis");
     steps.push({ paused, microphoneStopped: await stop() });
     check(text() === beforePause, "Stop should temporarily retain finalized text");
+    if (canTranslate) await click("Translate captions");
 
     await source("system_audio", "FixtureSinkB", "es");
     await start();
     await native("system-speech");
+    await waitFor(() => provisional()?.lang === "es", "Explicit Spanish provisional caption missing");
     await waitFor(() => /gracias|buenos/i.test(text()), "Spanish system audio missing");
     check(!/glass of water/i.test(text()), "A microphone route leaked into system audio");
     check(document.querySelector(".caption-transcript p[lang=es]"), "Explicit language lost");

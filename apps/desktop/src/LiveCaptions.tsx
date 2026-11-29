@@ -26,7 +26,7 @@ type TranslationStatus = {
 type Display = "original" | "translated" | "bilingual";
 
 type Snapshot = {
-  phase: Phase; delayed: boolean; segments: Segment[]; notice: string | null; receipt: Receipt;
+  phase: Phase; delayed: boolean; segments: Segment[]; provisional: Pick<Segment, "startMs" | "text" | "language"> | null; notice: string | null; receipt: Receipt;
   retentionMs: number | null; translation: TranslationStatus;
 };
 
@@ -69,6 +69,8 @@ export default function LiveCaptions() {
   const sourceEligible = !selection || !!selectedOffer?.languages.some(
     ({ code }) => code === selection.targetLanguage && code !== language,
   ) && (!language || selectedOffer.languages.some(({ code }) => code === language));
+  const provisional = view?.phase === "listening" && !pending
+    && !(selection && sourceEligible && display === "translated") ? view.provisional : null;
   const skippedMs = view?.receipt.skippedMs ?? 0;
   const phase = view?.phase ?? (id !== null ? "starting" : null);
   const active = phase !== null && phase !== "stopped";
@@ -144,7 +146,7 @@ export default function LiveCaptions() {
 
   useEffect(() => {
     if (atBottom.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [segments, translations]);
+  }, [segments, translations, view?.provisional?.text]);
 
   async function start() {
     if (pending || !device || !setup) return;
@@ -318,9 +320,10 @@ export default function LiveCaptions() {
         const pane = event.currentTarget;
         atBottom.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 26;
       }}>
-      {segments.length === 0 ? <p className="caption-empty">
-        {active ? "Finalized speech will appear here." : "Choose a source and start listening."}
-      </p> : <ol>
+      {segments.length === 0 && !provisional && <p className="caption-empty">
+        {active ? "Listening for speech…" : "Choose a source and start listening."}
+      </p>}
+      {segments.length > 0 && <ol>
         {segments.map((segment) => {
           const row = changingTranslation ? undefined : translations[segment.id];
           const visibleTranslation = selection && sourceEligible && display !== "original";
@@ -342,6 +345,10 @@ export default function LiveCaptions() {
           </li>;
         })}
       </ol>}
+      {provisional && <div className="caption-provisional" aria-live="off" aria-label="Provisional caption">
+        <span className="caption-time">{clock(provisional.startMs)}</span>
+        <p dir="auto" lang={provisional.language}>{provisional.text}</p>
+      </div>}
     </div>
     <footer className="caption-footer">
       {view ? <details>

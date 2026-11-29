@@ -1826,12 +1826,14 @@ fn captions_desktop_fixture() {
     let profile = isolated_profile();
     std::fs::write(profile.join("fixture-pid"), std::process::id().to_string()).unwrap();
     let mode = std::env::var("AGENT_CAPTION_FIXTURE_MODE").unwrap_or_else(|_| "lifecycle".into());
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/captions_acceptance.js"),
+    )
+    .unwrap();
+    let window_script = script.clone();
     run_webview_fixture_with_worker(
         profile,
-        format!(
-            "window.__captionFixtureMode = {mode:?};\n{}",
-            include_str!("captions_acceptance.js")
-        ),
+        format!("window.__captionFixtureMode = {mode:?};\n{script}"),
         "document.documentElement.dataset.captionResult || ''",
         move |main| {
             let desktop = main.state::<crate::commands::Desktop>();
@@ -1864,13 +1866,20 @@ fn captions_desktop_fixture() {
                 let model = db
                     .remember_model(&chat, "fixture-chat.gguf", settings)
                     .unwrap();
+                if let Ok(hash) = engine::models::sha256_hex(&chat)
+                    && let Ok(metadata) = std::fs::metadata(&chat)
+                    && let Some(artifact) = engine::manifest::identify(metadata.len(), &hash)
+                {
+                    db.set_model_artifact(model.id, Some(artifact.key)).unwrap();
+                }
                 db.set_model_settings(model.id, settings, false).unwrap();
                 model
             };
             tauri::async_runtime::block_on(engine.load_model(model.id, settings)).unwrap();
             let main = main.app_handle().get_webview_window("main").unwrap();
             let mode = mode.clone();
-            thread::spawn(move || caption_fixture_drive(main, mode));
+            let script = window_script.clone();
+            thread::spawn(move || caption_fixture_drive(main, mode, &script));
         },
         || InferenceWorker::spawn(inference::LlamaProvider::default),
         Duration::from_secs(185),
@@ -1909,7 +1918,7 @@ fn caption_fixture_route() -> Option<Value> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String) {
+fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String, script: &str) {
     let app = main.app_handle().clone();
     let desk = app.state::<crate::captions::linux::CaptionsDesk>();
     let samples = PathBuf::from(std::env::var_os("AGENT_CAPTION_FIXTURE_SAMPLES").unwrap());
@@ -1945,8 +1954,7 @@ fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String) {
             }
             let stage = if closed { "reopened" } else { &mode };
             pane.eval(format!(
-                "window.__captionFixtureMode = {stage:?};\n{}",
-                include_str!("captions_acceptance.js")
+                "window.__captionFixtureMode = {stage:?};\n{script}"
             ))
             .unwrap();
             opened = true;

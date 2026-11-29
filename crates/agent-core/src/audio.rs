@@ -207,6 +207,9 @@ impl LiveAudioKind {
 /// Bounded private protocol shared by the isolated worker and its host.
 /// Requests are little-endian u32 PCM byte length followed by mono PCM16.
 /// Replies are little-endian u32 JSON byte length followed by WindowSpeech.
+/// In the progressive worker protocol, the length word's high bit marks
+/// speculative decoding. The remaining bits carry the bounded PCM byte count.
+pub const SPEECH_PREVIEW_FLAG: u32 = 1 << 31;
 pub const MAX_SPEECH_REPLY: usize = MAX_TRANSCRIPT_BYTES * 6 + 8192;
 
 #[derive(Debug, Serialize, Deserialize)]

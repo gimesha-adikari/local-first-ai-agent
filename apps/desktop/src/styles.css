@@ -1437,7 +1437,7 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
   padding: 9px 11px;
 }
 .caption-transcript ol { margin: 0; padding: 0; list-style: none; }
-.caption-transcript li {
+.caption-transcript li, .caption-provisional {
   display: grid;
   grid-template-columns: 2.6em minmax(0, 1fr);
   align-items: baseline;
@@ -1446,7 +1446,9 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
   color: var(--text);
 }
 .caption-transcript li + li { border-top: 1px solid var(--border); }
-.caption-transcript li p { margin: 0; font-size: 17px; line-height: 1.4; overflow-wrap: anywhere; text-align: start; }
+.caption-transcript li p, .caption-provisional p { margin: 0; font-size: 17px; line-height: 1.4; overflow-wrap: anywhere; text-align: start; }
+.caption-provisional { color: var(--text-secondary); }
+.caption-transcript ol + .caption-provisional { border-top: 1px solid var(--border); }
 .caption-time { font-family: var(--font-mono); color: var(--text-tertiary); font-size: 11px; }
 .caption-empty { margin: 5px 0; color: var(--text-tertiary); font-size: 13px; }
 .caption-footer { font-size: 11px; color: var(--text-secondary); }

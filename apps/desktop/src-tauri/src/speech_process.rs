@@ -14,8 +14,8 @@ use std::{
 
 use agent_core::{
     audio::{
-        MAX_SPEECH_REPLY, MAX_SPEECH_SAMPLES, MAX_TRANSCRIPT_BYTES, SpeechAudio, SpeechRecognizer,
-        SpeechText, WindowSpeech,
+        MAX_SPEECH_REPLY, MAX_SPEECH_SAMPLES, MAX_TRANSCRIPT_BYTES, SPEECH_PREVIEW_FLAG,
+        SpeechAudio, SpeechRecognizer, SpeechText, WindowSpeech,
     },
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
@@ -71,7 +71,8 @@ impl SpeechRecognizer for WhisperProcess<'_> {
         language: Option<&str>,
         cancel: &Cancellation,
     ) -> Result<SpeechText> {
-        let reply = WhisperSession::open(self.0, language, false)?.recognize(audio, cancel)?;
+        let reply =
+            WhisperSession::open(self.0, language, "dictation")?.recognize(audio, cancel, false)?;
         let text = reply
             .segments
             .into_iter()
@@ -93,7 +94,23 @@ pub(crate) struct WhisperSession {
 }
 
 impl WhisperSession {
-    pub(crate) fn open(model: &std::fs::File, language: Option<&str>, live: bool) -> Result<Self> {
+    pub(crate) fn open_live(
+        model: &std::fs::File,
+        language: Option<&str>,
+        cancel: &Cancellation,
+    ) -> Result<Self> {
+        let session = Self::open(model, language, "progressive")?;
+        let mut ready = [0];
+        Self::transfer(
+            &mut ready,
+            cancel,
+            Instant::now() + Duration::from_secs(10),
+            |remaining| (&session.socket).read(remaining),
+        )?;
+        (ready == *b"R").then_some(session).ok_or_else(failed)
+    }
+
+    fn open(model: &std::fs::File, language: Option<&str>, mode: &str) -> Result<Self> {
         let mut command = Command::new(executable()?);
         let (socket, remote) = UnixStream::pair().map_err(|_| failed())?;
         socket.set_nonblocking(true).map_err(|_| failed())?;
@@ -101,7 +118,7 @@ impl WhisperSession {
         let stdout: OwnedFd = remote.into();
         command
             .arg(language.unwrap_or("auto"))
-            .arg(if live { "live" } else { "dictation" })
+            .arg(mode)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
@@ -148,12 +165,17 @@ impl WhisperSession {
         &mut self,
         audio: &SpeechAudio,
         cancel: &Cancellation,
+        provisional: bool,
     ) -> Result<WindowSpeech> {
         if audio.samples.is_empty() || audio.samples.len() > MAX_SPEECH_SAMPLES {
             return Err(failed());
         }
         let mut request = Zeroizing::new(Vec::with_capacity(4 + audio.samples.len() * 2));
-        request.extend_from_slice(&((audio.samples.len() * 2) as u32).to_le_bytes());
+        let mut size = (audio.samples.len() * 2) as u32;
+        if provisional {
+            size |= SPEECH_PREVIEW_FLAG;
+        }
+        request.extend_from_slice(&size.to_le_bytes());
         for sample in audio.samples.iter() {
             request.extend_from_slice(&sample.to_le_bytes());
         }
