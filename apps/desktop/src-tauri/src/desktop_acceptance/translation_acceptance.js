@@ -133,12 +133,12 @@ void (async () => {
       await sleep(Math.max(0, 49000 - (performance.now() - burstStarted)));
       await native("play=B/en.wav");
       const arabic = () => translated().filter((item) => item.lang === "ar");
-      const cleanArabic = () => arabic().find((item) =>
+      const windowCaptionInArabic = () => arabic().find((item) =>
         /window/i.test(item.closest("li").querySelector("p[lang=en]")?.textContent ?? ""));
       await waitFor(() => arabic().length > 0, "Arabic translation did not appear", 75000);
-      if (!cleanArabic()) {
+      if (!windowCaptionInArabic()) {
         await native("play=B/en.wav");
-        await waitFor(cleanArabic, "Qwen did not translate the clean English sample", 35000);
+        await waitFor(windowCaptionInArabic, "Qwen did not translate an English caption containing window", 35000);
       }
       assert(arabic().every((item) => Number(item.closest("li").dataset.captionId) > Number(lastOriginal)
         && item.dir === "auto" && /[\u0600-\u06ff]/u.test(item.textContent)),
