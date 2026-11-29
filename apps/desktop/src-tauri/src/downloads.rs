@@ -2,7 +2,9 @@
 
 use agent_core::inference::Result;
 use engine::{downloads::ModelCatalog, semantic::EmbeddingModelStatus};
-use tauri::State;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use tauri::Manager;
+use tauri::{State, WebviewWindow};
 
 use crate::commands::Desktop;
 
@@ -32,11 +34,23 @@ pub fn finish_model_installation(state: State<'_, Desktop>, key: &str) -> Result
 
 #[tauri::command]
 pub async fn remove_model_download(
+    window: WebviewWindow,
     state: State<'_, Desktop>,
     key: &str,
     installed: bool,
 ) -> Result<()> {
-    state.engine.remove_model_download(key, installed).await
+    let result = state.engine.remove_model_download(key, installed).await;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if result.is_ok()
+        && installed
+        && key == engine::manifest::KOKORO.key
+        && let Some(speech) = window.try_state::<crate::speech_output::SpeechDesk>()
+    {
+        speech.clear_assets();
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    drop(window);
+    result
 }
 
 #[tauri::command]

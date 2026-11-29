@@ -1,0 +1,15 @@
+{
+  "identifier": "interpreter",
+  "description": "Temporary on-device interpretation and explicit playback",
+  "windows": ["interpreter"],
+  "permissions": [
+    "allow-translation-offers",
+    "allow-interpreter-setup",
+    "allow-interpreter-start",
+    "allow-interpreter-update",
+    "allow-interpreter-control",
+    "allow-interpreter-play",
+    "allow-speech-settings",
+    "allow-speech-control"
+  ]
+}

@@ -12,15 +12,16 @@ use std::{
 
 use agent_core::{
     capability::{
-        AGENT_DECISION, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
-        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, Locality, RETRIEVE, Retention, WEB_PAGE,
-        WEB_SEARCH,
+        AGENT_DECISION, AUDIO_CAPTURE, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
+        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, Locality, RETRIEVE, Retention, SYNTHESIZE,
+        TRANSCRIBE, TRANSLATE, WEB_PAGE, WEB_SEARCH,
     },
     classification::{
-        AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, CAMERA_IMAGE, CAMERA_TEXT,
-        CLIPBOARD_TEXT, DataClasses, EMBEDDING, HISTORY, LIBRARY, Labels, MEMORY, MODEL_ARTIFACT,
-        MODEL_OUTPUT, PDF_EXCERPT, PUBLIC_WEB, QUERY, SCREEN_IMAGE, SCREEN_TEXT, SYSTEM_TEXT,
-        Sensitivity, TEXT_EXCERPT, USER_INPUT,
+        AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, AUDIO_MIC, AUDIO_OTHERS,
+        CAMERA_IMAGE, CAMERA_TEXT, CLIPBOARD_TEXT, DataClasses, EMBEDDING, HISTORY, LIBRARY,
+        Labels, MEMORY, MODEL_ARTIFACT, MODEL_OUTPUT, PDF_EXCERPT, PUBLIC_WEB, QUERY, SCREEN_IMAGE,
+        SCREEN_TEXT, SYSTEM_TEXT, Sensitivity, TEXT_EXCERPT, TRANSCRIPT, TRANSCRIPT_OTHERS,
+        TRANSLATION, USER_INPUT,
     },
     inference::Cancellation,
 };
@@ -237,6 +238,10 @@ impl Default for Policy {
                 WEB_SEARCH,
                 WEB_PAGE,
                 CAMERA_SNAPSHOT,
+                AUDIO_CAPTURE,
+                SYNTHESIZE,
+                TRANSCRIBE,
+                TRANSLATE,
             ]),
             DataClasses::default(),
             crate::network::artifact::destinations(),
@@ -326,6 +331,9 @@ impl Policy {
             return Err(Denial::UngovernedProvider);
         }
         if operation.locality != operation.intended_locality {
+            return Err(Denial::Locality);
+        }
+        if operation.capability == TRANSLATE && operation.destination.is_some() {
             return Err(Denial::Locality);
         }
         let artifact_binding = operation
@@ -490,6 +498,11 @@ impl Policy {
             // Admitted for confirmed camera snapshots (Stage 04-E).
             CAMERA_IMAGE,
             CAMERA_TEXT,
+            AUDIO_MIC,
+            AUDIO_OTHERS,
+            TRANSCRIPT,
+            TRANSCRIPT_OTHERS,
+            TRANSLATION,
         ];
         if labels.ids().all(|id| {
             allowed.iter().any(|class| {
@@ -513,7 +526,54 @@ impl Policy {
         if operation.destination.is_some() {
             return Err(Denial::Locality);
         }
+        if operation.capability == TRANSCRIBE
+            && permission == Permission::Process
+            && operation.purpose == crate::captions::PURPOSE
+            && operation.retention == Retention::Session
+            && [
+                agent_core::audio::LiveAudioKind::Microphone,
+                agent_core::audio::LiveAudioKind::SystemAudio,
+            ]
+            .iter()
+            .any(|kind| operation.labels == kind.labels())
+        {
+            return Ok("builtin.live-captions/1");
+        }
+        if permission == Permission::Process
+            && operation.capability == TRANSLATE
+            && operation.retention == Retention::Session
+            && matches!(
+                operation.purpose,
+                "caption-translation" | "interpreter-translation"
+            )
+            && [
+                agent_core::audio::LiveAudioKind::Microphone,
+                agent_core::audio::LiveAudioKind::SystemAudio,
+            ]
+            .iter()
+            .any(|kind| {
+                let mut labels = agent_core::audio::transcript_labels(&kind.labels());
+                labels.insert(SYSTEM_TEXT);
+                operation.labels == labels
+                    && (operation.purpose == "caption-translation"
+                        || *kind == agent_core::audio::LiveAudioKind::Microphone)
+            })
+        {
+            return Ok("builtin.audio-translation/1");
+        }
         self.check_builtin_classes(&operation.labels)?;
+        if operation.capability == TRANSCRIBE
+            && permission == Permission::Process
+            && matches!(operation.purpose, "chat-dictation" | "interpreter-turn")
+            && operation.retention == Retention::Session
+            && operation.labels == agent_core::audio::microphone_labels()
+        {
+            return Ok(if operation.purpose == "interpreter-turn" {
+                "builtin.interpreter-turn/1"
+            } else {
+                "builtin.chat-dictation/1"
+            });
+        }
         match (
             permission,
             operation.capability,
@@ -523,6 +583,12 @@ impl Policy {
             (Permission::Process, GENERATE, "chat", Retention::SavedLocally)
             | (Permission::Retain, GENERATE, "chat", Retention::SavedLocally) => {
                 Ok("builtin.chat/1")
+            }
+            (Permission::Process, TRANSLATE, "text-translation", Retention::Session) => {
+                Ok("builtin.text-translation/1")
+            }
+            (Permission::Process, SYNTHESIZE, "speech-synthesis", Retention::Session) => {
+                Ok("explicit.speech-synthesis/1")
             }
             (Permission::Process, GENERATE, "glance", Retention::Session) => Ok("builtin.glance/1"),
             (Permission::Process, GENERATE, "web-research-step", Retention::Session) => {
@@ -609,6 +675,15 @@ impl Policy {
             operation.retention,
             Retention::Unknown | Retention::SavedLocally
         ) || operation.destination.is_none()
+            || [
+                AUDIO_MIC,
+                AUDIO_OTHERS,
+                TRANSCRIPT,
+                TRANSCRIPT_OTHERS,
+                agent_core::classification::SYNTHESIZED_AUDIO,
+            ]
+            .iter()
+            .any(|class| operation.labels.contains(*class))
             || operation
                 .labels
                 .ids()

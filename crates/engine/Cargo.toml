@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+bzip2 = "=0.6.1"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+tar = { version = "=0.4.46", default-features = false }
 agent-core = { path = "../agent-core" }
 futures-channel = { version = "0.3.34", features = ["sink"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }

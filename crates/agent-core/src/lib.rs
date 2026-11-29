@@ -10,11 +10,14 @@ pub mod intelligence;
 
 /// Conversation attachments: limits, retention and per-attempt records.
 pub mod attachment;
+pub mod audio;
 pub mod capability;
 pub mod chat;
 pub mod chat_context;
 pub mod chat_route;
 pub mod classification;
+pub mod synthesis;
+pub mod translation;
 
 pub mod agent;
 

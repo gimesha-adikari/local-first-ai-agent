@@ -55,7 +55,7 @@ impl GenerationState {
     }
 }
 
-pub(crate) fn assistant_answer(content: &str) -> &str {
+pub fn assistant_answer(content: &str) -> &str {
     let trimmed = content.trim_start();
     if let Some(reasoning) = trimmed.strip_prefix("<think>") {
         return reasoning
@@ -108,6 +108,8 @@ pub struct Message {
 
 pub enum TurnAction {
     Send(String),
+    /// A submitted, user-edited draft derived from trusted microphone input.
+    SendDictation(crate::classification::Classified<String>),
     Regenerate,
 }
 

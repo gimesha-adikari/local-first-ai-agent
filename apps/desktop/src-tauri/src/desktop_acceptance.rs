@@ -90,7 +90,9 @@ impl InferenceProvider for Fixture {
         }) {
             return attachment_generation(request, context, emit);
         }
-        if request.prompt != "Fixture Chat continuation" {
+        if request.prompt != "Fixture Chat continuation"
+            && !request.prompt.starts_with("Typed draft.")
+        {
             return Err(InferenceError::new(
                 ErrorCode::GenerationFailed,
                 "Unsupported synthetic prompt.",
@@ -1497,3 +1499,655 @@ fn research_desktop_fixture() {
         Duration::from_secs(25),
     );
 }
+
+#[test]
+#[ignore = "uses a disposable PipeWire graph, packaged WebView and explicitly supplied Whisper model"]
+fn voice_desktop_fixture() {
+    use super::commands::Desktop;
+    use std::io;
+
+    let profile = isolated_profile();
+    let watchdog_profile = profile.clone();
+    let chat_model = std::env::var_os("AGENT_VOICE_FIXTURE_CHAT_MODEL").map(PathBuf::from);
+    let real_chat = chat_model.is_some();
+    let note = profile.join("dictation fixture note.txt");
+    std::fs::write(
+        &note,
+        "This development attachment stays in the composer during dictation.",
+    )
+    .unwrap();
+    crate::attachments::PICKER_FIXTURE
+        .lock()
+        .unwrap()
+        .push_back(vec![note]);
+    run_webview_fixture_with_worker(
+        profile,
+        include_str!("voice_acceptance.js"),
+        "document.documentElement.dataset.voiceResult || ''",
+        move |webview| {
+            let desktop = webview.state::<Desktop>();
+            let engine = &desktop.engine;
+            let mut root = engine.database_path().as_os_str().to_owned();
+            root.push(".models");
+            let files = super::model_files::PrivateModelFiles::open(&PathBuf::from(root)).unwrap();
+            let artifact = engine::manifest::WHISPER_BASE;
+            let supplied = std::env::var_os("AGENT_VOICE_FIXTURE_MODEL").unwrap();
+            let mut input = std::fs::File::open(supplied).unwrap();
+            let mut staged = files
+                .open(&format!("{}.partial.bin", artifact.key), true, true)
+                .unwrap();
+            io::copy(&mut input, &mut staged).unwrap();
+            staged.sync_all().unwrap();
+            let chat_file = chat_model.clone().unwrap_or_else(|| {
+                let path = watchdog_profile.join("fixture-chat.gguf");
+                std::fs::write(&path, b"fixture").unwrap();
+                path
+            });
+            let settings = ModelSettings {
+                model: ModelConfig {
+                    context_length: 1024,
+                    threads: 2,
+                },
+                max_tokens: 16,
+                ..ModelSettings::default()
+            };
+            let model = {
+                let mut db = engine.store().lock().unwrap();
+                db.begin_model_download(artifact.key, artifact.sha256)
+                    .unwrap();
+                db.set_model_download_phase(artifact.key, "ready", None)
+                    .unwrap();
+                let model = db
+                    .remember_model(
+                        &chat_file,
+                        chat_file
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap(),
+                        settings,
+                    )
+                    .unwrap();
+                db.set_model_settings(model.id, settings, false).unwrap();
+                model
+            };
+            tauri::async_runtime::block_on(engine.load_model(model.id, settings)).unwrap();
+            let window = webview.window().clone();
+            let _ = window.set_focus();
+            let app = webview.app_handle().clone();
+            let webview = (*webview).clone();
+            let profile = watchdog_profile.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(350));
+                let _ = window.set_focus();
+                let samples =
+                    PathBuf::from(std::env::var_os("AGENT_VOICE_FIXTURE_SAMPLES").unwrap());
+                let mut previous = String::new();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(100) {
+                    let (send, receive) = std::sync::mpsc::sync_channel(1);
+                    if webview
+                        .eval_with_callback(
+                            "document.documentElement.dataset.voiceAudio || ''",
+                            move |raw| {
+                                let _ = send.send(raw);
+                            },
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let value = receive
+                        .recv_timeout(Duration::from_millis(500))
+                        .unwrap_or_default();
+                    let command = serde_json::from_str::<String>(&value).unwrap_or_default();
+                    if command != previous {
+                        previous = command.clone();
+                        if matches!(command.as_str(), "en" | "es" | "noise") {
+                            let input = samples.join(format!("{command}.wav"));
+                            let status = std::process::Command::new("pw-play")
+                                .arg("--target=fixture-sink-A")
+                                .arg(input)
+                                .status()
+                                .unwrap();
+                            assert!(status.success());
+                            let _ = webview
+                                .eval("document.documentElement.dataset.audioPlayed = 'yes'");
+                        } else if command == "disconnect" {
+                            let pid = std::env::var("AGENT_VOICE_FIXTURE_MIC_PID").unwrap();
+                            let status = std::process::Command::new("kill")
+                                .arg(pid)
+                                .status()
+                                .unwrap();
+                            assert!(status.success());
+                        } else if let Some(raw) = command.strip_prefix("validate:") {
+                            let id = raw.parse().unwrap();
+                            let desktop = app.state::<Desktop>();
+                            let conversation = desktop.engine.get_conversation(id).unwrap();
+                            let store = desktop.engine.store().lock().unwrap();
+                            let classes = agent_core::audio::transcript_labels(
+                                &agent_core::audio::microphone_labels(),
+                            );
+                            let submitted = conversation
+                                .messages
+                                .iter()
+                                .find(|item| item.role == agent_core::chat::MessageRole::User)
+                                .unwrap();
+                            assert!(
+                                classes
+                                    .ids()
+                                    .all(|id| submitted.labels.ids().any(|label| label == id))
+                            );
+                            let assistant = conversation.messages.last().unwrap();
+                            assert!(
+                                store
+                                    .intelligence_receipts(assistant.id)
+                                    .unwrap()
+                                    .iter()
+                                    .any(|receipt| receipt["used"].as_array().is_some_and(
+                                        |used| used
+                                            .iter()
+                                            .any(|source| source["kind"] == "transcript")
+                                    ))
+                            );
+                            std::fs::write(profile.join("provenance-verified"), "verified")
+                                .unwrap();
+                            let _ = webview
+                                .eval("document.documentElement.dataset.voiceProvenance = 'yes'");
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            });
+        },
+        move || {
+            if real_chat {
+                InferenceWorker::spawn(inference::LlamaProvider::default)
+            } else {
+                InferenceWorker::spawn(|| Fixture)
+            }
+        },
+        Duration::from_secs(105),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "uses a disposable PipeWire graph, packaged WebView and explicit Kokoro archive"]
+fn speech_output_desktop_fixture() {
+    use agent_core::chat::{GenerationState, TurnAction};
+    use std::io;
+
+    let profile = isolated_profile();
+    let chat_model = std::env::var_os("AGENT_KOKORO_FIXTURE_CHAT_MODEL").map(PathBuf::from);
+    let real_chat = chat_model.is_some();
+    let microphone_sample = std::env::var_os("AGENT_KOKORO_FIXTURE_MIC_SAMPLE").is_some();
+    let whisper_available = std::env::var_os("AGENT_KOKORO_FIXTURE_WHISPER_MODEL").is_some();
+    run_webview_fixture_with_worker(
+        profile.clone(),
+        include_str!("speech_output_acceptance.js"),
+        "document.documentElement.dataset.speechResult || ''",
+        move |webview| {
+            let desktop = webview.state::<crate::commands::Desktop>();
+            let engine = &desktop.engine;
+            let mut root = engine.database_path().as_os_str().to_owned();
+            root.push(".models");
+            let files = super::model_files::PrivateModelFiles::open(&PathBuf::from(root)).unwrap();
+            let settings = ModelSettings {
+                model: ModelConfig {
+                    context_length: 1024,
+                    threads: 2,
+                },
+                max_tokens: 16,
+                ..ModelSettings::default()
+            };
+            let (chat, conversation_id) = {
+                let mut db = engine.store().lock().unwrap();
+                let stage = |db: &mut storage::SqliteStore,
+                             artifact: engine::manifest::Artifact,
+                             path: std::ffi::OsString,
+                             suffix: &str| {
+                    let mut input = std::fs::File::open(path).unwrap();
+                    let mut staged = files
+                        .open(&format!("{}.partial.{suffix}", artifact.key), true, true)
+                        .unwrap();
+                    io::copy(&mut input, &mut staged).unwrap();
+                    staged.sync_all().unwrap();
+                    db.begin_model_download(artifact.key, artifact.sha256)
+                        .unwrap();
+                    db.set_model_download_phase(artifact.key, "ready", None)
+                        .unwrap();
+                };
+                stage(
+                    &mut db,
+                    engine::manifest::KOKORO,
+                    std::env::var_os("AGENT_KOKORO_FIXTURE_ARCHIVE").unwrap(),
+                    "tar.bz2",
+                );
+                if let Some(path) = std::env::var_os("AGENT_KOKORO_FIXTURE_WHISPER_MODEL") {
+                    stage(&mut db, engine::manifest::WHISPER_BASE, path, "bin");
+                }
+                let chat = db
+                    .remember_model(
+                        chat_model
+                            .as_deref()
+                            .unwrap_or(Path::new("/synthetic/speech-fixture.gguf")),
+                        "Speech fixture chat",
+                        settings,
+                    )
+                    .unwrap();
+                db.set_model_settings(chat.id, settings, false).unwrap();
+                let conversation = db.create().unwrap();
+                for (prompt, answer) in [
+                    (
+                        "First fixture prompt",
+                        "The garden path follows a quiet river. Small birds sing by the bridge. We can walk to the park together on a warm morning.",
+                    ),
+                    (
+                        "Second fixture prompt",
+                        "The blue boat sat quietly beside the bridge. A family crossed the river. They stopped at the park to watch the birds. Later they walked back home and talked about the garden.",
+                    ),
+                    (
+                        "Third fixture prompt",
+                        "A small green bird sat beside the quiet garden wall. We watched it fly away.",
+                    ),
+                ] {
+                    let turn = db
+                        .begin(conversation.id, TurnAction::Send(prompt.into()))
+                        .unwrap();
+                    db.finish(turn.assistant.id, answer, GenerationState::Complete, None)
+                        .unwrap();
+                }
+                db.rename(conversation.id, "Synthetic speech fixture")
+                    .unwrap();
+                (chat, conversation.id)
+            };
+            tauri::async_runtime::block_on(engine.load_model(chat.id, settings)).unwrap();
+            webview.eval(format!(
+                "window.speechFixture = {{ conversationId: {conversation_id}, whisper: {whisper_available}, microphoneSample: {microphone_sample}, realChat: {real_chat} }};"
+            )).unwrap();
+            let window = webview.app_handle().get_webview_window("main").unwrap();
+            thread::spawn(move || {
+                let mut previous = String::new();
+                let deadline = Instant::now() + Duration::from_secs(190);
+                while Instant::now() < deadline {
+                    let command = eval_json(
+                        &window,
+                        "JSON.stringify(document.documentElement.dataset.speechNative || '')",
+                    )
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                    if command != previous {
+                        previous = command.clone();
+                        if command == "focus" {
+                            window.set_focus().unwrap();
+                        } else if command == "disconnect" {
+                            let sink: i32 = std::env::var("AGENT_KOKORO_FIXTURE_SINK_PID")
+                                .unwrap()
+                                .parse()
+                                .unwrap();
+                            // SAFETY: The fixture shell owns and supplied this disposable sink.
+                            assert_eq!(unsafe { libc::kill(sink, libc::SIGTERM) }, 0);
+                        } else if command == "speak"
+                            && let Some(sample) =
+                                std::env::var_os("AGENT_KOKORO_FIXTURE_MIC_SAMPLE")
+                        {
+                            let status = std::process::Command::new("pw-play")
+                                .arg("--target=fixture-playback-sink")
+                                .arg(sample)
+                                .status()
+                                .unwrap();
+                            assert!(status.success());
+                            window
+                                .eval("document.documentElement.dataset.speechMicFinished = 'yes'")
+                                .unwrap();
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+            });
+        },
+        move || {
+            if real_chat {
+                InferenceWorker::spawn(inference::LlamaProvider::default)
+            } else {
+                InferenceWorker::spawn(|| Fixture)
+            }
+        },
+        Duration::from_secs(175),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "uses virtual PipeWire inputs and sinks, supplied Whisper and Chat models, and the packaged Live captions WebView"]
+fn captions_desktop_fixture() {
+    use std::io;
+
+    let profile = isolated_profile();
+    std::fs::write(profile.join("fixture-pid"), std::process::id().to_string()).unwrap();
+    let mode = std::env::var("AGENT_CAPTION_FIXTURE_MODE").unwrap_or_else(|_| "lifecycle".into());
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/captions_acceptance.js"),
+    )
+    .unwrap();
+    let window_script = script.clone();
+    run_webview_fixture_with_worker(
+        profile,
+        format!("window.__captionFixtureMode = {mode:?};\n{script}"),
+        "document.documentElement.dataset.captionResult || ''",
+        move |main| {
+            let desktop = main.state::<crate::commands::Desktop>();
+            let engine = &desktop.engine;
+            let whisper = std::env::var_os("AGENT_CAPTION_FIXTURE_MODEL").unwrap();
+            let mut path = engine.database_path().as_os_str().to_owned();
+            path.push(".models");
+            let files = crate::model_files::PrivateModelFiles::open(&PathBuf::from(path)).unwrap();
+            let artifact = engine::manifest::WHISPER_BASE;
+            let mut staged = files
+                .open(&format!("{}.partial.bin", artifact.key), true, true)
+                .unwrap();
+            io::copy(&mut std::fs::File::open(whisper).unwrap(), &mut staged).unwrap();
+            staged.sync_all().unwrap();
+            let chat = PathBuf::from(std::env::var_os("AGENT_CAPTION_FIXTURE_CHAT").unwrap());
+            let settings = ModelSettings {
+                model: ModelConfig {
+                    context_length: 1024,
+                    threads: 2,
+                },
+                max_tokens: 16,
+                ..ModelSettings::default()
+            };
+            let model = {
+                let mut db = engine.store().lock().unwrap();
+                db.begin_model_download(artifact.key, artifact.sha256)
+                    .unwrap();
+                db.set_model_download_phase(artifact.key, "ready", None)
+                    .unwrap();
+                let model = db
+                    .remember_model(&chat, "fixture-chat.gguf", settings)
+                    .unwrap();
+                if let Ok(hash) = engine::models::sha256_hex(&chat)
+                    && let Ok(metadata) = std::fs::metadata(&chat)
+                    && let Some(artifact) = engine::manifest::identify(metadata.len(), &hash)
+                {
+                    db.set_model_artifact(model.id, Some(artifact.key)).unwrap();
+                }
+                db.set_model_settings(model.id, settings, false).unwrap();
+                model
+            };
+            tauri::async_runtime::block_on(engine.load_model(model.id, settings)).unwrap();
+            let main = main.app_handle().get_webview_window("main").unwrap();
+            let mode = mode.clone();
+            let script = window_script.clone();
+            thread::spawn(move || caption_fixture_drive(main, mode, &script));
+        },
+        || InferenceWorker::spawn(inference::LlamaProvider::default),
+        Duration::from_secs(185),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn caption_fixture_graph() -> Value {
+    let output = std::process::Command::new("pw-dump").output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn caption_fixture_route() -> Option<Value> {
+    let graph = caption_fixture_graph();
+    let objects = graph.as_array().unwrap();
+    let capture = objects.iter().find(|node| {
+        node["type"] == "PipeWire:Interface:Node"
+            && node["info"]["props"]["media.name"] == "Live captions"
+    })?;
+    let route = objects.iter().find(|link| {
+        link["type"] == "PipeWire:Interface:Link" && link["info"]["input-node-id"] == capture["id"]
+    })?;
+    let source = objects
+        .iter()
+        .find(|node| node["id"] == route["info"]["output-node-id"])?;
+    let port = objects
+        .iter()
+        .find(|node| node["id"] == route["info"]["output-port-id"])?;
+    Some(json!({
+        "target": source["info"]["props"]["node.name"],
+        "monitor": port["info"]["props"]["port.monitor"].as_bool().unwrap_or(false)
+            || port["info"]["props"]["port.monitor"] == "true",
+    }))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String, script: &str) {
+    let app = main.app_handle().clone();
+    let desk = app.state::<crate::captions::linux::CaptionsDesk>();
+    let samples = PathBuf::from(std::env::var_os("AGENT_CAPTION_FIXTURE_SAMPLES").unwrap());
+    let started = Instant::now();
+    let mut opened = false;
+    let mut closed = false;
+    let mut previous = String::new();
+    let mut children: Vec<std::process::Child> = Vec::new();
+    if mode == "overload" {
+        desk.fixture_delay(8500);
+    }
+    let play = |file: &str, target: &str| {
+        std::process::Command::new("pw-play")
+            .arg(format!("--target=fixture-sink-{target}"))
+            .arg(samples.join(file))
+            .spawn()
+            .unwrap()
+    };
+    while started.elapsed() < Duration::from_secs(180) {
+        children.retain_mut(|child| child.try_wait().unwrap().is_none());
+        let Some(pane) = app.get_webview_window("captions") else {
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        };
+        if !opened {
+            if eval_json(
+                &pane,
+                "JSON.stringify(Boolean(document.querySelector('.caption-window')))",
+            ) != Some(json!(true))
+            {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            let stage = if closed { "reopened" } else { &mode };
+            pane.eval(format!(
+                "window.__captionFixtureMode = {stage:?};\n{script}"
+            ))
+            .unwrap();
+            opened = true;
+            previous.clear();
+        }
+        let command = eval_json(
+            &pane,
+            "JSON.stringify(document.documentElement.dataset.captionRequest || '')",
+        )
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+        if command.is_empty() || command == previous {
+            thread::sleep(Duration::from_millis(45));
+            continue;
+        }
+        previous = command.clone();
+        let (serial, action) = command.split_once(':').unwrap();
+        let reply = match action {
+            "mic-speech" => {
+                children.push(play("en.wav", "A"));
+                children.push(play("es.wav", "B"));
+                json!({})
+            }
+            "system-speech" => {
+                children.push(play("es.wav", "B"));
+                children.push(play("en.wav", "A"));
+                json!({})
+            }
+            "paused-audio" => {
+                children.push(play("en.wav", "A"));
+                json!({})
+            }
+            "noise" => {
+                for child in &mut children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                children.clear();
+                children.push(play("noise.wav", "A"));
+                json!({})
+            }
+            "continuous" => {
+                children.push(play("continuous.wav", "B"));
+                json!({})
+            }
+            "route" => caption_fixture_route()
+                .unwrap_or_else(|| json!({"error":"No linked PipeWire capture route"})),
+            "stats" => desk.fixture_stats(),
+            "side-by-side" => {
+                if mode == "x11-focus" {
+                    pane.set_position(tauri::PhysicalPosition::new(80, 100))
+                        .unwrap();
+                }
+                pane.set_focus().unwrap();
+                json!({})
+            }
+            "overlap-peer" => {
+                pane.set_size(tauri::PhysicalSize::new(475, 390)).unwrap();
+                pane.set_position(tauri::PhysicalPosition::new(550, 110))
+                    .unwrap();
+                json!({})
+            }
+            "focus-peer" | "focus-caption" | "peer-state" => {
+                let fixture = PathBuf::from(std::env::var_os("AGENT_CAPTION_FIXTURE_DIR").unwrap());
+                let probe = std::process::Command::new("/usr/bin/python3")
+                    .arg(fixture.join("window_peer.py"))
+                    .arg(action)
+                    .output()
+                    .unwrap();
+                serde_json::from_slice(&probe.stdout)
+                    .unwrap_or_else(|_| json!({ "error": String::from_utf8_lossy(&probe.stderr) }))
+            }
+            "minimize" => {
+                pane.minimize().unwrap();
+                json!({})
+            }
+            "minimized" => json!({"minimized": pane.is_minimized().unwrap()}),
+            "hide" => {
+                pane.hide().unwrap();
+                json!({})
+            }
+            "show" => {
+                pane.unminimize().unwrap();
+                pane.show().unwrap();
+                pane.set_focus().unwrap();
+                json!({})
+            }
+            "quiet" => {
+                let graph = caption_fixture_graph();
+                if graph.as_array().unwrap().iter().any(|node| {
+                    node["type"] == "PipeWire:Interface:Node"
+                        && node["info"]["props"]["media.name"] == "Live captions"
+                }) {
+                    json!({"error":"Capture node still present"})
+                } else {
+                    desk.fixture_stats()
+                }
+            }
+            "chat" => {
+                let desktop = app.state::<crate::commands::Desktop>();
+                let engine = &desktop.engine;
+                let original = engine.inference_status().unwrap();
+                main.set_focus().unwrap();
+                let conversation = engine.create_conversation().unwrap();
+                struct DiscardEvents;
+                impl engine::chat::ChatEventSink for DiscardEvents {
+                    fn send(&self, _: engine::chat::ChatEvent) {}
+                }
+                let answer = tauri::async_runtime::block_on(engine.send_message(
+                    conversation.id,
+                    "Reply with the word ready.".into(),
+                    Default::default(),
+                    std::sync::Arc::new(DiscardEvents),
+                ));
+                let still_listening = desk.fixture_stats()["phase"] == "listening";
+                pane.set_focus().unwrap();
+                json!({"activeChatModel": original.model.is_some(), "chatGenerated": answer.is_ok(), "captionStillVisible": still_listening})
+            }
+            "disconnect" => {
+                let graph = caption_fixture_graph();
+                let objects = graph.as_array().unwrap();
+                let sink = objects
+                    .iter()
+                    .find(|node| node["info"]["props"]["node.name"] == "fixture-sink-B")
+                    .unwrap();
+                let client = objects
+                    .iter()
+                    .find(|node| node["id"] == sink["info"]["props"]["client.id"])
+                    .unwrap();
+                let props = &client["info"]["props"];
+                let pid = props
+                    .get("pipewire.sec.pid")
+                    .unwrap_or(&props["application.process.id"]);
+                let pid = pid
+                    .as_u64()
+                    .map_or_else(|| pid.as_str().unwrap().to_owned(), |pid| pid.to_string());
+                assert!(
+                    std::process::Command::new("kill")
+                        .arg(pid)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                json!({})
+            }
+            "reopened" => {
+                main.eval("document.documentElement.dataset.captionReopened = 'yes'")
+                    .unwrap();
+                break;
+            }
+            action if action.starts_with("done=") => {
+                let payload: Value = serde_json::from_str(&action[5..]).unwrap();
+                let result = if payload.is_array() {
+                    json!({"pass": true, "steps": payload})
+                } else {
+                    payload
+                };
+                main.eval(format!(
+                    "document.documentElement.dataset.captionResult = {:?};",
+                    result.to_string()
+                ))
+                .unwrap();
+                break;
+            }
+            action if action.starts_with("close=") => {
+                pane.close().unwrap();
+                let until = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < until
+                    && (app.get_webview_window("captions").is_some()
+                        || caption_fixture_route().is_some())
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert!(desk.fixture_stats().is_null());
+                assert!(caption_fixture_route().is_none());
+                closed = true;
+                opened = false;
+                main.eval(format!("document.documentElement.dataset.captionSteps = {:?}; document.documentElement.dataset.captionClosed = 'yes';", &action[6..])).unwrap();
+                continue;
+            }
+            _ => json!({"error":"Unexpected fixture action"}),
+        };
+        pane.eval(format!(
+            "document.documentElement.dataset.captionReply = {:?};",
+            format!("{serial}:{reply}")
+        ))
+        .unwrap();
+    }
+    for mut child in children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod translation_acceptance;

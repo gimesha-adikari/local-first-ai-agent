@@ -223,8 +223,10 @@ fn via_cdn(artifact: &'static Artifact, handler: Handler) -> Handler {
         assert!(!request_text.contains("Authorization:") && !request_text.contains("Cookie:"));
         if request_text.contains("Host: huggingface.co") {
             assert!(request_text.starts_with(&format!(
-                "GET /LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/{}/{}?download=true",
-                artifact.revision, artifact.file_name
+                "GET /{}/resolve/{}/{}?download=true",
+                artifact.source.strip_prefix("huggingface.co/").unwrap(),
+                artifact.revision,
+                artifact.file_name
             )));
             assert!(!request_text.contains("If-Range:"));
             send(
@@ -604,4 +606,98 @@ fn live_bge_distribution() {
     block_on(engine.unload_embedding_model()).unwrap();
     block_on(engine.remove_model_download(artifact.key, true)).unwrap();
     assert!(!engine.final_path(artifact).exists());
+}
+
+#[test]
+fn speech_download_verifies_bytes_without_gguf_registration_and_protects_removal() {
+    let bytes = b"small synthetic whisper-format fixture";
+    let artifact = Box::leak(Box::new(Artifact {
+        bytes: bytes.len() as u64,
+        sha256: Box::leak(format!("{:x}", Sha256::digest(bytes)).into_boxed_str()),
+        ..manifest::WHISPER_BASE
+    }));
+    let artifact: &'static Artifact = artifact;
+    let damaged = Arc::new(AtomicBool::new(true));
+    let response = Arc::clone(&damaged);
+    let handler = via_cdn(
+        artifact,
+        Arc::new(move |_, output| {
+            let mut delivered = bytes.to_vec();
+            if response.load(Ordering::Acquire) {
+                delivered[0] ^= 1;
+            }
+            send(output, &full(artifact.bytes), &delivered);
+        }),
+    );
+    let h = Harness::new(u64::MAX, handler, true, &["127.0.0.1"]);
+    h.start(artifact, false).unwrap();
+    assert_eq!(h.wait(artifact).phase, "incompatible");
+    assert!(!h.engine.final_path(artifact).exists());
+    block_on(h.engine.remove_artifact(artifact, false)).unwrap();
+
+    damaged.store(false, Ordering::Release);
+    h.start(artifact, false).unwrap();
+    assert_eq!(h.wait(artifact).phase, "installed");
+    assert_eq!(fs::read(h.engine.final_path(artifact)).unwrap(), bytes);
+    assert!(h.engine.list_models().unwrap().is_empty());
+    let operation = h.engine.reserve().unwrap();
+    assert_eq!(
+        block_on(h.engine.remove_artifact(artifact, true))
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    drop(operation);
+    block_on(h.engine.remove_artifact(artifact, true)).unwrap();
+    assert!(!h.engine.final_path(artifact).exists());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "explicitly downloads the public pinned Kokoro archive in a disposable profile"]
+fn real_kokoro_download_uses_the_governed_transport() {
+    assert_eq!(
+        std::env::var("AGENT_TEST_PUBLIC_KOKORO").as_deref(),
+        Ok("1")
+    );
+    let scratch = Scratch::new();
+    let path = scratch.0.join("profile.sqlite3");
+    let key = DatabaseKey::generate().unwrap();
+    let db = Profile::claim(&path).unwrap().open(&key).unwrap();
+    let engine = Arc::new(
+        Engine::with_network(
+            Arc::new(LocalPlatform(2 << 30)),
+            Arc::new(InferenceWorker::spawn(LlamaProvider::default).unwrap()),
+            db,
+            path,
+            Arc::new(NoSecureStorage),
+            BoundaryConfig::default(),
+        )
+        .unwrap(),
+    );
+    let artifact = manifest::KOKORO;
+    assert!(!engine.synthesis_model_installed().unwrap());
+    engine.start_model_download(artifact.key, false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while engine.downloads.0.lock().unwrap().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "public model transfer did not finish"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let record = database(&engine.database)
+        .unwrap()
+        .model_download(artifact.key, artifact.sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, "installed", "{:?}", record.error);
+    assert!(engine.synthesis_model_installed().unwrap());
+    assert!(engine.final_path(&artifact).is_file());
+    assert!(
+        !engine
+            .model_directory()
+            .join(partial_name(&artifact))
+            .exists()
+    );
 }

@@ -2,7 +2,7 @@ use agent_core::{
     chat::{Conversation, MessageId, MessageRole},
     classification::{
         AGENT_CONTEXT, DataClasses, HISTORY, LIBRARY, Labels, MEMORY, MODEL_OUTPUT, PDF_EXCERPT,
-        TEXT_EXCERPT, USER_INPUT,
+        TEXT_EXCERPT, TRANSCRIPT, USER_INPUT,
     },
     inference::Result,
     intelligence::{ContextSource, Receipt, SourceKind},
@@ -19,7 +19,11 @@ pub(super) fn prompt_source(conversation: &Conversation) -> Result<ContextSource
         .find(|message| message.role == MessageRole::User)
         .ok_or_else(not_found)?;
     Ok(ContextSource {
-        kind: SourceKind::Prompt,
+        kind: if message.labels.contains(TRANSCRIPT) {
+            SourceKind::Transcript
+        } else {
+            SourceKind::Prompt
+        },
         record: Some(message.id),
         labels: message.labels.clone(),
     })

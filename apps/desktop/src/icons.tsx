@@ -74,3 +74,9 @@ export const ExternalIcon = (p: IconProps) => <Icon {...p}><path d="M13.5 4.5h6v
 export const PaperclipIcon = (p: IconProps) => <Icon {...p}><path d="m19 11.5-7.1 7.1a4.5 4.5 0 0 1-6.4-6.4l7.4-7.4a3 3 0 0 1 4.2 4.2l-7.3 7.3a1.5 1.5 0 0 1-2.1-2.1l6.6-6.6" /></Icon>;
 export const CameraIcon = (p: IconProps) => <Icon {...p}><path d="M4.5 8A1.5 1.5 0 0 1 6 6.5h2.2l1.4-2h4.8l1.4 2H18A1.5 1.5 0 0 1 19.5 8v9a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 17z" /><circle cx="12" cy="12.5" r="3.3" /></Icon>;
 export const LanguagesIcon = (p: IconProps) => <Icon {...p}><path d="M4 6h8M8 4.5V6c0 3.5-1.7 6.3-4 7.5M5.5 9c1 2 3 3.6 5 4.3" /><path d="m12.5 19.5 3.5-8 3.5 8M13.6 17h4.8" /></Icon>;
+
+export const MicIcon = (p: IconProps) => <Icon {...p}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M6 10v1a6 6 0 0 0 12 0v-1M12 17v4M9 21h6" /></Icon>;
+
+export const SpeakerIcon = (p: IconProps) => <Icon {...p}><path d="M4 9v6h4l5 4V5L8 9zM16 9a4.2 4.2 0 0 1 0 6M18.5 6.5a7.7 7.7 0 0 1 0 11" /></Icon>;
+export const PlayIcon = (p: IconProps) => <Icon {...p}><path d="m9 5 10 7-10 7z" fill="currentColor" stroke="none" /></Icon>;
+export const PauseIcon = (p: IconProps) => <Icon {...p}><path d="M9 6v12M15 6v12" strokeWidth="2.5" /></Icon>;

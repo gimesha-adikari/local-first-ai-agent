@@ -83,7 +83,20 @@ pub fn get_conversation(state: State<'_, Desktop>, id: ConversationId) -> Result
 }
 
 #[tauri::command]
-pub fn create_conversation(state: State<'_, Desktop>) -> Result<Conversation> {
+pub fn create_conversation(
+    state: State<'_, Desktop>,
+    app: tauri::AppHandle,
+    dictation: Option<String>,
+) -> Result<Conversation> {
+    #[cfg(target_os = "linux")]
+    if let Some(token) = dictation {
+        use tauri::Manager;
+        return app
+            .state::<crate::voice::VoiceDesk>()
+            .create_for_draft(&token, &state.engine);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (app, dictation);
     state.engine.create_conversation()
 }
 
@@ -185,7 +198,35 @@ pub async fn send_message(
     content: String,
     options: Option<ChatOptions>,
     events: Channel<ChatEvent>,
+    app: tauri::AppHandle,
+    dictation: Option<String>,
 ) -> Result<Message> {
+    if let Some(token) = dictation {
+        #[cfg(target_os = "linux")]
+        {
+            use tauri::Manager;
+            let content = app
+                .state::<crate::voice::VoiceDesk>()
+                .submitted_draft(&token, id, content)?;
+            return state
+                .engine
+                .send_dictated_message(
+                    id,
+                    content,
+                    options.unwrap_or_default(),
+                    chat_events(events),
+                )
+                .await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (app, token);
+            return Err(InferenceError::new(
+                ErrorCode::UnsupportedCapability,
+                "Voice input needs Linux.",
+            ));
+        }
+    }
     state
         .engine
         .send_message(

@@ -13,7 +13,7 @@ use std::{
 };
 
 use agent_core::{
-    capability::{EMBED, GENERATE},
+    capability::{EMBED, GENERATE, SYNTHESIZE, TRANSCRIBE},
     chat::{ChatStore, ModelId, ModelSettings},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
@@ -107,7 +107,14 @@ enum Acquire {
 }
 
 fn partial_name(artifact: &Artifact) -> String {
-    format!("{}.partial.gguf", artifact.key)
+    let extension = if artifact.capabilities.contains(&TRANSCRIBE) {
+        "bin"
+    } else if artifact.capabilities.contains(&SYNTHESIZE) {
+        "tar.bz2"
+    } else {
+        "gguf"
+    };
+    format!("{}.partial.{extension}", artifact.key)
 }
 
 fn final_name(artifact: &Artifact) -> &str {
@@ -185,6 +192,10 @@ fn model_supported(artifact: &Artifact) -> bool {
     artifact.format == "gguf"
         && (artifact.capabilities.contains(&GENERATE)
             || (artifact.capabilities.contains(&EMBED) && inference::embedding::supported()))
+        || (cfg!(target_os = "linux")
+            && artifact.format == "whisper-ggml"
+            && artifact.capabilities.contains(&TRANSCRIBE))
+        || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && *artifact == manifest::KOKORO)
 }
 
 fn regular_size(path: &Path) -> Option<u64> {
@@ -275,6 +286,73 @@ impl Engine {
             return Err(error);
         }
         Ok((files.inspection_path(final_name(artifact)), files))
+    }
+
+    pub fn speech_model_installed(&self) -> Result<bool> {
+        let store = database(&self.database)?;
+        self.managed_model_available(&store, &self.final_path(&manifest::WHISPER_BASE))
+    }
+
+    pub(super) fn open_verified_speech_model(&self, cancel: &Cancellation) -> Result<File> {
+        let artifact = &manifest::WHISPER_BASE;
+        let open = || {
+            self.platform
+                .model_files(&self.model_directory())
+                .and_then(|files| files.open(final_name(artifact), false, false))
+                .map_err(filesystem)
+        };
+        let file = open()?;
+        match verify_file(file.try_clone().map_err(filesystem)?, artifact, cancel) {
+            Ok(()) => Ok(file),
+            Err(error) => {
+                if error.code == ErrorCode::InvalidModel {
+                    database(&self.database)?.set_model_download_phase(
+                        artifact.key,
+                        "incompatible",
+                        Some(&error.message),
+                    )?;
+                    self.platform.model_library_changed();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn synthesis_model_installed(&self) -> Result<bool> {
+        let store = database(&self.database)?;
+        self.managed_model_available(&store, &self.final_path(&manifest::KOKORO))
+    }
+
+    /// The caller holds the inference lease until native synthesis and playback end.
+    pub(super) fn open_synthesis_archive(&self, cancel: &Cancellation) -> Result<File> {
+        if !self.synthesis_model_installed()? {
+            return Err(InferenceError::new(
+                ErrorCode::NoModel,
+                "Install Kokoro in Models to read responses aloud.",
+            ));
+        }
+        let artifact = &manifest::KOKORO;
+        let files = self
+            .platform
+            .model_files(&self.model_directory())
+            .map_err(filesystem)?;
+        let mut file = files
+            .open(final_name(artifact), false, false)
+            .map_err(filesystem)?;
+        if let Err(error) = verify_file(file.try_clone().map_err(filesystem)?, artifact, cancel) {
+            if error.code == ErrorCode::InvalidModel {
+                database(&self.database)?.set_model_download_phase(
+                    artifact.key,
+                    "incompatible",
+                    Some(&error.message),
+                )?;
+                self.platform.model_library_changed();
+            }
+            return Err(error);
+        }
+        // try_clone shares the underlying file offset.
+        file.seek(SeekFrom::Start(0)).map_err(filesystem)?;
+        Ok(file)
     }
 
     /// Validate the curated identity and support for this model.
@@ -580,7 +658,9 @@ impl Engine {
                     loaded = self.active_model() == model_id;
                 }
             }
-        } else if let Some((known, _)) = db.embedding_model_choice()? {
+        } else if artifact.capabilities.contains(&EMBED)
+            && let Some((known, _)) = db.embedding_model_choice()?
+        {
             let embedding = self.embedding_status();
             let verified_choice = known
                 .metadata()
@@ -655,7 +735,19 @@ impl Engine {
                     },
                     Ok,
                 )?;
+                if *artifact == manifest::KOKORO {
+                    verify_file(file.try_clone().map_err(filesystem)?, artifact, &cancel)?;
+                    let mut file = file;
+                    file.seek(SeekFrom::Start(0)).map_err(filesystem)?;
+                    crate::synthesis_assets::verify(file, &cancel, |_| Ok(io::sink()))?;
+                    return Ok((None, already_installed));
+                }
                 verify_file(file, artifact, &cancel)?;
+                // The exact pinned Whisper conversion is the compatibility
+                // contract. The Chat GGUF inspector never sees this file.
+                if artifact.capabilities.contains(&TRANSCRIBE) && model_supported(artifact) {
+                    return Ok((None, already_installed));
+                }
                 let path = inspection_files.inspection_path(name);
                 let (context, _) = inference::trained_context(&path)?;
                 let inspected = if artifact.capabilities.contains(&GENERATE) {
@@ -899,7 +991,11 @@ struct DownloadPlan {
     loaded: bool,
 }
 
-fn verify_file(mut file: File, artifact: &Artifact, cancel: &Cancellation) -> Result<()> {
+pub(crate) fn verify_file(
+    mut file: File,
+    artifact: &Artifact,
+    cancel: &Cancellation,
+) -> Result<()> {
     if file.metadata().map_err(filesystem)?.len() != artifact.bytes {
         return Err(incompatible(
             "The completed file has the wrong size. Remove it and download again.",

@@ -506,6 +506,18 @@ impl Engine {
             .await
     }
 
+    /// Send a draft validated by the trusted desktop dictation owner.
+    pub async fn send_dictated_message(
+        &self,
+        id: ConversationId,
+        content: Classified<String>,
+        options: ChatOptions,
+        events: ChatEvents,
+    ) -> Result<Message> {
+        self.start_turn(id, TurnAction::SendDictation(content), options, events)
+            .await
+    }
+
     /// Generate a new assistant attempt for the latest user message.
     pub async fn regenerate(
         &self,
@@ -657,11 +669,27 @@ impl ChatRuntime {
         cancellation: Cancellation,
         model_id: Option<ModelId>,
     ) -> Result<Message> {
-        let question = match &action {
-            TurnAction::Send(content) => content.clone(),
-            TurnAction::Regenerate => database(&self.database)?.chat_regeneration_prompt(id)?,
+        let (question, origin) = match &action {
+            TurnAction::Send(content) => (content.clone(), Labels::from_source(USER_INPUT)),
+            TurnAction::SendDictation(content) => {
+                (content.value().clone(), content.labels().clone())
+            }
+            TurnAction::Regenerate => database(&self.database)?.chat_regeneration_input(id)?,
         };
+        let dictation = origin.contains(agent_core::classification::TRANSCRIPT);
         GenerationRequest::new(&question).validate()?;
+        if dictation
+            && (options.research.is_some()
+                || database(&self.database)?
+                    .intelligence_settings()?
+                    .active_provider
+                    .is_some())
+        {
+            return Err(InferenceError::new(
+                ErrorCode::PolicyDenied,
+                "Dictated drafts can be sent to a local Chat model. Turn off web research for this message.",
+            ));
+        }
         if let Some(attachments) = options.attachments.take() {
             return self
                 .run_attachments(
@@ -858,8 +886,7 @@ impl ChatRuntime {
                 match self
                     .semantic
                     .embed_chat_query(
-                        Classified::from_source(query.clone(), USER_INPUT)
-                            .map(QUERY, |value| value),
+                        Classified::derived(query.clone(), [&origin], QUERY),
                         cancellation.clone(),
                     )
                     .await

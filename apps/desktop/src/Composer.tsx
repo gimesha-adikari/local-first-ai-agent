@@ -22,11 +22,12 @@ export default function Composer({
   timeout, onTimeoutChange,
   scopes, scopeRemaining, scopeAction, scopeError, onGrant, onRevoke, onManageAccess, grantDisabled,
   lockMenus = false, placeholder, status, knowledgeControl = null, researchControl = null, researchPanel = null,
-  attachmentControl = null, attachmentTray = null,
+  attachmentControl = null, attachmentTray = null, voiceControl = null,
 }: {
   /** Chat-only attach button and the attachments of the open thread. */
   attachmentControl?: ReactNode;
   attachmentTray?: ReactNode;
+  voiceControl?: ReactNode;
   /** Chat-only knowledge selection control. */
   knowledgeControl?: ReactNode;
   /** Chat-only web research menu and options. */
@@ -152,6 +153,7 @@ export default function Composer({
             )}
 
             {mode === "chat" && attachmentControl}
+            {mode === "chat" && voiceControl}
 
             <Menu label={`Mode: ${mode === "agent" ? "Agent" : "Chat"}`} placement="above" className="composer-pill-menu" disabled={lockMenus}
               trigger={<>{mode === "agent" ? <AgentIcon size={14} /> : <ChatIcon size={14} />}<span>{mode === "agent" ? "Agent" : "Chat"}</span><ChevronDownIcon size={13} /></>}>

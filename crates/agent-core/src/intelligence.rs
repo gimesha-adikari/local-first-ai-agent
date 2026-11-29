@@ -19,6 +19,7 @@ pub enum SessionState {
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     Prompt,
+    Transcript,
     Clipboard,
     ManualText,
     ScreenText,

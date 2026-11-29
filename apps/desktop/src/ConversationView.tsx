@@ -1,6 +1,6 @@
 import { AgentTurnView } from "./AgentView";
 import type { ContinuationStatus } from "./chat";
-import { ChatTurnView, type ChatActions, type KnowledgeContext } from "./ChatView";
+import { ChatTurnView, type ChatActions, type ChatSpeech, type KnowledgeContext } from "./ChatView";
 import { Spinner } from "./icons";
 import { Callout } from "./ui";
 import {
@@ -14,7 +14,7 @@ import type { AgentController } from "./useAgent";
  */
 export default function ConversationView({
   conversation, loadedAt, agent, busy, generating, contextLength, pendingAgentPrompt,
-  chatActions, continuation, onDetails, knowledge, pendingChat,
+  chatActions, continuation, onDetails, knowledge, pendingChat, speech,
 }: {
   knowledge: KnowledgeContext;
   /** A Chat request still preparing (knowledge or memory) before its turn is saved. */
@@ -28,6 +28,7 @@ export default function ConversationView({
   pendingAgentPrompt: string | null;
   chatActions: ChatActions;
   continuation: ContinuationStatus | null;
+  speech: ChatSpeech | null;
   onDetails: (turnId: string) => void;
 }) {
   const scopes = scopeContext(agent.scopes);
@@ -42,7 +43,7 @@ export default function ConversationView({
           return (
             <ChatTurnView key={turn.id} turn={turn} latest={latest && regenerable} busy={busy}
               contextLength={contextLength} actions={chatActions} continuation={latest ? continuation : null}
-              knowledge={knowledge} />
+              knowledge={knowledge} conversationId={conversation.id} speech={speech} />
           );
         }
         const live = agent.turns[turn.id];

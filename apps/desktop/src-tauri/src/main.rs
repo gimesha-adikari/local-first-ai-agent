@@ -4,6 +4,9 @@ mod agent;
 mod attachments;
 mod bundled_model;
 mod camera;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod caption_windows;
+mod captions;
 mod capture;
 mod chat_context;
 mod commands;
@@ -13,7 +16,11 @@ mod database_startup;
 #[cfg(all(test, target_os = "linux"))]
 mod desktop_acceptance;
 mod downloads;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod interpreter;
 mod knowledge;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod kokoro_process;
 mod model_files;
 mod panel;
 mod platform;
@@ -21,7 +28,15 @@ mod portal_bus;
 mod providers;
 mod research;
 mod semantic;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod speech_output;
+#[cfg(target_os = "linux")]
+mod speech_process;
 mod summon;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod translation;
+#[cfg(target_os = "linux")]
+mod voice;
 
 use std::{path::Path, sync::Arc};
 
@@ -91,6 +106,14 @@ fn run_desktop_instance(
             app.manage(Desktop { engine, agent });
             app.manage(panel::Panel::default());
             app.manage(camera::CameraDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(captions::linux::CaptionsDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(interpreter::InterpreterDesk::default());
+            #[cfg(target_os = "linux")]
+            app.manage(voice::VoiceDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(speech_output::SpeechDesk::default());
             app.manage(access);
             let main_config = app
                 .config()
@@ -104,10 +127,67 @@ fn run_desktop_instance(
             summon::install(app.handle(), instance);
             Ok(())
         })
+        .on_window_event(|window, event| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if window.label() == "interpreter"
+                && let Some(interpreter) = window.try_state::<interpreter::InterpreterDesk>()
+            {
+                match event {
+                    tauri::WindowEvent::Focused(false) => interpreter.lose_focus(),
+                    tauri::WindowEvent::Destroyed => {
+                        interpreter.close(&window.state::<speech_output::SpeechDesk>())
+                    }
+                    _ => {}
+                }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(speech) = window.try_state::<speech_output::SpeechDesk>()
+            {
+                speech.cancel_owner("main");
+            }
+            #[cfg(target_os = "linux")]
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(false) | tauri::WindowEvent::Destroyed
+                )
+                && let Some(voice) = window.try_state::<voice::VoiceDesk>()
+            {
+                voice.cancel_active();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             summon::shortcut_status,
             summon::configure_shortcut,
             panel::glance_show,
+            captions::captions_open,
+            captions::interpreter_open,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_setup,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_start,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_update,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            interpreter::interpreter_control,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::interpreter_play,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            translation::translation_offers,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_translation,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_setup,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_pin,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_start,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_control,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            captions::linux::captions_update,
             panel::glance_state,
             panel::glance_clipboard,
             panel::glance_run,
@@ -217,6 +297,22 @@ fn run_desktop_instance(
             attachments::attachment_set_retention,
             attachments::chat_attachment_evidence,
             attachments::attachment_text,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::speech_settings,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::speech_play,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            speech_output::speech_control,
+            #[cfg(target_os = "linux")]
+            voice::voice_setup,
+            #[cfg(target_os = "linux")]
+            voice::voice_start,
+            #[cfg(target_os = "linux")]
+            voice::voice_heartbeat,
+            #[cfg(target_os = "linux")]
+            voice::voice_stop,
+            #[cfg(target_os = "linux")]
+            voice::voice_cancel,
             camera::camera_capture,
             camera::camera_cancel,
             camera::camera_discard,

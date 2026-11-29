@@ -20,6 +20,7 @@ import type { IntelligenceSettings, ProviderView } from "./providers";
 import type { WebResearchView } from "./research";
 import { WebSearchPanel } from "./WebSearchPanel";
 import type { KnowledgeController } from "./useKnowledge";
+import type { SpeechPlayback } from "./useSpeechPlayback";
 
 export type SettingsCategory = "general" | "chat" | "models" | "providers" | "web" | "knowledge" | "privacy" | "about";
 
@@ -48,6 +49,7 @@ export type ModelsPanelProps = Omit<Parameters<typeof ModelsPanel>[0], "drafts" 
 export function SettingsDialog({
   snapshot, category, onCategory, onSavePreferences, onClose, models, modelAction, knowledge, knowledgeLock,
   memoryEnabled, onMemoryEnabledChange, onOpenKnowledge, onOpenMemory, onManageAccess, providers, webResearch,
+  speech, initialSpeechSettings,
 }: {
   snapshot: Bootstrap;
   category: SettingsCategory;
@@ -56,6 +58,8 @@ export function SettingsDialog({
   onClose: () => void;
   models: ModelsPanelProps;
   modelAction: ModelAction | null;
+  speech: SpeechPlayback | null;
+  initialSpeechSettings: boolean;
   knowledge: KnowledgeController;
   knowledgeLock: string | null;
   memoryEnabled: boolean | null;
@@ -117,6 +121,7 @@ export function SettingsDialog({
           {category === "models" && (
             <ModelManager initialInstalled={snapshot.models.some((model) => model.available !== false)}
               operationsBusy={models.operationLocked || modelAction !== null || knowledge.holdsLease}
+              speech={speech} initialSpeechSettings={initialSpeechSettings}
               onSelectModel={models.onSelect} onImportChat={models.onImport}
               onImportEmbedding={knowledge.chooseModel} onUnloadEmbedding={knowledge.unloadModel}
               onEmbeddingChanged={knowledge.refreshEmbedding} embeddingNotice={knowledge.notice}>

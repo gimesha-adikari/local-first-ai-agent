@@ -1,0 +1,3 @@
+[env]
+# whisper-rs-sys ships bindings for its pinned whisper.cpp source.
+WHISPER_DONT_GENERATE_BINDINGS = "1"

@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use agent_core::{
-    capability::{CAMERA_SNAPSHOT, Retention},
+    capability::{CAMERA_SNAPSHOT, CapabilityId, Retention},
     classification::{CAMERA_IMAGE, Labels},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
     visual::VisualSettings,
@@ -22,28 +22,36 @@ use crate::{
 /// the host releases the camera.
 pub const CAMERA_AUTHORIZATION: Duration = Duration::from_secs(240);
 
-/// An observation grant for exactly one camera snapshot. Dropping it
+/// An observation grant for one specific sensor operation. Dropping it
 /// revokes the grant, so it cannot outlive the capture that holds it.
-pub struct CameraObservation {
+pub struct Observation {
     policy: std::sync::Arc<Policy>,
     // Kept alive: the grant is bound to this session and operation.
     _session: Session,
-    _operation: Operation,
+    operation: Operation,
     grant: GrantId,
 }
 
-impl CameraObservation {
+impl Observation {
+    pub(crate) fn check(&self) -> bool {
+        self.policy
+            .authorize(Permission::Observe, &self.operation, self.grant)
+            .is_ok()
+    }
+
     /// The policy's identifier of the grant, for the receipt.
     pub fn grant(&self) -> GrantId {
         self.grant
     }
 }
 
-impl Drop for CameraObservation {
+impl Drop for Observation {
     fn drop(&mut self) {
         let _ = self.policy.revoke(self.grant);
     }
 }
+
+pub type CameraObservation = Observation;
 
 impl Engine {
     pub fn visual_settings(&self) -> Result<VisualSettings> {
@@ -61,42 +69,43 @@ impl Engine {
         &self,
         cancellation: Cancellation,
     ) -> Result<CameraObservation> {
-        let session = Session::new(cancellation);
-        let operation = Operation::local(
-            &session,
+        self.authorize_observation(
+            cancellation,
             CAMERA_SNAPSHOT,
             "camera-snapshot",
             Labels::from_source(CAMERA_IMAGE),
-            Retention::Session,
-        );
-        let denied = || {
+            CAMERA_AUTHORIZATION,
+        )
+        .map_err(|_| {
             InferenceError::new(
                 ErrorCode::PolicyDenied,
                 "The intelligence policy denied camera access. Nothing was captured.",
             )
-        };
-        let grant = self
-            .policy
-            .grant(
-                Permission::Observe,
-                &operation,
-                Instant::now() + CAMERA_AUTHORIZATION,
-            )
-            .map_err(|_| denied())?;
-        if self
-            .policy
-            .authorize(Permission::Observe, &operation, grant)
-            .is_err()
-        {
-            let _ = self.policy.revoke(grant);
-            return Err(denied());
-        }
-        Ok(CameraObservation {
+        })
+    }
+
+    pub(crate) fn authorize_observation(
+        &self,
+        cancellation: Cancellation,
+        capability: CapabilityId,
+        purpose: &'static str,
+        labels: Labels,
+        lifetime: Duration,
+    ) -> std::result::Result<Observation, crate::policy::Denial> {
+        let session = Session::new(cancellation);
+        let operation = Operation::local(&session, capability, purpose, labels, Retention::Session);
+        let grant =
+            self.policy
+                .grant(Permission::Observe, &operation, Instant::now() + lifetime)?;
+        let lease = Observation {
             policy: std::sync::Arc::clone(&self.policy),
             _session: session,
-            _operation: operation,
+            operation,
             grant,
-        })
+        };
+        self.policy
+            .authorize(Permission::Observe, &lease.operation, grant)?;
+        Ok(lease)
     }
 }
 

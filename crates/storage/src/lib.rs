@@ -429,19 +429,24 @@ impl SqliteStore {
         transaction.commit().map_err(sql_error)
     }
 
-    pub fn chat_regeneration_prompt(&self, id: ConversationId) -> Result<String> {
+    pub fn chat_regeneration_input(&self, id: ConversationId) -> Result<(String, Labels)> {
         self.connection.query_row(
-            "SELECT m.content, EXISTS(SELECT 1 FROM conversation_agent_turns l WHERE l.user_message_id=m.id)
+            "SELECT m.content, m.classification, EXISTS(SELECT 1 FROM conversation_agent_turns l WHERE l.user_message_id=m.id)
              FROM messages m WHERE m.conversation_id=?1 AND m.role='user'
              ORDER BY m.position DESC LIMIT 1",
             [id],
-            |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+            |row| {
+                let encoded: Option<String> = row.get(1)?;
+                let agent = row.get::<_, bool>(2)?;
+                let labels = intelligence::classify_message(encoded.as_deref(), MessageRole::User, false, agent)?;
+                Ok((row.get(0)?, labels, agent))
+            },
         ).optional().map_err(sql_error)?.map_or_else(
             || Err(InferenceError::new(ErrorCode::InvalidConfig, "Send a message before regenerating.")),
-            |(prompt, agent)| if agent {
+            |(prompt, labels, agent)| if agent {
                 Err(InferenceError::new(ErrorCode::InvalidConfig, "Send a new Chat message after an Agent turn."))
             } else {
-                Ok(prompt)
+                Ok((prompt, labels))
             },
         )
     }
@@ -549,10 +554,15 @@ impl SqliteStore {
         }
         let mut conversation = read_conversation(&transaction, id)?;
         let first_message = conversation.messages.is_empty();
-        let user = match action {
-            TurnAction::Send(content) => {
+        let input = match action {
+            TurnAction::Send(content) => Some((content, Labels::default())),
+            TurnAction::SendDictation(content) => Some(content.into_parts()),
+            TurnAction::Regenerate => None,
+        };
+        let user = match input {
+            Some((content, origin)) => {
                 GenerationRequest::new(&content).validate()?;
-                let user = insert_message(
+                let mut user = insert_message(
                     &transaction,
                     id,
                     next_position(&conversation)?,
@@ -561,10 +571,19 @@ impl SqliteStore {
                     content,
                     now,
                 )?;
+                if !origin.is_empty() {
+                    user.labels.inherit(&origin);
+                    let encoded =
+                        serde_json::to_string(&user.labels).map_err(|_| storage_error())?;
+                    updated(transaction.execute(
+                        "UPDATE messages SET classification=?1 WHERE id=?2",
+                        params![encoded, user.id],
+                    ))?;
+                }
                 conversation.messages.push(user.clone());
                 Some(user)
             }
-            TurnAction::Regenerate => {
+            None => {
                 if let Some(user) = conversation
                     .messages
                     .iter()
@@ -655,6 +674,33 @@ fn title_from_prompt(connection: &Connection, id: ConversationId, prompt: &str) 
             .map_err(sql_error)?;
     }
     Ok(())
+}
+
+impl SqliteStore {
+    /// Read only the selected, completed Chat answer and its trusted labels.
+    pub fn completed_chat_answer(
+        &self,
+        conversation: ConversationId,
+        message: MessageId,
+    ) -> Result<(String, Labels)> {
+        self.connection.query_row(
+            "SELECT m.content, m.classification,
+                    EXISTS(SELECT 1 FROM chat_context_attempts x WHERE x.message_id=m.id)
+             FROM messages m WHERE m.conversation_id=?1 AND m.id=?2
+                AND m.role='assistant' AND m.state='complete'
+                AND NOT EXISTS(SELECT 1 FROM conversation_agent_turns a WHERE a.assistant_message_id=m.id)",
+            params![conversation, message],
+            |row| {
+                let labels = intelligence::classify_message(
+                    row.get::<_, Option<String>>(1)?.as_deref(),
+                    MessageRole::Assistant,
+                    row.get(2)?,
+                    false,
+                )?;
+                Ok((row.get(0)?, labels))
+            },
+        ).optional().map_err(sql_error)?.ok_or_else(not_found)
+    }
 }
 
 impl ChatStore for SqliteStore {

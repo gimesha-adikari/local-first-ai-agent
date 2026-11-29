@@ -28,5 +28,9 @@ serde_json = "1.0.154"
 sha2 = "=0.10.9"
 storage = { path = "../../../crates/storage" }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+gdkx11 = "=0.18.2"
+x11 = { version = "=2.21.0", features = ["xlib"] }
+
 [dev-dependencies]
 storage = { path = "../../../crates/storage", features = ["test-fixtures"] }
