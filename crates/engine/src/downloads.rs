@@ -991,7 +991,11 @@ struct DownloadPlan {
     loaded: bool,
 }
 
-fn verify_file(mut file: File, artifact: &Artifact, cancel: &Cancellation) -> Result<()> {
+pub(crate) fn verify_file(
+    mut file: File,
+    artifact: &Artifact,
+    cancel: &Cancellation,
+) -> Result<()> {
     if file.metadata().map_err(filesystem)?.len() != artifact.bytes {
         return Err(incompatible(
             "The completed file has the wrong size. Remove it and download again.",

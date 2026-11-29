@@ -17,6 +17,7 @@ pub mod chat_context;
 pub mod chat_route;
 pub mod classification;
 pub mod synthesis;
+pub mod translation;
 
 pub mod agent;
 

@@ -48,6 +48,8 @@ pub const AUDIO_CAPTURE: CapabilityId = CapabilityId::new("core.audio-capture/1"
 pub const SYNTHESIZE: CapabilityId = CapabilityId::new("core.synthesize/1");
 /// Speech recognition of a completed, authorized recording.
 pub const TRANSCRIBE: CapabilityId = CapabilityId::new("core.transcribe/1");
+/// Faithful transformation of classified text between languages.
+pub const TRANSLATE: CapabilityId = CapabilityId::new("core.translate/1");
 
 #[derive(Debug, Clone)]
 pub struct CapabilityRegistry(BTreeSet<CapabilityId>);

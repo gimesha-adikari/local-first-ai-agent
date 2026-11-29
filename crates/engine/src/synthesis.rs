@@ -7,7 +7,7 @@ use agent_core::{
         Invocation, Languages, Locality, Offer, Resources, Retention, SYNTHESIZE, TEXT, Usage,
     },
     chat::{ConversationId, MessageId, assistant_answer},
-    classification::{Classified, Labels, MODEL_OUTPUT, SYSTEM_TEXT},
+    classification::{Classified, Labels, MODEL_OUTPUT, SYSTEM_TEXT, TRANSLATION},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
     intelligence::{ContextSource, ProviderRecord, Receipt, SessionState, SourceKind, UsageBasis},
     synthesis::{
@@ -114,6 +114,18 @@ impl Engine {
                 kind: SourceKind::AssistantPrefix,
                 record: Some(message),
                 labels,
+            },
+        })
+    }
+
+    pub fn spoken_translation(&self, text: &str, labels: &Labels) -> Result<SpokenText> {
+        let text = clean_for_speech(text)?;
+        Ok(SpokenText {
+            text: Classified::derived(text, [labels], TRANSLATION),
+            source: ContextSource {
+                kind: SourceKind::Transcript,
+                record: None,
+                labels: labels.clone(),
             },
         })
     }
@@ -356,8 +368,18 @@ fn render(markdown: &str) -> Result<Zeroizing<String>> {
             _ => {}
         }
     }
-    let mut cleaned = Zeroizing::new(String::with_capacity(result.len()));
-    for line in result.lines() {
+    clean_for_speech(&result)
+}
+
+fn clean_for_speech(text: &str) -> Result<Zeroizing<String>> {
+    if text.len() > MAX_SPOKEN_CHARS * 4 {
+        return Err(InferenceError::new(
+            ErrorCode::ContextLimit,
+            "This text is too long to read aloud.",
+        ));
+    }
+    let mut cleaned = Zeroizing::new(String::with_capacity(text.len()));
+    for line in text.lines() {
         let without_citations = Zeroizing::new(omit_citations(line));
         for word in without_citations.split_whitespace() {
             if word.contains("https://") || word.contains("http://") || word.starts_with("www.") {

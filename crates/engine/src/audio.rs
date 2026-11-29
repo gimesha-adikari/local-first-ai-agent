@@ -20,6 +20,21 @@ use crate::{
 
 pub const MICROPHONE_LEASE: Duration = Duration::from_secs(MAX_RECORDING_SECONDS as u64 + 4);
 
+#[derive(Clone, Copy)]
+pub enum SpeechPurpose {
+    Dictation,
+    Interpreter,
+}
+
+impl SpeechPurpose {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dictation => "chat-dictation",
+            Self::Interpreter => "interpreter-turn",
+        }
+    }
+}
+
 pub struct MicrophoneObservation(Observation);
 
 impl MicrophoneObservation {
@@ -40,10 +55,18 @@ impl Engine {
         &self,
         cancellation: Cancellation,
     ) -> Result<MicrophoneObservation> {
+        self.authorize_microphone_for(cancellation, SpeechPurpose::Dictation)
+    }
+
+    pub fn authorize_microphone_for(
+        &self,
+        cancellation: Cancellation,
+        purpose: SpeechPurpose,
+    ) -> Result<MicrophoneObservation> {
         self.authorize_observation(
             cancellation,
             AUDIO_CAPTURE,
-            "chat-dictation",
+            purpose.as_str(),
             microphone_labels(),
             MICROPHONE_LEASE,
         )
@@ -91,11 +114,28 @@ impl Engine {
         language: Option<&str>,
         cancellation: Cancellation,
     ) -> Result<(SpeechText, Labels)> {
+        self.transcribe_for(
+            recording,
+            recognizer,
+            language,
+            cancellation,
+            SpeechPurpose::Dictation,
+        )
+    }
+
+    pub fn transcribe_for(
+        &self,
+        recording: CapturedAudio,
+        recognizer: &dyn SpeechRecognizer,
+        language: Option<&str>,
+        cancellation: Cancellation,
+        purpose: SpeechPurpose,
+    ) -> Result<(SpeechText, Labels)> {
         let session = Session::new(cancellation.clone());
         let operation = Operation::local(
             &session,
             TRANSCRIBE,
-            "chat-dictation",
+            purpose.as_str(),
             recording.labels.clone(),
             Retention::Session,
         );

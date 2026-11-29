@@ -48,6 +48,7 @@ pub mod research;
 pub mod semantic;
 pub mod synthesis;
 pub mod synthesis_assets;
+pub mod translation;
 pub mod usage;
 pub mod visual;
 
@@ -122,6 +123,7 @@ pub struct Engine {
     database: Arc<Mutex<SqliteStore>>,
     database_path: PathBuf,
     operations: Arc<AtomicBool>,
+    translation: tokio::sync::Mutex<translation::LocalTranslator>,
     active_model: AtomicI64,
     chat_cancellation: Arc<Mutex<Option<Cancellation>>>,
     semantic: Arc<SemanticState>,
@@ -192,6 +194,7 @@ impl Engine {
             database,
             database_path,
             operations: Arc::new(AtomicBool::new(false)),
+            translation: tokio::sync::Mutex::default(),
             active_model: AtomicI64::new(0),
             chat_cancellation: Arc::new(Mutex::new(None)),
             semantic,
