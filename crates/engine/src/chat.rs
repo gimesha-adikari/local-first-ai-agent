@@ -4,6 +4,7 @@
 use std::{
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -24,7 +25,8 @@ use agent_core::{
         Classified, HISTORY, Labels, MEMORY, MODEL_OUTPUT, QUERY, SYSTEM_TEXT, USER_INPUT,
     },
     inference::{
-        Cancellation, ErrorCode, GenerationRequest, GenerationStats, InferenceError, Result,
+        Cancellation, ErrorCode, FinishReason, GenerationRequest, GenerationStats, InferenceError,
+        Result,
     },
     intelligence::{ContextSource, SessionState, SourceKind},
     knowledge::{MAX_DOCUMENT_ID, MAX_DOCUMENTS},
@@ -85,6 +87,14 @@ pub trait ChatEventSink: Send + Sync + 'static {
 }
 
 pub type ChatEvents = Arc<dyn ChatEventSink>;
+
+/// Native voice output receives fitted provenance before any answer text.
+/// Its drain barrier keeps the durable reply pending while audio can still
+/// be interrupted. Other Chat callers finalize as soon as generation ends.
+pub trait VoiceOutput: ChatEventSink {
+    fn fitted(&self, labels: Labels);
+    fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
 
 pub use attachment_turn::{AttachmentRequest, AttachmentSharing};
 pub(crate) use remote::ATTACHMENT_CLASSES;
@@ -489,6 +499,7 @@ struct ChatRuntime {
     semantic: Arc<SemanticState>,
     boundary: Arc<NetworkBoundary>,
     glance_receipt: Option<glance::ReceiptSlot>,
+    voice_output: Option<Arc<dyn VoiceOutput>>,
     research_results: crate::research::TransientResults,
     attachments: Arc<crate::attachments::AttachmentStore>,
 }
@@ -566,6 +577,7 @@ impl Engine {
             semantic: Arc::clone(&self.semantic),
             boundary: Arc::clone(&self.boundary),
             glance_receipt: None,
+            voice_output: None,
             research_results: self.research_results.clone(),
             attachments: Arc::clone(&self.attachments),
         }
@@ -637,6 +649,57 @@ impl Engine {
     }
 }
 
+impl crate::live::voice::VoiceTurn<'_> {
+    /// Validate the current loaded local Chat model while holding the turn gate.
+    pub fn check_model(&self) -> Result<()> {
+        self.check_lease()?;
+        self.engine.check_voice_model()
+    }
+
+    pub async fn reply(
+        &self,
+        id: ConversationId,
+        content: Classified<String>,
+        output: Arc<dyn VoiceOutput>,
+        cancellation: Cancellation,
+    ) -> Result<Message> {
+        self.check_lease()?;
+        let mut runtime = self.engine.chat_runtime();
+        runtime.voice_output = Some(output.clone());
+        runtime
+            .run_turn(
+                id,
+                TurnAction::SendDictation(content),
+                ChatOptions {
+                    max_tokens: Some(256),
+                    ..ChatOptions::default()
+                },
+                output,
+                cancellation,
+                self.engine.active_model(),
+            )
+            .await
+    }
+}
+
+impl Engine {
+    pub fn check_voice_model(&self) -> Result<()> {
+        if self.active_model().is_none() {
+            return Err(InferenceError::new(
+                ErrorCode::NoModel,
+                "Load a local Chat model before starting voice conversation.",
+            ));
+        }
+        if self.adapter.status()?.phase != Phase::Ready {
+            return Err(InferenceError::new(
+                ErrorCode::Busy,
+                "Wait for the local Chat model to be ready.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl ChatRuntime {
     fn finish_turn(
         &self,
@@ -679,6 +742,7 @@ impl ChatRuntime {
         let dictation = origin.contains(agent_core::classification::TRANSCRIPT);
         GenerationRequest::new(&question).validate()?;
         if dictation
+            && self.voice_output.is_none()
             && (options.research.is_some()
                 || database(&self.database)?
                     .intelligence_settings()?
@@ -765,19 +829,18 @@ impl ChatRuntime {
                 .ok_or_else(|| {
                     InferenceError::new(ErrorCode::WorkerStopped, "Chat preparation stopped.")
                 })??;
-            return self.finish_without_generation(
-                turn,
-                &events,
-                None,
-                reply,
-                sources,
-                cancellation,
-            );
+            return self
+                .finish_without_generation(turn, &events, None, reply, sources, cancellation)
+                .await;
         }
         let memory_question = matches!(memory_request, Some(MemoryRequest::Question));
         // The explicitly selected Chat target is authoritative for the turn.
-        let selection = database(&self.database)?.intelligence_settings()?;
-        let remote = crate::providers::remote_target(&self.database, selection)?;
+        let remote = if self.voice_output.is_some() {
+            None
+        } else {
+            let selection = database(&self.database)?.intelligence_settings()?;
+            crate::providers::remote_target(&self.database, selection)?
+        };
         let local = match &remote {
             Some(_) => None,
             None => {
@@ -1015,14 +1078,9 @@ impl ChatRuntime {
                 InferenceError::new(ErrorCode::WorkerStopped, "Chat preparation stopped.")
             })??;
         if let Some(text) = deterministic {
-            return self.finish_without_generation(
-                turn,
-                &events,
-                coverage,
-                text,
-                Vec::new(),
-                cancellation,
-            );
+            return self
+                .finish_without_generation(turn, &events, coverage, text, Vec::new(), cancellation)
+                .await;
         }
         let mut candidates = context_candidates(&turn, false);
         if let Some(prompt) = prompt {
@@ -1127,7 +1185,7 @@ impl ChatRuntime {
     }
 
     /// Save and stream a fixed local Chat reply without invoking a provider.
-    fn finish_without_generation(
+    async fn finish_without_generation(
         &self,
         turn: agent_core::chat::PendingTurn,
         events: &ChatEvents,
@@ -1140,7 +1198,7 @@ impl ChatRuntime {
         candidates.required.truncate(1);
         candidates.required.extend(memory_sources);
         candidates.withheld.append(&mut candidates.history);
-        let mut session = ChatSession::new(candidates, cancellation, SYSTEM_TEXT);
+        let mut session = ChatSession::new(candidates, cancellation.clone(), SYSTEM_TEXT);
         let mut assistant = turn.assistant;
         let id = assistant.id;
         if let Err(error) = session.authorize(&self.policy, None) {
@@ -1160,7 +1218,10 @@ impl ChatRuntime {
             database(&self.database)?.finish_intelligence_chat(id, "", state, None, &receipt)?;
             return Err(error);
         }
-        session.fitted(Default::default(), 0)?;
+        let labels = session.fitted(Default::default(), 0)?;
+        if let Some(output) = &self.voice_output {
+            output.fitted(labels.clone());
+        }
         if coverage.is_some()
             && let Some(context) = assistant.context.clone()
         {
@@ -1189,12 +1250,22 @@ impl ChatRuntime {
                 text: text.clone(),
             },
         );
+        let (terminal, state) = if let Some(output) = &self.voice_output {
+            output.drain().await;
+            if cancellation.is_cancelled() {
+                (SessionState::Cancelled, GenerationState::Interrupted)
+            } else {
+                (SessionState::Completed, GenerationState::Complete)
+            }
+        } else {
+            (SessionState::Completed, GenerationState::Complete)
+        };
         let mut db = database(&self.database)?;
-        let receipt = session.receipt(SessionState::Completed, None);
-        db.finish_intelligence_chat(id, &text, GenerationState::Complete, None, &receipt)?;
+        let receipt = session.receipt(terminal, None);
+        db.finish_intelligence_chat(id, &text, state, None, &receipt)?;
         assistant.labels = receipt.output_labels;
         assistant.content = text;
-        assistant.state = GenerationState::Complete;
+        assistant.state = state;
         if assistant.context.is_some() {
             assistant.context = db.chat_attempt_context(id)?.map(Box::new);
         }
@@ -1228,6 +1299,7 @@ impl ChatRuntime {
         let context = assistant.context.clone();
         let fitted = Arc::clone(&session);
         let ephemeral = self.glance_receipt.is_some();
+        let voice_output = self.voice_output.clone();
         request.context_observer = Some(ContextObserver::new(move |usage, excluded_history| {
             let mut session = session_lock(&fitted)?;
             let labels = session
@@ -1243,7 +1315,11 @@ impl ChatRuntime {
                 context.as_deref(),
                 usage,
                 &sources,
-            )
+            )?;
+            if let Some(output) = &voice_output {
+                output.fitted(labels.clone());
+            }
+            Ok(())
         }));
         let transcript = Arc::new(Mutex::new(Transcript {
             text: assistant.content.clone(),
@@ -1267,7 +1343,7 @@ impl ChatRuntime {
                     .ok_or_else(session_error)?
                     .authorize(&self.policy, Some(&offer))?;
                 let pending = self.adapter.invoke(
-                    Invocation::<Generate>::new(request, cancellation),
+                    Invocation::<Generate>::new(request, cancellation.clone()),
                     move |delta| {
                         if !session_lock(&stream_session)?
                             .as_ref()
@@ -1332,13 +1408,17 @@ impl ChatRuntime {
                 } else {
                     (GenerationState::Failed, None)
                 };
-                let persisted = if error.code == ErrorCode::Cancelled && previous.is_none() {
+                let persisted = if self.voice_output.is_some() && cancellation.is_cancelled() {
+                    GenerationState::Interrupted
+                } else if error.code == ErrorCode::Cancelled && previous.is_none() {
                     GenerationState::Cancelled
                 } else {
                     state_after
                 };
                 let receipt = session.receipt(
-                    if error.code == ErrorCode::Cancelled {
+                    if error.code == ErrorCode::Cancelled
+                        || persisted == GenerationState::Interrupted
+                    {
                         SessionState::Cancelled
                     } else {
                         SessionState::Failed
@@ -1350,8 +1430,18 @@ impl ChatRuntime {
             }
         };
         assistant.content = content;
-        assistant.state = GenerationState::from_output(generated.reason, &assistant.content);
-        let terminal = if generated.reason == agent_core::inference::FinishReason::Cancelled {
+        let interrupted = if let Some(output) = &self.voice_output {
+            output.drain().await;
+            cancellation.is_cancelled() || generated.reason == FinishReason::Cancelled
+        } else {
+            false
+        };
+        assistant.state = if interrupted {
+            GenerationState::Interrupted
+        } else {
+            GenerationState::from_output(generated.reason, &assistant.content)
+        };
+        let terminal = if interrupted || generated.reason == FinishReason::Cancelled {
             SessionState::Cancelled
         } else {
             SessionState::Completed

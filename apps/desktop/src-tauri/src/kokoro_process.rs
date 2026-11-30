@@ -115,10 +115,32 @@ impl KokoroAssets {
             ordered[index] = Some(file.try_clone()?);
             Ok(file)
         })?;
-        let mut files = ordered
+        let files = ordered
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(failed)?;
+        Self::prepare_files(files, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_files(directory: &std::path::Path) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let files = KOKORO_FILES
+            .iter()
+            .map(|(name, size, hash)| {
+                let bytes = std::fs::read(directory.join(name)).unwrap();
+                assert_eq!(bytes.len() as u64, *size);
+                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), *hash);
+                let mut file = memory_file().unwrap();
+                file.write_all(&bytes).unwrap();
+                file
+            })
+            .collect();
+        Self::prepare_files(files, &Cancellation::default()).unwrap()
+    }
+
+    fn prepare_files(mut files: Vec<File>, cancel: &Cancellation) -> Result<Self> {
         let fds: Vec<_> = files.iter().map(AsRawFd::as_raw_fd).collect();
         for fd in &fds {
             seal(*fd).map_err(|_| failed())?;

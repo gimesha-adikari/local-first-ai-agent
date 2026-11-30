@@ -368,7 +368,7 @@ pub(crate) fn record_turn(
     notify(Event::Recognizing)?;
     engine.transcribe_for(
         recording,
-        &WhisperProcess(&model.file),
+        &WhisperProcess::Dictation(&model.file),
         language,
         job.cancel.clone(),
         purpose,

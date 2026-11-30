@@ -114,7 +114,7 @@ fn screen_lease_is_capped_from_each_gesture() {
         session.renew_screen(stale, Duration::from_secs(60)),
         Err(Denial::Scope)
     );
-    let initial_grant = session.0.lock().screen.as_ref().unwrap().grant();
+    let initial_grant = session.0.lock().observation.as_ref().unwrap().grant();
 
     let renewed = UserGesture::confirmed();
     let renewed_at = renewed.0;

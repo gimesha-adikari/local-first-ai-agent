@@ -389,14 +389,9 @@ impl ChatRuntime {
         )
         .await;
         if let Some(text) = deterministic {
-            return self.finish_without_generation(
-                turn,
-                &events,
-                None,
-                text,
-                Vec::new(),
-                cancellation,
-            );
+            return self
+                .finish_without_generation(turn, &events, None, text, Vec::new(), cancellation)
+                .await;
         }
         if plan.refinement.is_some() {
             turn.prompt = routed_question(&plan, &question, previous.as_deref());

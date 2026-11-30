@@ -8,8 +8,8 @@ use std::{
     collections::HashMap,
     ffi::CString,
     sync::{
-        MutexGuard,
-        atomic::{AtomicPtr, Ordering},
+        Arc, MutexGuard,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
 use zeroize::Zeroizing;
@@ -72,6 +72,7 @@ struct Graph {
     last: Option<Instant>,
     level: f32,
     samples: Zeroizing<Vec<i16>>,
+    copy_samples: Option<Arc<AtomicBool>>,
 }
 
 struct Link {
@@ -256,7 +257,9 @@ impl Capture {
             } else {
                 c"false"
             };
-            let stream_name = if continuous {
+            let stream_name = if self.lock()?.copy_samples.is_some() {
+                c"Voice conversation"
+            } else if continuous {
                 c"Live captions"
             } else {
                 c"Chat voice input"
@@ -335,6 +338,34 @@ pub(crate) fn capture_live(
     cookie: u32,
     serial: u64,
     live: &dyn Fn() -> bool,
+    receive: impl FnMut(&Device, &[i16]),
+) -> Result<()> {
+    capture_continuous(kind, cookie, serial, live, None, receive)
+}
+
+pub(crate) fn capture_voice(
+    cookie: u32,
+    serial: u64,
+    live: &dyn Fn() -> bool,
+    copy_samples: Arc<AtomicBool>,
+    receive: impl FnMut(&Device, &[i16]),
+) -> Result<()> {
+    capture_continuous(
+        LiveAudioKind::Microphone,
+        cookie,
+        serial,
+        live,
+        Some(copy_samples),
+        receive,
+    )
+}
+
+fn capture_continuous(
+    kind: LiveAudioKind,
+    cookie: u32,
+    serial: u64,
+    live: &dyn Fn() -> bool,
+    copy_samples: Option<Arc<AtomicBool>>,
     mut receive: impl FnMut(&Device, &[i16]),
 ) -> Result<()> {
     let mut capture = Capture::connect()?;
@@ -349,6 +380,7 @@ pub(crate) fn capture_live(
     if !live() {
         return Err(AudioFailure::Cancelled);
     }
+    capture.lock()?.copy_samples = copy_samples;
     capture.open_stream(&device, true)?;
     let opened = Instant::now();
     let mut batch = Zeroizing::new(Vec::with_capacity(CAPTURE_RATE * 2));
@@ -679,6 +711,15 @@ unsafe fn append(graph: &mut Graph, buffer: &super::PwBuffer) -> Result<()> {
     // A period of more than one second indicates an unsupported layout.
     if chunk.size > (CAPTURE_RATE * 2) as u32 {
         return Err(AudioFailure::MissingSamples);
+    }
+    if graph
+        .copy_samples
+        .as_ref()
+        .is_some_and(|gate| !gate.load(Ordering::Acquire))
+    {
+        // Keep the verified route alive, but do not read the mapped PCM.
+        graph.last = Some(Instant::now());
+        return Ok(());
     }
     let memory =
         unsafe { std::slice::from_raw_parts(data.data.cast::<u8>(), data.maxsize as usize) };

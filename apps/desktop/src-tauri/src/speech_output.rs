@@ -30,7 +30,7 @@ use crate::{
     kokoro_process::{self, KokoroAssets, KokoroProcess, cancelled},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SpeechDesk(Arc<Desk>);
 
 #[derive(Default)]
@@ -38,6 +38,8 @@ struct Desk {
     state: Mutex<Admission>,
     worker: Mutex<()>,
     assets: Mutex<Option<Arc<KokoroAssets>>>,
+    #[cfg(test)]
+    voice_fixture_assets: Mutex<Option<Arc<KokoroAssets>>>,
 }
 
 #[derive(Default)]
@@ -143,6 +145,37 @@ impl SpeechDesk {
         }
         state.capture = true;
         Ok(AudioCaptureGuard(Arc::clone(&self.0)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_voice_fixture_assets(&self, assets: KokoroAssets) {
+        *self.0.voice_fixture_assets.lock().unwrap() = Some(Arc::new(assets));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn voice_fixture_assets(&self) -> Option<Arc<KokoroAssets>> {
+        self.0.voice_fixture_assets.lock().unwrap().clone()
+    }
+
+    pub(crate) fn voice_assets_available(&self, engine: &Engine) -> Result<bool> {
+        #[cfg(test)]
+        if self.voice_fixture_assets().is_some() {
+            return Ok(true);
+        }
+        engine.synthesis_model_installed()
+    }
+
+    pub(crate) fn voice_assets(
+        &self,
+        turn: &engine::live::voice::VoiceTurn<'_>,
+        cancel: &Cancellation,
+    ) -> Result<Arc<KokoroAssets>> {
+        #[cfg(test)]
+        if let Some(assets) = self.voice_fixture_assets() {
+            return Ok(assets);
+        }
+        let archive = turn.synthesis_archive(cancel)?;
+        cached_assets(&self.0, archive, cancel)
     }
 
     pub(crate) fn clear_assets(&self) {
@@ -375,6 +408,20 @@ pub(crate) async fn interpreter_play(
     .map_err(|_| unavailable())?
 }
 
+fn cached_assets(
+    desk: &Desk,
+    archive: std::fs::File,
+    cancel: &Cancellation,
+) -> Result<Arc<KokoroAssets>> {
+    let mut cache = desk.assets.lock().map_err(|_| unavailable())?;
+    if let Some(assets) = cache.as_ref() {
+        return Ok(Arc::clone(assets));
+    }
+    let assets = Arc::new(KokoroAssets::prepare(archive, cancel)?);
+    *cache = Some(Arc::clone(&assets));
+    Ok(assets)
+}
+
 fn play(
     engine: &Engine,
     guard: &PlayGuard,
@@ -406,16 +453,7 @@ fn play(
         };
         // Keep only sealed public model assets between requests. Each
         // operation still re-verifies its selected installed archive.
-        let assets = {
-            let mut cache = guard.desk.assets.lock().map_err(|_| unavailable())?;
-            if let Some(assets) = cache.as_ref() {
-                Arc::clone(assets)
-            } else {
-                let assets = Arc::new(KokoroAssets::prepare(model.archive, cancel)?);
-                *cache = Some(Arc::clone(&assets));
-                assets
-            }
-        };
+        let assets = cached_assets(&guard.desk, model.archive, cancel)?;
         let playback = RefCell::new(None::<Playback>);
         let last = Cell::new(Event::Preparing);
         let poll = || -> Result<Option<PlaybackStatus>> {
@@ -449,7 +487,7 @@ fn play(
                 speech_input(segment, &text, voice.language, voice.id, rate),
             )?;
             if playback.borrow().is_none() {
-                *playback.borrow_mut() = Some(Playback::open(KOKORO_PCM)?);
+                *playback.borrow_mut() = Some(Playback::open(KOKORO_PCM, cancel.clone())?);
             }
             loop {
                 if poll()?.is_some_and(|status| status.ready_for_segment) {

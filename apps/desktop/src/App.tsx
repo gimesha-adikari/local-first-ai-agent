@@ -46,6 +46,7 @@ import { Onboarding } from "./RemoteViews";
 import { ResearchBar, SearchControl } from "./ResearchControl";
 import { AttachButton, AttachmentTray, type VisualActions } from "./AttachmentControl";
 import { useChatCamera } from "./ChatCamera";
+import LiveVoice from "./LiveVoice";
 import { VoiceInput } from "./VoiceInput";
 import { useSpeechPlayback } from "./useSpeechPlayback";
 import { suggestQuery } from "./visual";
@@ -162,6 +163,7 @@ export default function App() {
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
   const [modal, setModal] = useState<Modal | null>(null);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>("general");
   const [initialSpeechSettings, setInitialSpeechSettings] = useState(false);
@@ -1460,6 +1462,10 @@ export default function App() {
               <span className="status-pill-model">{statusText}</span>
             </button>
           )}
+          {platformSpeech && (liveVoiceOpen || mode === "chat" && (view.kind === "empty" || view.kind === "conversation")) && (
+            <button type="button" className="ghost-button small" aria-expanded={liveVoiceOpen}
+              onClick={() => setLiveVoiceOpen((open) => !open)}>Voice conversation</button>
+          )}
           {view.kind === "conversation" && conversation && (
             <Menu label="Conversation options" align="end" trigger={<MoreIcon size={18} />} className="topbar-menu" disabled={busy}>
               {(close) => (
@@ -1477,6 +1483,16 @@ export default function App() {
           )}
         </header>
 
+        {liveVoiceOpen && <LiveVoice
+          conversationId={view.kind === "conversation" ? view.id : null}
+          onOpen={(id) => void openConversation(id)}
+          onSettled={(id) => {
+            setRefresh((tick) => tick + 1);
+            if (viewRef.current.kind === "conversation" && viewRef.current.id === id) {
+              void loadConversation(id).catch((failure: unknown) => setError(errorMessage(failure)));
+            }
+          }}
+        />}
         {view.kind === "knowledge" ? (
           <div className="thread-scroll"><KnowledgeView knowledge={knowledge} lockReason={lockReason} /></div>
         ) : view.kind === "memory" ? (

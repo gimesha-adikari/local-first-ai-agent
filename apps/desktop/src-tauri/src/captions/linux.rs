@@ -35,8 +35,50 @@ use crate::{
 };
 
 const INDICATOR: Duration = Duration::from_millis(195);
-const ARM_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const ARM_TIMEOUT: Duration = Duration::from_secs(2);
 const PREVIEW_INTERVAL_MS: u64 = 800;
+
+#[derive(Default)]
+pub(crate) struct IndicatorHeartbeat(Mutex<Option<Instant>>);
+
+impl IndicatorHeartbeat {
+    pub(crate) fn marked(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|at| at.is_some_and(|at| at.elapsed() < INDICATOR))
+    }
+
+    pub(crate) fn mark(&self) {
+        if let Ok(mut at) = self.0.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+    pub(crate) fn renew_if_current(&self) -> bool {
+        let Ok(mut stamp) = self.0.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if stamp.is_some_and(|then| now - then >= INDICATOR) {
+            return false;
+        }
+        *stamp = Some(now);
+        true
+    }
+}
+
+pub(crate) fn uses_native_x11(window: &gtk::ApplicationWindow) -> bool {
+    gtk::prelude::WidgetExt::display(window).type_().name() == "GdkX11Display"
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
+}
+
+pub(crate) fn indicator_window_uncovered(window: &WebviewWindow) -> bool {
+    window.gtk_window().is_ok_and(|gtk| x11::uncovered(&gtk))
+}
+
+pub(crate) fn indicator_window_visible(window: &WebviewWindow) -> bool {
+    window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct CaptionsDesk(Arc<Desk>);
@@ -75,7 +117,7 @@ struct Run {
     source: CaptionSource,
     language: Option<String>,
     cancel: Cancellation,
-    indicator: Mutex<Option<Instant>>,
+    indicator: IndicatorHeartbeat,
     requested: Mutex<Option<Instant>>,
     started: Instant,
     captured: AtomicU64,
@@ -96,7 +138,7 @@ impl Run {
             source,
             language,
             cancel: Cancellation::default(),
-            indicator: Mutex::new(None),
+            indicator: IndicatorHeartbeat::default(),
             requested: Mutex::new(None),
             started: Instant::now(),
             captured: AtomicU64::new(0),
@@ -106,9 +148,7 @@ impl Run {
     }
 
     fn marked(&self) -> bool {
-        self.indicator
-            .lock()
-            .is_ok_and(|at| at.is_some_and(|at| at.elapsed() < INDICATOR))
+        self.indicator.marked()
     }
 
     fn cancel(&self) {
@@ -262,7 +302,7 @@ fn indicator_lost() -> InferenceError {
     )
 }
 
-fn capture_error(failure: AudioFailure) -> InferenceError {
+pub(crate) fn capture_error(failure: AudioFailure) -> InferenceError {
     let (code, message) = match failure {
         AudioFailure::Unavailable => (
             ErrorCode::UnsupportedCapability,
@@ -312,12 +352,11 @@ impl CaptionsDesk {
     }
 
     fn can_observe(&self, window: &WebviewWindow) -> bool {
-        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+        if !indicator_window_visible(window) {
             return false;
         }
         if self.0.x11.load(Ordering::Acquire) {
-            return self.0.unobscured.load(Ordering::Acquire)
-                && window.gtk_window().is_ok_and(|gtk| x11::uncovered(&gtk));
+            return self.0.unobscured.load(Ordering::Acquire) && indicator_window_uncovered(window);
         }
         // Ordinary Wayland surfaces have no compositor visibility report.
         window.is_focused().unwrap_or(false)
@@ -380,9 +419,7 @@ impl Session {
 pub(crate) fn observe_window(window: &WebviewWindow) -> tauri::Result<()> {
     let desk = window.state::<CaptionsDesk>().inner().clone();
     let gtk_window = window.gtk_window()?;
-    let x11 = gtk::prelude::WidgetExt::display(&gtk_window).type_().name() == "GdkX11Display"
-        && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland");
+    let x11 = uses_native_x11(&gtk_window);
     desk.0.x11.store(x11, Ordering::Release);
     desk.0
         .can_pin
@@ -677,11 +714,8 @@ pub(crate) fn captions_update(
     {
         if !visible || (epoch == session.epoch && !indicator && run.marked()) {
             session.end(indicator_lost().message);
-        } else if epoch == session.epoch
-            && indicator
-            && let Ok(mut marked) = run.indicator.lock()
-        {
-            *marked = Some(Instant::now());
+        } else if epoch == session.epoch && indicator {
+            run.indicator.mark();
         }
     }
 

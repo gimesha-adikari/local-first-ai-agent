@@ -92,6 +92,7 @@ struct Callbacks {
     api: &'static Api,
     stream: AtomicPtr<c_void>,
     format: SpeechFormat,
+    cancel: Cancellation,
     state: Mutex<State>,
 }
 
@@ -138,7 +139,7 @@ impl Drop for LoopLock {
 }
 
 impl Playback {
-    pub(crate) fn open(format: SpeechFormat) -> Result<Self> {
+    pub(crate) fn open(format: SpeechFormat, cancel: Cancellation) -> Result<Self> {
         if format.encoding != PcmEncoding::Signed16Le
             || format.channels != 1
             || !(8_000..=48_000).contains(&format.sample_rate)
@@ -172,6 +173,7 @@ impl Playback {
                     api,
                     stream: AtomicPtr::new(ptr::null_mut()),
                     format,
+                    cancel,
                     state: Mutex::default(),
                 }),
                 finishing: false,
@@ -256,6 +258,9 @@ impl Playback {
             ));
         }
         let mut state = self.callbacks.lock()?;
+        if self.callbacks.cancel.is_cancelled() {
+            return Err(stopped());
+        }
         if self.finishing || state.segment.is_some() {
             return Err(InferenceError::new(
                 ErrorCode::Busy,
@@ -286,10 +291,7 @@ impl Playback {
 
     pub(crate) fn poll(&mut self, cancel: &Cancellation, paused: bool) -> Result<PlaybackStatus> {
         if cancel.is_cancelled() {
-            return Err(InferenceError::new(
-                ErrorCode::Cancelled,
-                "Speech playback was stopped.",
-            ));
+            return Err(stopped());
         }
         let _lock = LoopLock::new(self.api, self.thread_loop);
         let now = Instant::now();
@@ -503,11 +505,19 @@ unsafe fn write_frames(buffer: &mut PwBuffer, samples: &[i16]) -> Option<usize> 
     Some(frames)
 }
 
+fn stopped() -> InferenceError {
+    InferenceError::new(ErrorCode::Cancelled, "Speech playback was stopped.")
+}
+
 unsafe extern "C" fn process(data: *mut c_void) {
     let callbacks = unsafe { &*data.cast::<Callbacks>() };
     let Ok(mut state) = callbacks.lock() else {
         return;
     };
+    if callbacks.cancel.is_cancelled() {
+        state.segment = None;
+        return;
+    }
     if !state.format || state.paused || state.failure.is_some() {
         return;
     }
@@ -525,6 +535,18 @@ unsafe extern "C" fn process(data: *mut c_void) {
         state.failure = Some(OutputFailure::Unsupported);
         return;
     };
+    if callbacks.cancel.is_cancelled() {
+        // Cancellation raced the write. Return this buffer empty and
+        // erase the PCM written into it before resubmitting it.
+        if let Some(data) = unsafe { buffer_data(buffer) } {
+            unsafe { std::slice::from_raw_parts_mut(data.data.cast::<u8>(), frames * FRAME_BYTES) }
+                .zeroize();
+        }
+        let _ = unsafe { write_frames(buffer, &[]) };
+        unsafe { (callbacks.api.stream_queue)(stream, buffer) };
+        state.segment = None;
+        return;
+    }
     if unsafe { (callbacks.api.stream_queue)(stream, buffer) } < 0 {
         state.failure = Some(OutputFailure::Disconnected);
         return;
@@ -581,7 +603,9 @@ mod tests {
             channels: 2,
             ..KOKORO_PCM
         };
-        let error = Playback::open(stereo).err().expect("stereo refused");
+        let error = Playback::open(stereo, Cancellation::default())
+            .err()
+            .expect("stereo refused");
         assert_eq!(error.code, ErrorCode::UnsupportedCapability);
     }
 

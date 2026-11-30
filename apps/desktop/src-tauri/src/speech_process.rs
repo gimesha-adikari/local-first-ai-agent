@@ -21,7 +21,10 @@ use agent_core::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) struct WhisperProcess<'a>(pub(crate) &'a std::fs::File);
+pub(crate) enum WhisperProcess<'a> {
+    Dictation(&'a std::fs::File),
+    LiveTurn(&'a std::fs::File),
+}
 
 pub(crate) fn executable() -> Result<PathBuf> {
     let mut path = std::env::current_exe().map_err(|_| unavailable())?;
@@ -71,8 +74,11 @@ impl SpeechRecognizer for WhisperProcess<'_> {
         language: Option<&str>,
         cancel: &Cancellation,
     ) -> Result<SpeechText> {
-        let reply =
-            WhisperSession::open(self.0, language, "dictation")?.recognize(audio, cancel, false)?;
+        let mut session = match self {
+            Self::Dictation(file) => WhisperSession::open(file, language, "dictation")?,
+            Self::LiveTurn(file) => WhisperSession::open_live(file, language, cancel)?,
+        };
+        let reply = session.recognize(audio, cancel, false)?;
         let text = reply
             .segments
             .into_iter()

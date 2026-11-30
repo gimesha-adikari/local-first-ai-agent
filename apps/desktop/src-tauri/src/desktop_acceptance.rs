@@ -2151,3 +2151,153 @@ fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String, script: &str)
 
 #[cfg(target_arch = "x86_64")]
 mod translation_acceptance;
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires a focused Wayland desktop, virtual PipeWire routes and explicitly supplied local models"]
+fn live_voice_desktop_fixture() {
+    use gtk::prelude::*;
+
+    let profile = isolated_profile();
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/live_voice_acceptance.js"),
+    )
+    .unwrap();
+    run_webview_fixture_with_worker(
+        profile,
+        script,
+        "document.documentElement.dataset.liveVoiceResult || ''",
+        |webview| {
+            let desktop = webview.state::<crate::commands::Desktop>();
+            let engine = desktop.engine.clone();
+            let mut directory = engine.database_path().as_os_str().to_owned();
+            directory.push(".models");
+            let directory = PathBuf::from(directory);
+            let files = crate::model_files::PrivateModelFiles::open(&directory).unwrap();
+            let whisper = engine::manifest::WHISPER_BASE;
+            let fixture = |name| PathBuf::from(std::env::var_os(name).unwrap());
+            let settings = ModelSettings {
+                model: ModelConfig {
+                    context_length: 2048,
+                    threads: 4,
+                },
+                temperature: 0.0,
+                ..ModelSettings::default()
+            };
+            let (model, id) = {
+                let mut db = engine.store().lock().unwrap();
+                let mut source =
+                    std::fs::File::open(fixture("AGENT_LIVE_FIXTURE_WHISPER")).unwrap();
+                let mut file = files.open(whisper.file_name, true, true).unwrap();
+                std::io::copy(&mut source, &mut file).unwrap();
+                db.begin_model_download(whisper.key, whisper.sha256)
+                    .unwrap();
+                db.set_model_download_phase(whisper.key, "installed", None)
+                    .unwrap();
+                let model = db
+                    .remember_model(
+                        &fixture("AGENT_LIVE_FIXTURE_CHAT"),
+                        "Live fixture chat",
+                        settings,
+                    )
+                    .unwrap();
+                let conversation = db.create().unwrap();
+                db.rename(conversation.id, "Synthetic voice fixture")
+                    .unwrap();
+                (model, conversation.id)
+            };
+            tauri::async_runtime::block_on(engine.load_model(model.id, settings)).unwrap();
+            engine
+                .set_system_prompt(
+                    id,
+                    "Reply with exactly this short sentence: Paris is the capital of France.",
+                )
+                .unwrap();
+            webview
+                .eval(format!("window.liveVoiceFixture = {{ id: {id} }};"))
+                .unwrap();
+            let main = webview.app_handle().get_webview_window("main").unwrap();
+            gtk::glib::timeout_add_local(Duration::from_millis(50), || {
+                for window in gtk::Window::list_toplevels() {
+                    if let Ok(dialog) = window.downcast::<gtk::MessageDialog>()
+                        && dialog.is_visible()
+                        && dialog.title().as_deref() == Some("Start voice conversation?")
+                    {
+                        dialog.response(gtk::ResponseType::Yes);
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+            thread::spawn(move || {
+                let mut action = String::new();
+                let until = Instant::now() + Duration::from_secs(155);
+                while Instant::now() < until {
+                    let requested = eval_json(
+                        &main,
+                        "JSON.stringify(document.documentElement.dataset.liveVoiceNative || '')",
+                    )
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                    if requested != action {
+                        action = requested;
+                        match action.as_str() {
+                            "assets" => {
+                                let assets = crate::kokoro_process::KokoroAssets::fixture_files(
+                                    &fixture("AGENT_LIVE_FIXTURE_KOKORO_FILES"),
+                                );
+                                main.state::<crate::speech_output::SpeechDesk>()
+                                    .set_voice_fixture_assets(assets);
+                            }
+                            "speaker-1" | "speaker-2" | "headphone-1" | "speaker-noise"
+                            | "barge" => {
+                                let input = match action.as_str() {
+                                    "speaker-noise" => "AGENT_LIVE_FIXTURE_NOISE",
+                                    "barge" => "AGENT_LIVE_FIXTURE_BARGE",
+                                    _ => "AGENT_LIVE_FIXTURE_INPUT",
+                                };
+                                let input = fixture(input);
+                                thread::spawn(move || {
+                                    std::process::Command::new("pw-play")
+                                        .arg("--target=live-voice-fixture-input")
+                                        .arg(input)
+                                        .status()
+                                        .unwrap();
+                                });
+                            }
+                            "long-reply" => {
+                                engine.set_system_prompt(id, "Answer with a very short first sentence. Then immediately continue with many complete sentences of detail, explaining French history, culture, geography, and food, using at least three hundred words.").unwrap();
+                            }
+                            "revoke" => main
+                                .state::<crate::live_voice::VoiceDesk>()
+                                .lose_indicator(),
+                            _ => {}
+                        }
+                        main.eval(format!(
+                            "document.documentElement.dataset.liveVoiceAck = {action:?}"
+                        ))
+                        .unwrap();
+                    }
+                    if let Some(snapshot) = main
+                        .state::<crate::live_voice::VoiceDesk>()
+                        .fixture_snapshot()
+                    {
+                        // Do not duplicate the transcript or answer in fixture
+                        // outputs. The real React surface is inspected for them.
+                        let metadata = json!({
+                            "phase": snapshot["phase"],
+                            "listening": snapshot["listening"],
+                            "settled": snapshot["settled"],
+                            "metrics": snapshot["metrics"],
+                            "receipt": snapshot["receipt"],
+                        });
+                        main.eval(format!("window.liveVoiceState = {metadata};"))
+                            .unwrap();
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+        },
+        || InferenceWorker::spawn(inference::LlamaProvider::default),
+        Duration::from_secs(150),
+    );
+}

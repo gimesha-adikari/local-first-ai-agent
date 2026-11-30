@@ -96,7 +96,7 @@ fn main_window(window: &WebviewWindow) -> Result<(), &'static str> {
     Ok(())
 }
 
-async fn confirm(
+pub(crate) async fn confirm(
     window: &WebviewWindow,
     title: &str,
     description: &str,

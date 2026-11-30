@@ -24,6 +24,7 @@ pub const MICROPHONE_LEASE: Duration = Duration::from_secs(MAX_RECORDING_SECONDS
 pub enum SpeechPurpose {
     Dictation,
     Interpreter,
+    LiveVoice,
 }
 
 impl SpeechPurpose {
@@ -31,6 +32,7 @@ impl SpeechPurpose {
         match self {
             Self::Dictation => "chat-dictation",
             Self::Interpreter => "interpreter-turn",
+            Self::LiveVoice => "live-voice",
         }
     }
 }

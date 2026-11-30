@@ -118,6 +118,23 @@ impl Engine {
         })
     }
 
+    /// Render one sentence whose labels came from the fitted Chat context.
+    pub fn spoken_voice_sentence(
+        &self,
+        sentence: &str,
+        message: MessageId,
+        labels: &Labels,
+    ) -> Result<SpokenText> {
+        Ok(SpokenText {
+            text: Classified::derived(render(sentence)?, [labels], MODEL_OUTPUT),
+            source: ContextSource {
+                kind: SourceKind::AssistantPrefix,
+                record: Some(message),
+                labels: labels.clone(),
+            },
+        })
+    }
+
     pub fn spoken_translation(&self, text: &str, labels: &Labels) -> Result<SpokenText> {
         let text = clean_for_speech(text)?;
         Ok(SpokenText {
@@ -143,6 +160,13 @@ impl Engine {
 
     pub fn open_synthesis_model(&self, cancel: &Cancellation) -> Result<SynthesisModel> {
         let lease = self.reserve()?;
+        Ok(SynthesisModel {
+            archive: self.verified_synthesis_archive(cancel)?,
+            _lease: lease,
+        })
+    }
+
+    pub(crate) fn verified_synthesis_archive(&self, cancel: &Cancellation) -> Result<File> {
         if self
             .platform
             .available_memory()
@@ -153,10 +177,7 @@ impl Engine {
                 "Read aloud needs more free memory.",
             ));
         }
-        Ok(SynthesisModel {
-            archive: self.open_synthesis_archive(cancel)?,
-            _lease: lease,
-        })
+        self.open_synthesis_archive(cancel)
     }
 
     pub fn local_synthesis(
@@ -304,32 +325,37 @@ pub fn speech_input(
 
 pub fn segments(mut text: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
-        text = text.trim_start();
-        if text.is_empty() {
-            return None;
-        }
-        let mut at = text.len();
-        let mut boundary = None;
-        for (index, (byte, ch)) in text.char_indices().enumerate() {
-            if index == MAX_SEGMENT_CHARS {
-                at = boundary.unwrap_or(byte);
-                break;
-            }
-            let end = byte + ch.len_utf8();
-            if matches!(ch, '。' | '！' | '？' | '\n')
-                || (matches!(ch, '.' | '!' | '?') && text[end..].starts_with(char::is_whitespace))
-            {
-                at = end;
-                break;
-            }
-            if ch.is_whitespace() && index > MAX_SEGMENT_CHARS / 2 {
-                boundary = Some(end);
-            }
-        }
-        let (segment, rest) = text.split_at(at);
-        text = rest;
-        Some(segment.trim())
+        let (segment, consumed) = ready_sentence(text, true)?;
+        text = &text[consumed..];
+        Some(segment)
     })
+}
+
+/// Return a bounded sentence and its consumed byte count. While streaming,
+/// hold an incomplete tail until the next delta or end of generation.
+pub fn ready_sentence(text: &str, finished: bool) -> Option<(&str, usize)> {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leading = text.len() - trimmed.len();
+    let mut boundary = None;
+    for (index, (byte, ch)) in trimmed.char_indices().enumerate() {
+        if index == MAX_SEGMENT_CHARS {
+            let end = boundary.unwrap_or(byte);
+            return Some((trimmed[..end].trim_end(), leading + end));
+        }
+        let end = byte + ch.len_utf8();
+        if matches!(ch, '。' | '！' | '？' | '\n')
+            || (matches!(ch, '.' | '!' | '?') && trimmed[end..].starts_with(char::is_whitespace))
+        {
+            return Some((trimmed[..end].trim_end(), leading + end));
+        }
+        if ch.is_whitespace() && index > MAX_SEGMENT_CHARS / 2 {
+            boundary = Some(end);
+        }
+    }
+    finished.then(|| (trimmed.trim_end(), text.len()))
 }
 
 fn render(markdown: &str) -> Result<Zeroizing<String>> {

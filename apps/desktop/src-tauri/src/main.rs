@@ -22,6 +22,8 @@ mod knowledge;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kokoro_process;
 mod live;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod live_voice;
 mod model_files;
 mod panel;
 mod platform;
@@ -107,6 +109,8 @@ fn run_desktop_instance(
             app.manage(Desktop { engine, agent });
             app.manage(panel::Panel::default());
             app.manage(live::LiveDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(live_voice::VoiceDesk::default());
             app.manage(camera::CameraDesk::default());
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             app.manage(captions::linux::CaptionsDesk::default());
@@ -124,7 +128,9 @@ fn run_desktop_instance(
                 .iter()
                 .find(|window| window.label == "main")
                 .expect("main window configuration");
-            tauri::WebviewWindowBuilder::from_config(app, main_config)?.build()?;
+            let _main = tauri::WebviewWindowBuilder::from_config(app, main_config)?.build()?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            live_voice::observe_window(&_main)?;
             panel::prewarm(app.handle());
             summon::install(app.handle(), instance);
             Ok(())
@@ -135,6 +141,18 @@ fn run_desktop_instance(
                 && let Some(desk) = window.try_state::<live::LiveDesk>()
             {
                 desk.cancel_owner();
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(false)
+                        | tauri::WindowEvent::Destroyed
+                        | tauri::WindowEvent::CloseRequested { .. }
+                )
+                && let Some(desk) = window.try_state::<live_voice::VoiceDesk>()
+            {
+                desk.lose_indicator();
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if window.label() == "interpreter"
@@ -174,6 +192,14 @@ fn run_desktop_instance(
             live::live_session_close,
             live::live_session_renew_screen,
             live::live_session_status,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            live_voice::voice_conversation_setup,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            live_voice::voice_conversation_start,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            live_voice::voice_conversation_update,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            live_voice::voice_conversation_control,
             captions::captions_open,
             captions::interpreter_open,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

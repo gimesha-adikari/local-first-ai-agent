@@ -22,6 +22,7 @@ pub enum LiveSessionKind {
 pub enum LiveSource {
     Synthetic,
     PortalScreen,
+    Microphone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,11 +101,13 @@ pub enum TerminalReason {
     Completed,
     UserStopped,
     LeaseExpired,
+    IdleTimeout,
     Revoked,
     SourceEnded,
     ProviderError,
     Cancelled,
     ResourcePreempted,
+    ResourceBusy,
 }
 
 pub type LiveSessionId = u64;

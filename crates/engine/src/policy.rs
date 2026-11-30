@@ -566,14 +566,17 @@ impl Policy {
         self.check_builtin_classes(&operation.labels)?;
         if operation.capability == TRANSCRIBE
             && permission == Permission::Process
-            && matches!(operation.purpose, "chat-dictation" | "interpreter-turn")
+            && matches!(
+                operation.purpose,
+                "chat-dictation" | "interpreter-turn" | "live-voice"
+            )
             && operation.retention == Retention::Session
             && operation.labels == agent_core::audio::microphone_labels()
         {
-            return Ok(if operation.purpose == "interpreter-turn" {
-                "builtin.interpreter-turn/1"
-            } else {
-                "builtin.chat-dictation/1"
+            return Ok(match operation.purpose {
+                "interpreter-turn" => "builtin.interpreter-turn/1",
+                "live-voice" => "builtin.live-voice/1",
+                _ => "builtin.chat-dictation/1",
             });
         }
         match (

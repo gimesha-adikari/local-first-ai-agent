@@ -21,7 +21,8 @@ use std::{
 
 use agent_core::{
     agent::{Lease, ScopeState},
-    capability::LIVE_SCREEN_OBSERVE,
+    audio::microphone_labels,
+    capability::{AUDIO_CAPTURE, LIVE_SCREEN_OBSERVE},
     classification::{Labels, SCREEN_IMAGE},
     inference::Cancellation,
     live::{
@@ -38,6 +39,7 @@ use crate::{
     visual::Observation,
 };
 
+const MAX_VOICE_LEASE: Duration = Duration::from_secs(600);
 pub const MAX_SCREEN_LEASE: Duration = Duration::from_secs(600);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(25);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -140,6 +142,21 @@ impl LiveControl {
         self.0.stop(TerminalReason::SourceEnded, None)
     }
 
+    pub fn idle_timeout(&self) -> bool {
+        self.0.stop(TerminalReason::IdleTimeout, None)
+    }
+
+    pub fn resource_busy(&self) -> bool {
+        self.0.stop(TerminalReason::ResourceBusy, None)
+    }
+
+    pub fn fail(&self) -> bool {
+        self.0.stop(
+            TerminalReason::ProviderError,
+            Some(LiveErrorKind::ProviderFailed),
+        )
+    }
+
     pub fn cancel(&self) -> bool {
         self.0.stop(TerminalReason::Cancelled, None)
     }
@@ -182,13 +199,13 @@ impl LiveSession {
         let deadline = deadline(gesture.0, lifetime, MAX_SCREEN_LEASE, now)?;
         // Mint the replacement before touching the old lease. Refresh and
         // disconnect run under the same lock. Expired leases never renew.
-        let screen = shared.screen_grant(deadline)?;
+        let screen = shared.observation_grant(deadline)?;
         if !shared.refresh(&mut state, Instant::now()) {
             return Err(state.denial());
         }
         state.lease.revoke();
         state.lease = Lease::new(deadline);
-        state.screen = screen;
+        state.observation = screen;
         state.gesture_at = gesture.0;
         shared.lease_changed.notify_one();
         Ok(())
@@ -276,7 +293,7 @@ struct End {
 struct State {
     lease: Lease,
     gesture_at: Instant,
-    screen: Option<Observation>,
+    observation: Option<Observation>,
     end: Option<End>,
     receipt: Option<LiveReceipt>,
     created_pending: bool,
@@ -322,16 +339,22 @@ impl Shared {
         now.saturating_duration_since(self.started).as_millis() as u64
     }
 
-    fn screen_grant(&self, deadline: Instant) -> Result<Option<Observation>, Denial> {
-        if self.source != LiveSource::PortalScreen {
-            return Ok(None);
-        }
+    fn observation_grant(&self, deadline: Instant) -> Result<Option<Observation>, Denial> {
+        let (capability, purpose, labels) = match self.source {
+            LiveSource::Synthetic => return Ok(None),
+            LiveSource::PortalScreen => (
+                LIVE_SCREEN_OBSERVE,
+                "live-screen-observe",
+                Labels::from_source(SCREEN_IMAGE),
+            ),
+            LiveSource::Microphone => (AUDIO_CAPTURE, "live-voice", microphone_labels()),
+        };
         Observation::until(
             Arc::clone(&self.policy),
             self.session.clone(),
-            LIVE_SCREEN_OBSERVE,
-            "live-screen-observe",
-            Labels::from_source(SCREEN_IMAGE),
+            capability,
+            purpose,
+            labels,
             deadline,
         )
         .map(Some)
@@ -370,7 +393,12 @@ impl Shared {
             ScopeState::Active if self.session.is_closed() || !(self.host_is_awake)() => {
                 TerminalReason::Cancelled
             }
-            ScopeState::Active if state.screen.as_ref().is_some_and(|grant| !grant.check()) => {
+            ScopeState::Active
+                if state
+                    .observation
+                    .as_ref()
+                    .is_some_and(|grant| !grant.check()) =>
+            {
                 // The grant and the lease use the same deadline. A check
                 // racing that deadline should preserve the expiry reason.
                 if Instant::now() >= state.lease.deadline() {
@@ -413,7 +441,7 @@ impl Shared {
         state.lease.revoke();
         self.session.close();
         self.session.cancellation().cancel();
-        state.screen = None;
+        state.observation = None;
         state.usage.discarded_input += state.input.len() as u64;
         state.usage.discarded_output += state.output.len() as u64;
         state.input.clear();
@@ -559,7 +587,33 @@ impl Engine {
         gesture: UserGesture,
         host_is_awake: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<LiveSession, LiveOpenError> {
+        if request.source == LiveSource::Microphone {
+            return Err(LiveOpenError::InvalidOffer);
+        }
         self.start_live(request, gesture, host_is_awake, loopback)
+    }
+
+    /// Mint a microphone observation lease for the native voice host.
+    /// Audio stays in the host. This lease owns supervision and policy only.
+    pub fn open_voice_session(
+        &self,
+        gesture: UserGesture,
+        lifetime: Duration,
+        host_is_awake: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<LiveSession, LiveOpenError> {
+        self.start_live(
+            LiveRequest {
+                offer: LiveSessionOffer {
+                    kind: LiveSessionKind::Audio,
+                    bounds: ChannelBounds::LOOPBACK,
+                },
+                source: LiveSource::Microphone,
+                lifetime,
+            },
+            gesture,
+            host_is_awake,
+            |_| std::future::pending(),
+        )
     }
 
     fn start_live<F>(
@@ -585,6 +639,9 @@ impl Engine {
         )
         .map_err(|_| LiveOpenError::InvalidOffer)?;
         let (maximum, slot) = match kind {
+            LiveSessionKind::Audio if request.source == LiveSource::Microphone => {
+                (MAX_VOICE_LEASE, ResourceSlot::VoiceInference)
+            }
             LiveSessionKind::Audio => {
                 (crate::audio::MICROPHONE_LEASE, ResourceSlot::VoiceInference)
             }
@@ -597,7 +654,11 @@ impl Engine {
         let started = Instant::now();
         let deadline = deadline(gesture.0, request.lifetime, maximum, started)
             .map_err(LiveOpenError::Denied)?;
-        let claim = self.live_slots.claim(slot)?;
+        let claim = if request.source == LiveSource::Microphone {
+            None
+        } else {
+            Some(self.live_slots.claim(slot)?)
+        };
         let shared = Arc::new(Shared {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             started,
@@ -609,7 +670,7 @@ impl Engine {
             state: Mutex::new(State {
                 lease: Lease::new(deadline),
                 gesture_at: gesture.0,
-                screen: None,
+                observation: None,
                 end: None,
                 receipt: None,
                 created_pending: true,
@@ -623,8 +684,8 @@ impl Engine {
             input_ready: Notify::new(),
             output_ready: Notify::new(),
         });
-        shared.lock().screen = shared
-            .screen_grant(deadline)
+        shared.lock().observation = shared
+            .observation_grant(deadline)
             .map_err(LiveOpenError::Denied)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -660,6 +721,8 @@ impl Engine {
         Ok(LiveSession(shared))
     }
 }
+
+pub mod voice;
 
 #[cfg(test)]
 mod tests;
