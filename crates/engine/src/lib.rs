@@ -39,6 +39,7 @@ pub mod downloads;
 #[cfg(test)]
 mod fixture;
 pub mod knowledge;
+pub mod live;
 pub mod manifest;
 pub mod models;
 pub mod network;
@@ -123,6 +124,7 @@ pub struct Engine {
     database: Arc<Mutex<SqliteStore>>,
     database_path: PathBuf,
     operations: Arc<AtomicBool>,
+    live_slots: live::Slots,
     translation: tokio::sync::Mutex<translation::LocalTranslator>,
     active_model: AtomicI64,
     chat_cancellation: Arc<Mutex<Option<Cancellation>>>,
@@ -194,6 +196,7 @@ impl Engine {
             database,
             database_path,
             operations: Arc::new(AtomicBool::new(false)),
+            live_slots: live::Slots::default(),
             translation: tokio::sync::Mutex::default(),
             active_model: AtomicI64::new(0),
             chat_cancellation: Arc::new(Mutex::new(None)),

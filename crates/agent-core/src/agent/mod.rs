@@ -23,7 +23,7 @@ pub use tool::{
 };
 
 pub use policy::{
-    ApprovalRequest, AuditAction, AuthorizationDecision, AuthorizedCall, DenialReason,
+    ApprovalRequest, AuditAction, AuthorizationDecision, AuthorizedCall, DenialReason, Lease,
     PermissionAudit, PermissionAuditBatch, PermissionEngine, ScopeKind, ScopeState, ScopeSummary,
 };
 

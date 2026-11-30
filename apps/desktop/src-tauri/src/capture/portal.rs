@@ -7,16 +7,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use engine::live::LiveControl;
 use gtk::{
     gio,
     glib::{Variant, variant::ObjectPath},
     prelude::*,
 };
 
-use crate::portal_bus::{Dict, Failure, call, call_with_fds, connect, property, request, unique};
+use crate::portal_bus::{
+    Dict, Failure, SESSION, call, call_with_fds, connect, property, request, unique,
+    watch_session_closed,
+};
 
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
-const SESSION: &str = "org.freedesktop.portal.Session";
 const SOURCE_MONITOR: u32 = 1;
 const CURSOR_HIDDEN: u32 = 1;
 const CURSOR_EMBEDDED: u32 = 2;
@@ -68,7 +71,32 @@ pub(crate) struct Opened {
 /// Ask for consent and open one monitor stream. On any failure after the
 /// session exists, the session is closed before returning.
 pub(crate) async fn open(cancelled: &dyn Fn() -> bool) -> Result<Opened, OpenError> {
+    open_with_watch(cancelled, None).await
+}
+
+pub(super) async fn open_live(control: &LiveControl) -> Result<Opened, OpenError> {
+    open_with_watch(&|| !control.is_active(), Some(control)).await
+}
+
+async fn open_with_watch(
+    cancelled: &dyn Fn() -> bool,
+    control: Option<&LiveControl>,
+) -> Result<Opened, OpenError> {
     let bus = connect().await.at("connect")?;
+    if let Some(control) = control {
+        let connection = bus.clone();
+        let control = control.clone();
+        // Setup calls can be waiting on the portal. Independently close the
+        // private connection when the lease ends, even during Start.
+        gtk::glib::MainContext::ref_thread_default().spawn_local(async move {
+            while control.is_active() && !connection.is_closed() {
+                gtk::glib::timeout_future(Duration::from_millis(25)).await;
+            }
+            if !connection.is_closed() {
+                let _ = connection.close_future().await;
+            }
+        });
+    }
     let version = property(&bus, SCREENCAST, "version")
         .await
         .at("version")?
@@ -115,8 +143,14 @@ pub(crate) async fn open(cancelled: &dyn Fn() -> bool) -> Result<Opened, OpenErr
         .and_then(Variant::str)
         .and_then(|path| ObjectPath::try_from(path).ok())
         .at("create-session")?;
+    if let Some(control) = control {
+        watch_session_closed(&bus, &session, control.clone());
+    }
     let started = Instant::now();
     let opened = async {
+        if control.is_some() && cancelled() {
+            return Err(Failure::Cancelled).at("select-sources");
+        }
         request(
             &bus,
             SCREENCAST,
@@ -134,6 +168,9 @@ pub(crate) async fn open(cancelled: &dyn Fn() -> bool) -> Result<Opened, OpenErr
         )
         .await
         .at("select-sources")?;
+        if control.is_some() && cancelled() {
+            return Err(Failure::Cancelled).at("start");
+        }
         let result = request(
             &bus,
             SCREENCAST,
@@ -144,6 +181,9 @@ pub(crate) async fn open(cancelled: &dyn Fn() -> bool) -> Result<Opened, OpenErr
         )
         .await
         .at("start")?;
+        if control.is_some() && cancelled() {
+            return Err(Failure::Cancelled).at("start");
+        }
         let consent_ms = started.elapsed().as_millis() as u64;
         // A backend should not return one with persist_mode 0; if it does, it
         // is dropped here and never stored or reused.
@@ -189,7 +229,11 @@ pub(crate) async fn open(cancelled: &dyn Fn() -> bool) -> Result<Opened, OpenErr
     }
     .await;
     if opened.is_err() {
-        close(&bus, &session).await;
+        if control.is_some() {
+            close_live(&bus, &session).await;
+        } else {
+            close(&bus, &session).await;
+        }
     }
     opened
 }
@@ -221,4 +265,22 @@ pub(crate) async fn close(bus: &gio::DBusConnection, session: &ObjectPath) -> bo
     };
     let _ = bus.close_future().await;
     confirmed
+}
+
+/// Send Close, then disconnect the private owner's bus even if the portal
+/// stalls. A lost client connection also ends its portal sessions.
+pub(super) async fn close_live(bus: &gio::DBusConnection, session: &ObjectPath) {
+    let _ = bus
+        .call_future(
+            Some(crate::portal_bus::BUS),
+            session.as_str(),
+            SESSION,
+            "Close",
+            Some(&().to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            250,
+        )
+        .await;
+    let _ = bus.close_future().await;
 }

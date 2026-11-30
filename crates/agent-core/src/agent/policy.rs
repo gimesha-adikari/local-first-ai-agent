@@ -104,25 +104,30 @@ pub struct PermissionAuditBatch {
     pub omitted: u64,
 }
 
+/// A monotonic deadline and shared, irreversible revocation flag.
 #[derive(Debug, Clone)]
-struct Lease {
+pub struct Lease {
     deadline: Instant,
     revoked: Arc<AtomicBool>,
 }
 
 impl Lease {
-    fn new(deadline: Instant) -> Self {
+    pub fn new(deadline: Instant) -> Self {
         Self {
             deadline,
             revoked: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn revoke(&self) {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
     }
 
-    fn state(&self, now: Instant) -> ScopeState {
+    pub fn state(&self, now: Instant) -> ScopeState {
         if self.revoked.load(Ordering::Acquire) {
             ScopeState::Revoked
         } else if now >= self.deadline {

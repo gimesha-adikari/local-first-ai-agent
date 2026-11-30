@@ -19,6 +19,7 @@ use agent_core::{
     inference::Cancellation,
     screen::{Frame, FrameError, PixelFormat, SettlePolicy, Settled},
 };
+use engine::live::LiveControl;
 use libloading::Library;
 use serde::Serialize;
 
@@ -408,6 +409,7 @@ struct State {
     target: Option<u32>,
     /// The chosen camera's node was removed while in use.
     target_removed: bool,
+    screen_seen: bool,
 }
 
 struct Shared {
@@ -415,6 +417,7 @@ struct Shared {
     thread_loop: *mut c_void,
     stream: AtomicPtr<c_void>,
     state: Mutex<State>,
+    screen_watch: Option<ScreenNodeWatch>,
 }
 
 unsafe extern "C" fn on_state(data: *mut c_void, old: c_int, state: c_int, message: *const c_char) {
@@ -478,6 +481,14 @@ unsafe extern "C" fn on_global(
     if kind.is_null() || unsafe { CStr::from_ptr(kind) }.to_bytes() != b"PipeWire:Interface:Node" {
         return;
     }
+    if let Some(watch) = &shared.screen_watch {
+        if id == watch.node
+            && let Ok(mut state) = shared.state.lock()
+        {
+            state.screen_seen = true;
+        }
+        return;
+    }
     let class = unsafe { lookup(props, "media.class") };
     let role = unsafe { lookup(props, "media.role") };
     if class.as_deref() != Some("Video/Source") || role.as_deref() != Some("Camera") {
@@ -502,6 +513,9 @@ unsafe extern "C" fn on_global(
 
 unsafe extern "C" fn on_global_remove(data: *mut c_void, id: u32) {
     let shared = unsafe { &*(data as *const Shared) };
+    if let Some(watch) = &shared.screen_watch {
+        watch.removed(id);
+    }
     if let Ok(mut guard) = shared.state.lock() {
         guard.cameras.retain(|camera| camera.id != id);
         if guard.target == Some(id) {
@@ -720,10 +734,132 @@ pub(crate) fn capture(
 ) -> Result<Captured, StreamError> {
     let api = api()?;
     let started = Instant::now();
-    // SAFETY: each pointer below is checked before use and released in
-    // reverse order, with the loop lock held where required. Hooks outlive
-    // every proxy they are registered on: they are dropped only after the
-    // core (and with it every proxy) is disconnected.
+    let (result, state) = with_remote(api, remote, None, |shared, core, data, hooks| unsafe {
+        let node = match target {
+            Target::Node(node) => Ok(node),
+            Target::Camera(wanted) => {
+                hooks.registry_proxy = list_registry(shared, core, hooks, data)?;
+                choose(shared, wanted, cancellation)?
+            }
+        };
+        match node {
+            Err(cameras) => Ok(Err(cameras)),
+            Ok(node) => stream(
+                shared,
+                core,
+                profile,
+                node,
+                &mut hooks.stream,
+                data,
+                cancellation,
+                started,
+            )
+            .map(Ok),
+        }
+    })?;
+    let (settled, first_frame_ms) = match result {
+        Ok(settled) => settled,
+        Err(cameras) => return Ok(Captured::Choose(cameras)),
+    };
+    let format = state.format.ok_or(StreamError::Unsupported)?;
+    let camera = state.target.and_then(|id| {
+        let offered = state.cameras.len();
+        state
+            .cameras
+            .iter()
+            .find(|camera| camera.id == id)
+            .map(|camera| (camera.clone(), offered))
+    });
+    let frame = state.latest.ok_or(StreamError::Timeout)?;
+    Ok(Captured::Frame {
+        frame,
+        camera,
+        record: StreamRecord {
+            library: api.version.clone(),
+            format: format!("{:?}", format.format).to_uppercase(),
+            width: format.width,
+            height: format.height,
+            frames: state.frames,
+            rejected_buffers: state.rejected,
+            settled,
+            first_frame_ms,
+            waited_ms: started.elapsed().as_millis() as u64,
+        },
+    })
+}
+
+/// A registry-only listener for the exact node from ScreenCast.Start.
+pub(crate) struct ScreenNodeWatch {
+    pub node: u32,
+    pub control: LiveControl,
+}
+
+impl ScreenNodeWatch {
+    pub(crate) fn removed(&self, id: u32) {
+        if id == self.node {
+            self.control.revoke();
+        }
+    }
+}
+
+/// Wait for the initial node listing and keep watching it until the lease
+/// ends. This never attaches a stream client or dequeues pixel buffers.
+pub(super) fn monitor_screen(
+    remote: OwnedFd,
+    watch: ScreenNodeWatch,
+    ready: tokio::sync::oneshot::Sender<()>,
+) -> Result<(), StreamError> {
+    let control = watch.control.clone();
+    with_remote(
+        api()?,
+        remote,
+        Some(watch),
+        |shared, core, data, hooks| unsafe {
+            hooks.registry_proxy = list_registry(shared, core, hooks, data)?;
+            let started = Instant::now();
+            let mut ready = Some(ready);
+            while control.is_active() {
+                let (error, listed, seen) = {
+                    let state = shared.state.lock().map_err(|_| StreamError::Failed)?;
+                    (state.error, state.listed, state.screen_seen)
+                };
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                if listed && !seen {
+                    control.revoke();
+                    return Err(StreamError::Disconnected);
+                }
+                if listed && let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
+                if ready.is_some() && started.elapsed() >= LISTING {
+                    return Err(StreamError::Timeout);
+                }
+                sleep(shared);
+            }
+            Ok(())
+        },
+    )
+    .map(|_| ())
+}
+
+struct RemoteHooks {
+    stream: Hook,
+    core: Hook,
+    registry: Hook,
+    registry_proxy: *mut c_void,
+}
+
+fn with_remote<T>(
+    api: &'static Api,
+    remote: OwnedFd,
+    screen_watch: Option<ScreenNodeWatch>,
+    run: impl FnOnce(&Shared, *mut c_void, *mut c_void, &mut RemoteHooks) -> Result<T, StreamError>,
+) -> Result<(T, State), StreamError> {
+    // SAFETY: Each checked pointer is released in reverse order. The boxed
+    // hooks and callback data outlive their proxies. Setup and teardown run
+    // under the loop lock; only the bounded waits temporarily release it.
     unsafe {
         let thread_loop = (api.loop_new)(c"agent-capture".as_ptr(), ptr::null());
         if thread_loop.is_null() {
@@ -740,121 +876,68 @@ pub(crate) fn capture(
             return Err(StreamError::Unavailable);
         }
         (api.loop_lock)(thread_loop);
-        // The remote fd is owned by PipeWire from here: closed on disconnect,
-        // or by PipeWire's own error path if connecting fails. Only if core
-        // allocation itself fails could it leak; it is never closed twice.
+        // PipeWire owns the remote fd from here, including its usual error
+        // path. Never close it twice.
         let core = (api.connect_fd)(context, remote.into_raw_fd(), ptr::null_mut(), 0);
         let mut shared = Box::new(Shared {
             api,
             thread_loop,
             stream: AtomicPtr::new(ptr::null_mut()),
             state: Mutex::new(State::default()),
+            screen_watch,
         });
         let data = &mut *shared as *mut Shared as *mut c_void;
-        let mut hook = Box::new(Hook([ptr::null_mut(); 6]));
-        let mut core_hook = Box::new(Hook([ptr::null_mut(); 6]));
-        let mut registry_hook = Box::new(Hook([ptr::null_mut(); 6]));
-        let mut registry = ptr::null_mut();
-        let mut result = Err(StreamError::Unavailable);
-        if !core.is_null() {
-            let node = match target {
-                Target::Node(node) => Ok(Ok(node)),
-                Target::Camera(wanted) => {
-                    registry =
-                        list_cameras(&shared, core, &mut core_hook, &mut registry_hook, data);
-                    if registry.is_null() {
-                        Err(StreamError::Unavailable)
-                    } else {
-                        choose(&shared, wanted, cancellation)
-                    }
-                }
-            };
-            result = match node {
-                Err(error) => Err(error),
-                Ok(Err(cameras)) => Ok(Err(cameras)),
-                Ok(Ok(node)) => stream(
-                    &shared,
-                    core,
-                    profile,
-                    node,
-                    &mut hook,
-                    data,
-                    cancellation,
-                    started,
-                )
-                .map(Ok),
-            };
+        let mut hooks = Box::new(RemoteHooks {
+            stream: Hook([ptr::null_mut(); 6]),
+            core: Hook([ptr::null_mut(); 6]),
+            registry: Hook([ptr::null_mut(); 6]),
+            registry_proxy: ptr::null_mut(),
+        });
+        let result = if core.is_null() {
+            Err(StreamError::Unavailable)
+        } else {
+            let result = run(&shared, core, data, &mut hooks);
             let stream = shared.stream.swap(ptr::null_mut(), Ordering::AcqRel);
             if !stream.is_null() {
                 (api.stream_disconnect)(stream);
                 (api.stream_destroy)(stream);
             }
-            if !registry.is_null() {
-                (api.proxy_destroy)(registry);
+            if !hooks.registry_proxy.is_null() {
+                (api.proxy_destroy)(hooks.registry_proxy);
             }
             (api.core_disconnect)(core);
-        }
+            result
+        };
         (api.loop_unlock)(thread_loop);
         (api.loop_stop)(thread_loop);
         (api.context_destroy)(context);
         (api.loop_destroy)(thread_loop);
-        drop((hook, core_hook, registry_hook));
-        let state = shared.state.into_inner().unwrap_or_default();
-        let (settled, first_frame_ms) = match result? {
-            Ok(settled) => settled,
-            Err(cameras) => return Ok(Captured::Choose(cameras)),
-        };
-        let format = state.format.ok_or(StreamError::Unsupported)?;
-        let camera = state.target.and_then(|id| {
-            let offered = state.cameras.len();
-            state
-                .cameras
-                .iter()
-                .find(|camera| camera.id == id)
-                .map(|camera| (camera.clone(), offered))
-        });
-        let frame = state.latest.ok_or(StreamError::Timeout)?;
-        Ok(Captured::Frame {
-            frame,
-            camera,
-            record: StreamRecord {
-                library: api.version.clone(),
-                format: format!("{:?}", format.format).to_uppercase(),
-                width: format.width,
-                height: format.height,
-                frames: state.frames,
-                rejected_buffers: state.rejected,
-                settled,
-                first_frame_ms,
-                waited_ms: started.elapsed().as_millis() as u64,
-            },
-        })
+        drop(hooks);
+        Ok((result?, shared.state.into_inner().unwrap_or_default()))
     }
 }
 
-/// Bind the registry, register listeners and ask the server to confirm
-/// that the initial listing is complete. Returns the registry proxy, or
-/// null if the core offers none. The loop lock is held.
-unsafe fn list_cameras(
+/// Bind the registry, register listeners and track completion of the
+/// initial listing. The PipeWire loop lock is held.
+unsafe fn list_registry(
     shared: &Shared,
     core: *mut c_void,
-    core_hook: &mut Hook,
-    registry_hook: &mut Hook,
+    hooks: &mut RemoteHooks,
     data: *mut c_void,
-) -> *mut c_void {
+) -> Result<*mut c_void, StreamError> {
     unsafe {
         let interface = &*(core as *const SpaInterface);
         let methods = &*(interface.funcs as *const CoreMethods);
-        (methods.add_listener)(interface.data, core_hook, &CORE_EVENTS, data);
+        (methods.add_listener)(interface.data, &mut hooks.core, &CORE_EVENTS, data);
         let registry = (methods.get_registry)(interface.data, VERSION_REGISTRY, 0);
         if registry.is_null() {
-            return registry;
+            return Err(StreamError::Unavailable);
         }
         let registry_interface = &*(registry as *const SpaInterface);
         let registry_methods = &*(registry_interface.funcs as *const RegistryMethods);
         (registry_methods.add_listener)(
             registry_interface.data,
-            registry_hook,
+            &mut hooks.registry,
             &REGISTRY_EVENTS,
             data,
         );
@@ -862,7 +945,7 @@ unsafe fn list_cameras(
         if let Ok(mut guard) = shared.state.lock() {
             guard.sync_seq = Some(seq);
         }
-        registry
+        Ok(registry)
     }
 }
 

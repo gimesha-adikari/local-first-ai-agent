@@ -33,6 +33,28 @@ pub struct Observation {
 }
 
 impl Observation {
+    pub(crate) fn until(
+        policy: std::sync::Arc<Policy>,
+        session: Session,
+        capability: CapabilityId,
+        purpose: &'static str,
+        labels: Labels,
+        deadline: Instant,
+    ) -> std::result::Result<Self, crate::policy::Denial> {
+        let operation = Operation::local(&session, capability, purpose, labels, Retention::Session);
+        let grant = policy.grant(Permission::Observe, &operation, deadline)?;
+        let observation = Self {
+            policy,
+            _session: session,
+            operation,
+            grant,
+        };
+        observation
+            .policy
+            .authorize(Permission::Observe, &observation.operation, grant)?;
+        Ok(observation)
+    }
+
     pub(crate) fn check(&self) -> bool {
         self.policy
             .authorize(Permission::Observe, &self.operation, self.grant)
@@ -92,20 +114,14 @@ impl Engine {
         labels: Labels,
         lifetime: Duration,
     ) -> std::result::Result<Observation, crate::policy::Denial> {
-        let session = Session::new(cancellation);
-        let operation = Operation::local(&session, capability, purpose, labels, Retention::Session);
-        let grant =
-            self.policy
-                .grant(Permission::Observe, &operation, Instant::now() + lifetime)?;
-        let lease = Observation {
-            policy: std::sync::Arc::clone(&self.policy),
-            _session: session,
-            operation,
-            grant,
-        };
-        self.policy
-            .authorize(Permission::Observe, &lease.operation, grant)?;
-        Ok(lease)
+        Observation::until(
+            std::sync::Arc::clone(&self.policy),
+            Session::new(cancellation),
+            capability,
+            purpose,
+            labels,
+            Instant::now() + lifetime,
+        )
     }
 }
 

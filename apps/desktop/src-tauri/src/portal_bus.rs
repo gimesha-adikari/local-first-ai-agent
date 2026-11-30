@@ -17,6 +17,7 @@ use gtk::{
 
 pub(crate) const BUS: &str = "org.freedesktop.portal.Desktop";
 pub(crate) const ROOT: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const SESSION: &str = "org.freedesktop.portal.Session";
 pub(crate) const REQUEST: &str = "org.freedesktop.portal.Request";
 pub(crate) const APP_ID: &str = "io.github.gimesha-adikari.localfirstaiagent";
 pub(crate) type Dict = HashMap<String, Variant>;
@@ -146,6 +147,31 @@ pub(crate) async fn connect() -> Result<gio::DBusConnection, Failure> {
     )
     .await?;
     Ok(bus)
+}
+
+/// On the private ScreenCast connection, watch exactly the held session.
+pub(crate) fn watch_session_closed(
+    bus: &gio::DBusConnection,
+    session: &ObjectPath,
+    control: engine::live::LiveControl,
+) {
+    let closed = session_closed_callback(control);
+    // The subscription lives until the private connection is closed.
+    bus.signal_subscribe(
+        Some(BUS),
+        Some(SESSION),
+        Some("Closed"),
+        Some(session.as_str()),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, _| closed(),
+    );
+}
+
+pub(crate) fn session_closed_callback(control: engine::live::LiveControl) -> impl Fn() {
+    move || {
+        control.revoke();
+    }
 }
 
 /// One portal request: subscribe to its Response before calling, wait up to

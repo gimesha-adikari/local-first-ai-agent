@@ -1,0 +1,665 @@
+//! Live leases own only native queues, a local loopback future and a resource
+//! slot. They perform no inference, storage mutation or egress, so holding a
+//! lease never reserves the engine's exclusive operation gate. Any future
+//! work that uses those services must enter through their normal gated and
+//! policy-checked entry points. Continuity remains in the local store.
+//!
+//! One mutex orders lease changes and queue crossings. A dedicated executor
+//! races the deadline and cancellation against the provider future. Provider
+//! futures must be drop-cancellable and own their I/O, with no detached work.
+//! Only the runtime emits lifecycle events and constructs receipts.
+
+use std::{
+    collections::VecDeque,
+    future::Future,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use agent_core::{
+    agent::{Lease, ScopeState},
+    capability::LIVE_SCREEN_OBSERVE,
+    classification::{Labels, SCREEN_IMAGE},
+    inference::Cancellation,
+    live::{
+        ChannelBounds, LiveBytes, LiveErrorKind, LiveEvent, LiveInputChunk, LiveNegotiation,
+        LivePhase, LiveProvenance, LiveReceipt, LiveRetention, LiveSessionId, LiveSessionKind,
+        LiveSessionOffer, LiveSource, LiveStatus, LiveUsage, TerminalReason,
+    },
+};
+use tokio::sync::Notify;
+
+use crate::{
+    Engine,
+    policy::{Denial, Policy, Session},
+    visual::Observation,
+};
+
+pub const MAX_SCREEN_LEASE: Duration = Duration::from_secs(600);
+const HEALTH_INTERVAL: Duration = Duration::from_millis(25);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One native approval, minted by the trusted host after an affirmative
+/// interaction. The timestamp anchors the lease even if setup takes time.
+/// No IPC value, provider event, Agent tool or standing permit can mint it.
+///
+/// ```compile_fail
+/// use engine::live::UserGesture;
+/// let gesture: UserGesture = serde_json::from_str(r#"{"confirmed":true}"#).unwrap();
+/// ```
+pub struct UserGesture(Instant);
+
+impl UserGesture {
+    pub fn confirmed() -> Self {
+        Self(Instant::now())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LiveRequest {
+    pub offer: LiveSessionOffer,
+    pub source: LiveSource,
+    pub lifetime: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveOpenError {
+    InvalidOffer,
+    Busy,
+    Denied(Denial),
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputError {
+    Closed,
+    DisallowedSource,
+    InvalidSize,
+    Full,
+}
+
+/// The default governor holds one slot per workload. A trusted governor can
+/// keep a control handle and request preemption before admitting other work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceSlot {
+    VoiceInference,
+    VisionInference,
+}
+
+#[derive(Default)]
+pub(crate) struct Slots {
+    voice: Arc<AtomicBool>,
+    vision: Arc<AtomicBool>,
+}
+
+impl Slots {
+    fn claim(&self, slot: ResourceSlot) -> Result<Claim, LiveOpenError> {
+        let held = match slot {
+            ResourceSlot::VoiceInference => &self.voice,
+            ResourceSlot::VisionInference => &self.vision,
+        };
+        held.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| LiveOpenError::Busy)?;
+        Ok(Claim(Arc::clone(held)))
+    }
+}
+
+struct Claim(Arc<AtomicBool>);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// A stop-only handle for trusted source adapters and the resource governor.
+///
+/// ```compile_fail
+/// use engine::live::{LiveControl, UserGesture};
+/// fn renew_from_a_source(handle: LiveControl, gesture: UserGesture) {
+///     handle.renew_screen(gesture, std::time::Duration::from_secs(1));
+/// }
+/// ```
+#[derive(Clone)]
+pub struct LiveControl(Arc<Shared>);
+
+impl LiveControl {
+    pub fn is_active(&self) -> bool {
+        let mut state = self.0.lock();
+        self.0.refresh(&mut state, Instant::now())
+    }
+
+    pub fn revoke(&self) -> bool {
+        self.0.stop(TerminalReason::Revoked, None)
+    }
+
+    pub fn source_ended(&self) -> bool {
+        self.0.stop(TerminalReason::SourceEnded, None)
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.0.stop(TerminalReason::Cancelled, None)
+    }
+
+    pub fn preempt(&self) -> bool {
+        self.0.stop(TerminalReason::ResourcePreempted, None)
+    }
+}
+
+/// Owner held by the trusted native host. Provider I/O has no reference to
+/// this API or to a lease/gesture mint.
+pub struct LiveSession(Arc<Shared>);
+
+impl LiveSession {
+    pub fn control(&self) -> LiveControl {
+        LiveControl(Arc::clone(&self.0))
+    }
+
+    pub fn status(&self) -> LiveStatus {
+        let mut state = self.0.lock();
+        let now = Instant::now();
+        self.0.refresh(&mut state, now);
+        self.0.status(&state, now)
+    }
+
+    pub fn close(&self) -> bool {
+        self.0.stop(TerminalReason::UserStopped, None)
+    }
+
+    pub fn renew_screen(&self, gesture: UserGesture, lifetime: Duration) -> Result<(), Denial> {
+        let shared = &self.0;
+        let mut state = shared.lock();
+        let now = Instant::now();
+        if !shared.refresh(&mut state, now) {
+            return Err(state.denial());
+        }
+        if shared.negotiation.kind != LiveSessionKind::Screen || gesture.0 <= state.gesture_at {
+            return Err(Denial::Scope);
+        }
+        let deadline = deadline(gesture.0, lifetime, MAX_SCREEN_LEASE, now)?;
+        // Mint the replacement before touching the old lease. Refresh and
+        // disconnect run under the same lock. Expired leases never renew.
+        let screen = shared.screen_grant(deadline)?;
+        if !shared.refresh(&mut state, Instant::now()) {
+            return Err(state.denial());
+        }
+        state.lease.revoke();
+        state.lease = Lease::new(deadline);
+        state.screen = screen;
+        state.gesture_at = gesture.0;
+        shared.lease_changed.notify_one();
+        Ok(())
+    }
+
+    /// Stage 06-A admits synthetic inputs only. The portal grant is for
+    /// observation, with no processing grant or frame consumer.
+    pub fn try_send(&self, bytes: LiveBytes) -> Result<(), InputError> {
+        let shared = &self.0;
+        let mut state = shared.lock();
+        let now = Instant::now();
+        if !shared.refresh(&mut state, now) {
+            return Err(InputError::Closed);
+        }
+        if shared.source != LiveSource::Synthetic {
+            return Err(InputError::DisallowedSource);
+        }
+        let sequence = state.sequence;
+        state.sequence += 1;
+        let bounds = shared.negotiation.bounds;
+        if bytes.as_slice().is_empty() || bytes.as_slice().len() > bounds.payload_bytes as usize {
+            state.usage.input_gaps += 1;
+            return Err(InputError::InvalidSize);
+        }
+        if state.input.len() >= bounds.input_groups as usize {
+            state.usage.input_gaps += 1;
+            return Err(InputError::Full);
+        }
+        state.input.push_back(LiveInputChunk {
+            provenance: LiveProvenance {
+                session_id: shared.id,
+                kind: shared.negotiation.kind,
+                source: shared.source,
+                sequence,
+                elapsed_ms: shared.elapsed(now),
+            },
+            bytes,
+        });
+        state.usage.accepted_input += 1;
+        shared.input_ready.notify_one();
+        Ok(())
+    }
+
+    /// Single consuming event stream. Closing purges both queues; the single
+    /// terminal recorder bypasses output capacity and is consumed only once.
+    pub async fn next_event(&self) -> Option<LiveEvent> {
+        let shared = &self.0;
+        loop {
+            let changed = shared.output_ready.notified();
+            {
+                let mut state = shared.lock();
+                let now = Instant::now();
+                if shared.refresh(&mut state, now) {
+                    if std::mem::take(&mut state.created_pending) {
+                        return Some(LiveEvent::SessionCreated {
+                            status: shared.status(&state, now),
+                        });
+                    }
+                    if let Some(event) = state.output.pop_front() {
+                        return Some(event);
+                    }
+                } else if let Some(receipt) = state.receipt {
+                    return std::mem::take(&mut state.terminal_pending)
+                        .then_some(LiveEvent::SessionClosed { receipt });
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.control().cancel();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct End {
+    reason: TerminalReason,
+    provider_error: Option<LiveErrorKind>,
+    at: Instant,
+}
+
+struct State {
+    lease: Lease,
+    gesture_at: Instant,
+    screen: Option<Observation>,
+    end: Option<End>,
+    receipt: Option<LiveReceipt>,
+    created_pending: bool,
+    terminal_pending: bool,
+    input: VecDeque<LiveInputChunk>,
+    output: VecDeque<LiveEvent>,
+    sequence: u64,
+    usage: LiveUsage,
+}
+
+impl State {
+    fn denial(&self) -> Denial {
+        match self.end.map(|end| end.reason) {
+            Some(TerminalReason::LeaseExpired) => Denial::Expired,
+            Some(TerminalReason::Revoked) => Denial::Revoked,
+            _ => Denial::Cancelled,
+        }
+    }
+}
+
+struct Shared {
+    id: LiveSessionId,
+    started: Instant,
+    source: LiveSource,
+    negotiation: LiveNegotiation,
+    session: Session,
+    policy: Arc<Policy>,
+    host_is_awake: Box<dyn Fn() -> bool + Send + Sync>,
+    state: Mutex<State>,
+    lease_changed: Notify,
+    input_ready: Notify,
+    output_ready: Notify,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // Internal state and its trusted, nonblocking health check are
+        // the only code under this lock. Providers never run under it.
+        self.state.lock().expect("live session state")
+    }
+
+    fn elapsed(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_millis() as u64
+    }
+
+    fn screen_grant(&self, deadline: Instant) -> Result<Option<Observation>, Denial> {
+        if self.source != LiveSource::PortalScreen {
+            return Ok(None);
+        }
+        Observation::until(
+            Arc::clone(&self.policy),
+            self.session.clone(),
+            LIVE_SCREEN_OBSERVE,
+            "live-screen-observe",
+            Labels::from_source(SCREEN_IMAGE),
+            deadline,
+        )
+        .map(Some)
+    }
+
+    fn status(&self, state: &State, now: Instant) -> LiveStatus {
+        let phase = match (state.end, state.receipt) {
+            (_, Some(receipt)) => LivePhase::Closed { receipt },
+            (Some(end), _) => LivePhase::Closing { reason: end.reason },
+            _ => LivePhase::Running,
+        };
+        LiveStatus {
+            id: self.id,
+            source: self.source,
+            negotiation: self.negotiation,
+            remaining_ms: if state.end.is_none() {
+                state
+                    .lease
+                    .deadline()
+                    .saturating_duration_since(now)
+                    .as_millis() as u64
+            } else {
+                0
+            },
+            phase,
+        }
+    }
+
+    fn refresh(&self, state: &mut State, now: Instant) -> bool {
+        if state.end.is_some() {
+            return false;
+        }
+        let reason = match state.lease.state(now) {
+            ScopeState::Expired => TerminalReason::LeaseExpired,
+            ScopeState::Revoked => TerminalReason::Revoked,
+            ScopeState::Active if self.session.is_closed() || !(self.host_is_awake)() => {
+                TerminalReason::Cancelled
+            }
+            ScopeState::Active if state.screen.as_ref().is_some_and(|grant| !grant.check()) => {
+                // The grant and the lease use the same deadline. A check
+                // racing that deadline should preserve the expiry reason.
+                if Instant::now() >= state.lease.deadline() {
+                    TerminalReason::LeaseExpired
+                } else {
+                    TerminalReason::Revoked
+                }
+            }
+            ScopeState::Active if Instant::now() >= state.lease.deadline() => {
+                TerminalReason::LeaseExpired
+            }
+            ScopeState::Active => return true,
+        };
+        self.finish(state, reason, None, now);
+        false
+    }
+
+    fn stop(&self, reason: TerminalReason, provider_error: Option<LiveErrorKind>) -> bool {
+        let mut state = self.lock();
+        let now = Instant::now();
+        if !self.refresh(&mut state, now) {
+            return false;
+        }
+        self.finish(&mut state, reason, provider_error, now);
+        true
+    }
+
+    fn finish(
+        &self,
+        state: &mut State,
+        reason: TerminalReason,
+        provider_error: Option<LiveErrorKind>,
+        at: Instant,
+    ) {
+        state.end = Some(End {
+            reason,
+            provider_error,
+            at,
+        });
+        state.lease.revoke();
+        self.session.close();
+        self.session.cancellation().cancel();
+        state.screen = None;
+        state.usage.discarded_input += state.input.len() as u64;
+        state.usage.discarded_output += state.output.len() as u64;
+        state.input.clear();
+        state.output.clear();
+        state.created_pending = false;
+        self.lease_changed.notify_one();
+    }
+
+    fn publish_closed(&self) {
+        let mut state = self.lock();
+        let end = state
+            .end
+            .expect("live session ended before provider teardown");
+        state.receipt = Some(LiveReceipt {
+            id: self.id,
+            kind: self.negotiation.kind,
+            source: self.source,
+            reason: end.reason,
+            elapsed_ms: self.elapsed(end.at),
+            usage: state.usage,
+            local_retention: LiveRetention::NativeMemoryForSession,
+            provider_retention: LiveRetention::None,
+            provider_error: end.provider_error,
+        });
+        state.terminal_pending = true;
+        self.output_ready.notify_waiters();
+    }
+
+    async fn supervise(&self) {
+        loop {
+            let remaining = {
+                let mut state = self.lock();
+                let now = Instant::now();
+                if !self.refresh(&mut state, now) {
+                    return;
+                }
+                state.lease.deadline().saturating_duration_since(now)
+            };
+            tokio::select! {
+                _ = self.lease_changed.notified() => {},
+                _ = tokio::time::sleep(remaining.min(HEALTH_INTERVAL)) => {},
+            }
+        }
+    }
+}
+
+fn deadline(
+    gesture: Instant,
+    requested: Duration,
+    maximum: Duration,
+    now: Instant,
+) -> Result<Instant, Denial> {
+    if requested.is_zero() || gesture > now {
+        return Err(Denial::Scope);
+    }
+    gesture
+        .checked_add(requested.min(maximum))
+        .filter(|deadline| *deadline > now)
+        .ok_or(Denial::Expired)
+}
+
+// I/O for the sealed, in-process provider. No grant, network or storage
+// handle is available to the provider.
+struct ProviderIo(Arc<Shared>);
+
+impl ProviderIo {
+    async fn input(&self) -> Option<LiveInputChunk> {
+        loop {
+            let ready = self.0.input_ready.notified();
+            {
+                let mut state = self.0.lock();
+                if !self.0.refresh(&mut state, Instant::now()) {
+                    return None;
+                }
+                if let Some(chunk) = state.input.pop_front() {
+                    state.usage.delivered_to_loopback += 1;
+                    return Some(chunk);
+                }
+            }
+            ready.await;
+        }
+    }
+
+    fn emit(&self, event: LiveEvent) {
+        let mut state = self.0.lock();
+        if !self.0.refresh(&mut state, Instant::now()) {
+            return;
+        }
+        let (provenance, size) = match &event {
+            LiveEvent::TranscriptPartial { provenance, text }
+            | LiveEvent::TranscriptFinal { provenance, text }
+            | LiveEvent::OutputText { provenance, text } => (Some(provenance), text.as_str().len()),
+            LiveEvent::OutputAudio { provenance, bytes } => {
+                (Some(provenance), bytes.as_slice().len())
+            }
+            LiveEvent::Interrupted | LiveEvent::Usage { .. } => (None, 0),
+            _ => return,
+        };
+        if size > self.0.negotiation.bounds.payload_bytes as usize
+            || provenance.is_some_and(|group| {
+                self.0.source != LiveSource::Synthetic
+                    || group.session_id != self.0.id
+                    || group.kind != self.0.negotiation.kind
+                    || group.source != self.0.source
+                    || group.sequence >= state.sequence
+            })
+        {
+            state.usage.discarded_output += 1;
+            return;
+        }
+        // Provider-reported figures never enter the receipt or usage stream.
+        let event = match event {
+            LiveEvent::Usage { .. } => LiveEvent::Usage { usage: state.usage },
+            other => other,
+        };
+        if state.output.len() >= self.0.negotiation.bounds.output_events as usize {
+            state.usage.discarded_output += 1;
+            return;
+        }
+        state.output.push_back(event);
+        self.0.output_ready.notify_one();
+    }
+}
+
+async fn loopback(io: ProviderIo) -> Result<(), LiveErrorKind> {
+    while io.input().await.is_some() {
+        io.emit(LiveEvent::Usage {
+            usage: LiveUsage::default(),
+        });
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+impl Engine {
+    /// Open the local foundation session. A PortalScreen source only holds
+    /// an Observe grant. The native adapter owns portal consent and monitors.
+    /// The trusted host liveness check must be nonblocking and must report
+    /// failure if the source cannot safely continue after a system suspend.
+    pub fn open_session(
+        &self,
+        request: LiveRequest,
+        gesture: UserGesture,
+        host_is_awake: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<LiveSession, LiveOpenError> {
+        self.start_live(request, gesture, host_is_awake, loopback)
+    }
+
+    fn start_live<F>(
+        &self,
+        request: LiveRequest,
+        gesture: UserGesture,
+        host_is_awake: impl Fn() -> bool + Send + Sync + 'static,
+        provider: impl FnOnce(ProviderIo) -> F + Send + 'static,
+    ) -> Result<LiveSession, LiveOpenError>
+    where
+        F: Future<Output = Result<(), LiveErrorKind>>,
+    {
+        let kind = request.offer.kind;
+        if request.source == LiveSource::PortalScreen && kind != LiveSessionKind::Screen {
+            return Err(LiveOpenError::InvalidOffer);
+        }
+        let negotiation = LiveNegotiation::negotiate(
+            request.offer,
+            LiveSessionOffer {
+                kind,
+                bounds: ChannelBounds::LOOPBACK,
+            },
+        )
+        .map_err(|_| LiveOpenError::InvalidOffer)?;
+        let (maximum, slot) = match kind {
+            LiveSessionKind::Audio => {
+                (crate::audio::MICROPHONE_LEASE, ResourceSlot::VoiceInference)
+            }
+            LiveSessionKind::Screen => (MAX_SCREEN_LEASE, ResourceSlot::VisionInference),
+            LiveSessionKind::Camera => (
+                crate::visual::CAMERA_AUTHORIZATION,
+                ResourceSlot::VisionInference,
+            ),
+        };
+        let started = Instant::now();
+        let deadline = deadline(gesture.0, request.lifetime, maximum, started)
+            .map_err(LiveOpenError::Denied)?;
+        let claim = self.live_slots.claim(slot)?;
+        let shared = Arc::new(Shared {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            started,
+            source: request.source,
+            negotiation,
+            session: Session::new(Cancellation::default()),
+            policy: Arc::clone(&self.policy),
+            host_is_awake: Box::new(host_is_awake),
+            state: Mutex::new(State {
+                lease: Lease::new(deadline),
+                gesture_at: gesture.0,
+                screen: None,
+                end: None,
+                receipt: None,
+                created_pending: true,
+                terminal_pending: false,
+                input: VecDeque::new(),
+                output: VecDeque::new(),
+                sequence: 0,
+                usage: LiveUsage::default(),
+            }),
+            lease_changed: Notify::new(),
+            input_ready: Notify::new(),
+            output_ready: Notify::new(),
+        });
+        shared.lock().screen = shared
+            .screen_grant(deadline)
+            .map_err(LiveOpenError::Denied)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|_| LiveOpenError::Unavailable)?;
+        let worker = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("agent-live-session".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    let mut run =
+                        Box::pin(async { provider(ProviderIo(Arc::clone(&worker))).await });
+                    let result = tokio::select! {
+                        biased;
+                        _ = worker.supervise() => None,
+                        result = &mut run => Some(result),
+                    };
+                    match result {
+                        Some(Ok(())) => {
+                            worker.stop(TerminalReason::Completed, None);
+                        }
+                        Some(Err(error)) => {
+                            worker.stop(TerminalReason::ProviderError, Some(error));
+                        }
+                        None => {}
+                    }
+                    drop(run);
+                    drop(claim);
+                    worker.publish_closed();
+                });
+            })
+            .map_err(|_| LiveOpenError::Unavailable)?;
+        Ok(LiveSession(shared))
+    }
+}
+
+#[cfg(test)]
+mod tests;

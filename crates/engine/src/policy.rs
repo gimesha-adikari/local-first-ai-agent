@@ -13,8 +13,8 @@ use std::{
 use agent_core::{
     capability::{
         AGENT_DECISION, AUDIO_CAPTURE, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
-        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, Locality, RETRIEVE, Retention, SYNTHESIZE,
-        TRANSCRIBE, TRANSLATE, WEB_PAGE, WEB_SEARCH,
+        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, LIVE_SCREEN_OBSERVE, Locality, RETRIEVE,
+        Retention, SYNTHESIZE, TRANSCRIBE, TRANSLATE, WEB_PAGE, WEB_SEARCH,
     },
     classification::{
         AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, AUDIO_MIC, AUDIO_OTHERS,
@@ -58,8 +58,9 @@ pub enum Connectivity {
     Unverifiable,
 }
 
-/// Issued by the engine for the life of one request or session. Its caller
-/// keeps the existing operation lease until persistence and streaming finish.
+/// Issued by the engine for the life of a request or session. Request
+/// workflows keep the existing operation guard through persistence and
+/// streaming. Live loopback sessions do neither inference nor persistence.
 #[derive(Clone)]
 pub struct Session {
     key: Arc<AtomicBool>,
@@ -238,6 +239,7 @@ impl Default for Policy {
                 WEB_SEARCH,
                 WEB_PAGE,
                 CAMERA_SNAPSHOT,
+                LIVE_SCREEN_OBSERVE,
                 AUDIO_CAPTURE,
                 SYNTHESIZE,
                 TRANSCRIBE,

@@ -1,6 +1,7 @@
 //! Screen-region capture on Linux: ScreenCast portal consent, one PipeWire
 //! frame in memory, immediate session closure, then a frozen-frame selector.
 //! Platform code stays here; the engine only ever receives a confirmed crop.
+pub(crate) mod live;
 mod overlay;
 pub(crate) mod pipewire;
 mod portal;

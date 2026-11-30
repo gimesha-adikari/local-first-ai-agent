@@ -7,6 +7,7 @@ pub fn status() -> &'static str {
 
 pub mod inference;
 pub mod intelligence;
+pub mod live;
 
 /// Conversation attachments: limits, retention and per-attempt records.
 pub mod attachment;

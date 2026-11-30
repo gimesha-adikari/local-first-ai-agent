@@ -21,6 +21,7 @@ mod interpreter;
 mod knowledge;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kokoro_process;
+mod live;
 mod model_files;
 mod panel;
 mod platform;
@@ -105,6 +106,7 @@ fn run_desktop_instance(
             );
             app.manage(Desktop { engine, agent });
             app.manage(panel::Panel::default());
+            app.manage(live::LiveDesk::default());
             app.manage(camera::CameraDesk::default());
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             app.manage(captions::linux::CaptionsDesk::default());
@@ -128,6 +130,12 @@ fn run_desktop_instance(
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(desk) = window.try_state::<live::LiveDesk>()
+            {
+                desk.cancel_owner();
+            }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if window.label() == "interpreter"
                 && let Some(interpreter) = window.try_state::<interpreter::InterpreterDesk>()
@@ -162,6 +170,10 @@ fn run_desktop_instance(
             summon::shortcut_status,
             summon::configure_shortcut,
             panel::glance_show,
+            live::live_session_open,
+            live::live_session_close,
+            live::live_session_renew_screen,
+            live::live_session_status,
             captions::captions_open,
             captions::interpreter_open,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

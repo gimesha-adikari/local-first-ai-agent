@@ -41,6 +41,8 @@ pub const WEB_PAGE: CapabilityId = CapabilityId::new("core.web-page/1");
 /// permission. Observation only: processing, retention and sharing of the
 /// snapshot each need their own authorization.
 pub const CAMERA_SNAPSHOT: CapabilityId = CapabilityId::new("core.camera-snapshot/1");
+/// Hold a consented screen portal session for live observation.
+pub const LIVE_SCREEN_OBSERVE: CapabilityId = CapabilityId::new("core.live-screen-observe/1");
 
 /// One bounded microphone recording after an explicit gesture.
 pub const AUDIO_CAPTURE: CapabilityId = CapabilityId::new("core.audio-capture/1");
