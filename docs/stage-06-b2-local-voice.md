@@ -69,8 +69,8 @@ LFM2.5-1.2B Q4_K_M. In its headless runs (medians, n=3), going from
 four/four to four/two prompt/decode threads beside Kokoro changed Kokoro's
 real-time factor from 1.47 to 1.18 and decoding during speech from 6.0 to
 21.0 tokens/s. The first token of a 1078-token prompt took 6.65 s and
-6.67 s. In the real app, with the opening cut disabled, median first audio of
-a long reply was 14.53 s (n=9) before and 12.62 s (n=4) with the split.
+6.67 s. In the real app, speaking whole sentences, median first audio of a
+long reply was 14.53 s (n=9) before and 12.62 s (n=4) with the split.
 Silences remained. These are small samples from one CPU and one model.
 
 A real-model check of the implemented path without Kokoro (1011-token prompt,
@@ -79,6 +79,20 @@ A real-model check of the implemented path without Kokoro (1011-token prompt,
 3.4–3.9 for typed Chat against 1.99 for voice. Median decoding alone was
 about 28 tokens/s against 23, so the split decodes more slowly until
 synthesis starts. The real-app voice fixture was not rerun on this change.
+
+## Speech fixes
+
+Accented Latin letters are read as their plain letters, so a name such as
+"Île" no longer stops the voice. Each segment may take 60 s to synthesize.
+
+In voice conversation, a segment with words the English voice can't read is
+skipped. Its text stays visible with the notice "Part of this reply could not
+be read aloud.", later segments are spoken, the session continues and the
+receipt counts the skipped segment. Other synthesis failures still end the
+session.
+
+Read aloud and interpretation playback share the accent folding and the 60 s
+limit. Text they can't read behaves as it did before.
 
 ## Short voice replies
 
@@ -142,3 +156,22 @@ less of it; one pause of 2.2–4.1 s remained, and synthesis speed is unchanged.
 The third "before" Paris run played its whole reply and then stopped with "The
 microphone indicator is no longer visible"; its values are included and the
 cause was not examined.
+
+## Opening cut: evaluated and not adopted
+
+The 06-B2b experiment started speech on a shorter piece of a long first
+sentence. It was never committed. 06-B2h compared it on and off with short
+voice replies (two questions, three completed runs per cell, headless real
+app, i5-8500):
+
+- The cut engaged on only one of the two questions. On the other, every first
+  sentence was under its length threshold.
+- Where it engaged, speech started 2.25 s sooner (median).
+- Silences grew: median total 7.40 s against 2.52 s, and median longest 7.40 s
+  against 2.11 s.
+
+This is weak evidence: one engaging question, small samples, silence ranges
+that overlap in part and replies that differed between runs. The owner dropped
+the change. Speech still starts with the first whole sentence. The discarded
+diff is in `agent-wip-backup-06b2/06b2b-final/` and the measurements are in
+`agent-measure-evidence-06b2h/`, both beside the repository.

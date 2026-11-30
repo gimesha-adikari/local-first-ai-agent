@@ -165,7 +165,11 @@ impl InferenceProvider for Scripted {
             while !cancellation.is_cancelled() && started.elapsed() < Duration::from_secs(5) {
                 thread::sleep(Duration::from_millis(5));
             }
-            FinishReason::Cancelled
+            if cancellation.is_cancelled() {
+                FinishReason::Cancelled
+            } else {
+                FinishReason::EndOfGeneration
+            }
         } else if request.prompt.contains("fail") {
             emit(TextDelta {
                 text: "Half".into(),

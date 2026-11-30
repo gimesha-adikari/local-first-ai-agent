@@ -220,6 +220,10 @@ impl VoiceOutput for Output {
 
     fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {
+            #[cfg(test)]
+            {
+                self.run.state().metrics.decode_done = true;
+            }
             self.generation_done.store(true, Ordering::Release);
             while !self.playback_done.load(Ordering::Acquire) {
                 self.drained.notified().await;
@@ -338,6 +342,26 @@ fn speak(
 #[cfg(test)]
 mod tests {
     use super::{super::tests, *};
+
+    #[test]
+    fn the_interrupt_control_cancels_the_turn_and_records_whether_decoding_was_active() {
+        for decoded in [false, true] {
+            let engine = tests::engine();
+            let run = tests::session(&engine);
+            let cancel = run.start_turn().unwrap();
+            let output = Output::new(run.clone(), cancel.clone());
+            if decoded {
+                output.playback_done.store(true, Ordering::Release);
+                tauri::async_runtime::block_on(output.drain());
+            }
+            assert!(!cancel.is_cancelled());
+            run.interrupt(&mut run.state(), false);
+            assert!(cancel.is_cancelled() && run.lease.control().is_active());
+            let state = run.state();
+            assert_eq!(state.interruptions, 1);
+            assert_eq!(state.metrics.decode_active_at_interrupt, Some(!decoded));
+        }
+    }
 
     #[test]
     fn a_capped_reply_shortens_speech_and_leaves_the_screen_text() {

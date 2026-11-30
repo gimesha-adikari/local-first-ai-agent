@@ -273,6 +273,62 @@ fn playback_can_interrupt_a_saved_turn_after_decode_has_ended() {
 }
 
 #[test]
+fn an_interrupt_during_decoding_cancels_generation_and_saves_the_partial_reply() {
+    use crate::chat::{ChatEvent, ChatEventSink, VoiceOutput};
+    use agent_core::{
+        audio::{microphone_labels, transcript_labels},
+        chat::GenerationState,
+        classification::{Classified, TRANSCRIPT},
+        inference::{Cancellation, FinishReason},
+    };
+    use std::{future::Future, pin::Pin, sync::Arc};
+
+    /// Interrupts when the first text arrives, while the model is decoding.
+    struct Output(Cancellation);
+    impl ChatEventSink for Output {
+        fn send(&self, event: ChatEvent) {
+            if matches!(event, ChatEvent::Delta { .. }) {
+                self.0.cancel();
+            }
+        }
+    }
+    impl VoiceOutput for Output {
+        fn fitted(&self, _: Labels) {}
+        fn capped(&self, _: usize) {}
+
+        fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+    }
+
+    let (harness, lease) = loaded();
+    let engine = &harness.engine;
+    let id = engine.create_conversation().unwrap().id;
+    let turn = engine.reserve_voice_turn(&lease).unwrap();
+    let cancel = Cancellation::default();
+    let labels = transcript_labels(&microphone_labels());
+    // The scripted model emits "Partial", then decodes until it is cancelled.
+    let reply = futures_executor::block_on(turn.reply(
+        id,
+        Classified::derived("Please wait.".into(), [&labels], TRANSCRIPT),
+        Arc::new(Output(cancel.clone())),
+        cancel,
+    ))
+    .unwrap();
+
+    let saved = engine.get_conversation(id).unwrap();
+    for message in [&reply, &saved.messages[1]] {
+        assert_eq!(message.content, "Partial");
+        assert_eq!(message.state, GenerationState::Interrupted);
+        assert_eq!(
+            message.stats.as_ref().unwrap().reason,
+            FinishReason::Cancelled
+        );
+    }
+    assert!(lease.control().is_active());
+}
+
+#[test]
 fn only_voice_turns_split_prompt_and_decode_threads() {
     use crate::{
         chat::{ChatEvent, ChatEventSink, ChatOptions, VoiceOutput},

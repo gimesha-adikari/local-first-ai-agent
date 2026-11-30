@@ -42,6 +42,8 @@ use crate::{
 };
 
 const UNREAD_NOTICE: &str = "Part of this reply could not be read aloud.";
+const INDICATOR_LOST: &str =
+    "The microphone indicator is no longer visible. Press Start to begin again.";
 const LEASE: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
 
@@ -77,6 +79,10 @@ struct Metrics {
     first_token_ms: Option<u64>,
     playback_ms: Option<u64>,
     interrupt_ms: Option<u64>,
+    /// Whether decoding was still running when the interruption arrived.
+    decode_active_at_interrupt: Option<bool>,
+    #[serde(skip)]
+    decode_done: bool,
 }
 
 #[cfg(test)]
@@ -85,6 +91,26 @@ fn epoch_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+/// Which check revoked a voice session. The receipt and one log line keep it
+/// for diagnosis; it carries no content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RevocationSource {
+    IndicatorUnavailable,
+    WindowUnfocused,
+    WindowHidden,
+    WindowClosed,
+    SourceLost,
+    /// The lease was revoked without one of the desktop checks above.
+    Other,
+}
+
+impl RevocationSource {
+    fn log(self) {
+        eprintln!("Voice session revoked: {}", serde_json::json!(self));
+    }
 }
 
 struct Session {
@@ -102,6 +128,7 @@ struct Session {
     partly_unread: bool,
     settled: u32,
     notice: Option<String>,
+    revocation: Option<RevocationSource>,
     closing: bool,
     closed: Option<agent_core::live::LiveReceipt>,
     #[cfg(test)]
@@ -120,6 +147,8 @@ struct Receipt {
     mode: VoiceMode,
     start_reason: StartReason,
     stop_reason: TerminalReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revocation: Option<RevocationSource>,
     turns: u32,
     interruptions: u32,
     skipped_segments: u32,
@@ -170,6 +199,7 @@ impl Run {
                 partly_unread: false,
                 settled: 0,
                 notice: None,
+                revocation: None,
                 closing: false,
                 closed: None,
                 #[cfg(test)]
@@ -189,6 +219,17 @@ impl Run {
     }
 
     fn end(&self, reason: TerminalReason, message: Option<String>) {
+        self.stop(reason, None, message);
+    }
+
+    /// Request a terminal reason. Only the request that ends the lease sets the
+    /// notice and the revocation source.
+    fn stop(
+        &self,
+        reason: TerminalReason,
+        source: Option<RevocationSource>,
+        message: Option<String>,
+    ) {
         let mut state = self.state();
         let control = self.lease.control();
         let won = match reason {
@@ -202,6 +243,10 @@ impl Run {
         };
         if won {
             state.notice = message;
+            if let Some(source) = source {
+                state.revocation = Some(source);
+                source.log();
+            }
         }
         state.closing = true;
         self.copy_samples.store(false, Ordering::Release);
@@ -218,7 +263,7 @@ impl Run {
             return false;
         }
         if !self.indicator.marked() && (armed || self.started.elapsed() >= ARM_TIMEOUT) {
-            self.lose_indicator();
+            self.lose_indicator(RevocationSource::IndicatorUnavailable);
             return false;
         }
         if self.state().activity.idle(Instant::now()) {
@@ -228,12 +273,11 @@ impl Run {
         true
     }
 
-    fn lose_indicator(&self) {
-        self.end(
+    fn lose_indicator(&self, source: RevocationSource) {
+        self.stop(
             TerminalReason::Revoked,
-            Some(
-                "The microphone indicator is no longer visible. Press Start to begin again.".into(),
-            ),
+            Some(source),
+            Some(INDICATOR_LOST.into()),
         );
     }
 
@@ -285,13 +329,8 @@ impl Run {
                     },
                 );
                 if let Err(failure) = result {
-                    let reason = match failure {
-                        AudioFailure::Disconnected => TerminalReason::SourceEnded,
-                        AudioFailure::RouteUnverified => TerminalReason::Revoked,
-                        AudioFailure::Cancelled => TerminalReason::Cancelled,
-                        _ => TerminalReason::ProviderError,
-                    };
-                    self.end(reason, Some(capture_error(failure).message));
+                    let (reason, source) = capture_end(failure);
+                    self.stop(reason, source, Some(capture_error(failure).message));
                 }
                 self.state().microphone_open = false;
                 break;
@@ -309,6 +348,7 @@ impl Run {
             #[cfg(test)]
             {
                 state.metrics.interrupt_ms = Some(epoch_ms());
+                state.metrics.decode_active_at_interrupt = Some(!state.metrics.decode_done);
             }
             turn.cancel();
             self.allow_samples(state);
@@ -383,6 +423,7 @@ impl Run {
                 mode: self.mode,
                 start_reason: StartReason::UserGesture,
                 stop_reason: receipt.reason,
+                revocation: state.revocation,
                 turns: state.turns,
                 interruptions: state.interruptions,
                 skipped_segments: state.skipped_segments,
@@ -398,6 +439,10 @@ impl Run {
         state.microphone_open = false;
         state.activity.phase = VoicePhase::Stopped;
         state.closed = Some(receipt);
+        if receipt.reason == TerminalReason::Revoked && state.revocation.is_none() {
+            state.revocation = Some(RevocationSource::Other);
+            RevocationSource::Other.log();
+        }
         state.transcript.clear();
         state.answer.clear();
         state.partly_unread = false;
@@ -464,6 +509,46 @@ fn focused(window: &WebviewWindow) -> bool {
     indicator_window_visible(window) && window.is_focused().unwrap_or(false)
 }
 
+/// Why the window can't show the indicator, or `None` when it can. Later
+/// checks run only after the earlier ones pass.
+fn window_loss(
+    visible: bool,
+    focused: impl FnOnce() -> bool,
+    uncovered: impl FnOnce() -> bool,
+) -> Option<RevocationSource> {
+    if !visible {
+        Some(RevocationSource::WindowHidden)
+    } else if !focused() {
+        Some(RevocationSource::WindowUnfocused)
+    } else if !uncovered() {
+        Some(RevocationSource::WindowHidden)
+    } else {
+        None
+    }
+}
+
+/// The main-window events that revoke voice.
+pub(crate) fn window_event_loss(event: &tauri::WindowEvent) -> Option<RevocationSource> {
+    match event {
+        tauri::WindowEvent::Focused(false) => Some(RevocationSource::WindowUnfocused),
+        tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
+            Some(RevocationSource::WindowClosed)
+        }
+        _ => None,
+    }
+}
+
+fn capture_end(failure: AudioFailure) -> (TerminalReason, Option<RevocationSource>) {
+    match failure {
+        AudioFailure::Disconnected => (TerminalReason::SourceEnded, None),
+        AudioFailure::RouteUnverified => {
+            (TerminalReason::Revoked, Some(RevocationSource::SourceLost))
+        }
+        AudioFailure::Cancelled => (TerminalReason::Cancelled, None),
+        _ => (TerminalReason::ProviderError, None),
+    }
+}
+
 impl VoiceDesk {
     fn current(&self) -> MutexGuard<'_, Option<Arc<Run>>> {
         self.current.lock().expect("voice desktop owner")
@@ -476,10 +561,16 @@ impl VoiceDesk {
             .cloned()
     }
 
-    fn indicator_visible(&self, window: &WebviewWindow) -> bool {
-        focused(window)
-            && (!self.x11.load(Ordering::Acquire)
-                || (self.unobscured.load(Ordering::Acquire) && indicator_window_uncovered(window)))
+    fn indicator_loss(&self, window: &WebviewWindow) -> Option<RevocationSource> {
+        window_loss(
+            indicator_window_visible(window),
+            || window.is_focused().unwrap_or(false),
+            || {
+                !self.x11.load(Ordering::Acquire)
+                    || (self.unobscured.load(Ordering::Acquire)
+                        && indicator_window_uncovered(window))
+            },
+        )
     }
 
     #[cfg(test)]
@@ -489,9 +580,9 @@ impl VoiceDesk {
             .map(|run| serde_json::to_value(run.snapshot()).unwrap())
     }
 
-    pub(crate) fn lose_indicator(&self) {
+    pub(crate) fn lose_indicator(&self, source: RevocationSource) {
         if let Some(run) = self.current().as_ref() {
-            run.lose_indicator();
+            run.lose_indicator(source);
         }
     }
 }
@@ -510,7 +601,7 @@ pub(crate) fn observe_window(window: &WebviewWindow) -> tauri::Result<()> {
                 let visible = event.state() == gdk::VisibilityState::Unobscured;
                 desk.unobscured.store(visible, Ordering::Release);
                 if !visible {
-                    desk.lose_indicator();
+                    desk.lose_indicator(RevocationSource::WindowHidden);
                 }
             }
             gtk::glib::Propagation::Proceed
@@ -520,7 +611,7 @@ pub(crate) fn observe_window(window: &WebviewWindow) -> tauri::Result<()> {
     gtk.connect_unmap(move |_| {
         let desk = app.state::<VoiceDesk>();
         desk.unobscured.store(false, Ordering::Release);
-        desk.lose_indicator();
+        desk.lose_indicator(RevocationSource::WindowHidden);
     });
     Ok(())
 }
@@ -689,12 +780,13 @@ pub(crate) fn voice_conversation_update(
     let Some(run) = desk.find(id) else {
         return Ok(None);
     };
-    if desk.indicator_visible(&window) && indicator && run.lease.control().is_active() {
+    let loss = desk.indicator_loss(&window);
+    if loss.is_none() && indicator && run.lease.control().is_active() {
         if !run.indicator.renew_if_current() {
-            run.lose_indicator();
+            run.lose_indicator(RevocationSource::IndicatorUnavailable);
         }
     } else if run.indicator.marked() || run.state().microphone_open {
-        run.lose_indicator();
+        run.lose_indicator(loss.unwrap_or(RevocationSource::IndicatorUnavailable));
     }
     Ok(Some(run.snapshot()))
 }
@@ -740,6 +832,7 @@ mod tests {
             mode: VoiceMode::Headphones,
             start_reason: StartReason::UserGesture,
             stop_reason: TerminalReason::Revoked,
+            revocation: Some(RevocationSource::WindowUnfocused),
             turns: 2,
             interruptions: 1,
             skipped_segments: 3,
@@ -751,6 +844,7 @@ mod tests {
             serde_json::to_value(receipt).unwrap(),
             serde_json::json!({
                 "mode": "headphones", "startReason": "user_gesture", "stopReason": "revoked",
+                "revocation": "window_unfocused",
                 "turns": 2, "interruptions": 1, "skippedSegments": 3, "elapsedMs": 1250,
                 "onDevice": true, "transmittedGroups": 0
             })
@@ -893,6 +987,104 @@ mod tests {
             let receipt = closed.receipt.unwrap();
             assert!(matches!(receipt.stop_reason, TerminalReason::ProviderError));
             assert_eq!(receipt.skipped_segments, 0);
+        }
+    }
+
+    #[test]
+    fn a_revoked_session_records_the_first_source_that_fired() {
+        for (source, name) in [
+            (
+                RevocationSource::IndicatorUnavailable,
+                "indicator_unavailable",
+            ),
+            (RevocationSource::WindowUnfocused, "window_unfocused"),
+            (RevocationSource::WindowHidden, "window_hidden"),
+            (RevocationSource::WindowClosed, "window_closed"),
+            (RevocationSource::SourceLost, "source_lost"),
+        ] {
+            let engine = engine();
+            let run = session(&engine);
+            run.lose_indicator(source);
+            // A later check doesn't replace the source that ended the session.
+            run.lose_indicator(RevocationSource::Other);
+            let closed = close(&run);
+            assert_eq!(closed.notice.as_deref(), Some(INDICATOR_LOST));
+            let receipt = serde_json::to_value(closed.receipt.unwrap()).unwrap();
+            assert_eq!(receipt["stopReason"], "revoked");
+            assert_eq!(receipt["revocation"], name);
+        }
+    }
+
+    #[test]
+    fn only_a_revoked_session_records_a_revocation_source() {
+        let engine = engine();
+        let run = session(&engine);
+        run.end(TerminalReason::UserStopped, None);
+        run.lose_indicator(RevocationSource::WindowUnfocused);
+        let receipt = serde_json::to_value(close(&run).receipt.unwrap()).unwrap();
+        assert_eq!(receipt["stopReason"], "user_stopped");
+        assert!(receipt.get("revocation").is_none());
+    }
+
+    #[test]
+    fn a_revocation_from_outside_the_desktop_checks_is_recorded_as_other() {
+        let engine = engine();
+        let run = session(&engine);
+        assert!(run.lease.control().revoke());
+        run.lose_indicator(RevocationSource::WindowHidden);
+        let receipt = close(&run).receipt.unwrap();
+        assert_eq!(receipt.revocation, Some(RevocationSource::Other));
+    }
+
+    #[test]
+    fn a_stale_indicator_heartbeat_is_recorded_as_an_unavailable_indicator() {
+        let engine = engine();
+        let run = session(&engine);
+        assert!(!run.keep_running(true));
+        let receipt = close(&run).receipt.unwrap();
+        assert_eq!(
+            receipt.revocation,
+            Some(RevocationSource::IndicatorUnavailable)
+        );
+    }
+
+    #[test]
+    fn window_events_and_checks_map_to_their_revocation_source() {
+        use tauri::WindowEvent;
+        assert_eq!(
+            window_event_loss(&WindowEvent::Focused(false)),
+            Some(RevocationSource::WindowUnfocused)
+        );
+        assert_eq!(
+            window_event_loss(&WindowEvent::Destroyed),
+            Some(RevocationSource::WindowClosed)
+        );
+        assert_eq!(window_event_loss(&WindowEvent::Focused(true)), None);
+
+        let hidden = Some(RevocationSource::WindowHidden);
+        let unfocused = Some(RevocationSource::WindowUnfocused);
+        assert_eq!(window_loss(false, || false, || false), hidden);
+        assert_eq!(window_loss(true, || false, || false), unfocused);
+        assert_eq!(window_loss(true, || true, || false), hidden);
+        assert_eq!(window_loss(true, || true, || true), None);
+    }
+
+    #[test]
+    fn only_an_unverified_audio_route_ends_capture_as_a_revocation() {
+        let ended = |failure| {
+            let (reason, source) = capture_end(failure);
+            (serde_json::to_value(reason).unwrap(), source)
+        };
+        assert_eq!(
+            ended(AudioFailure::RouteUnverified),
+            ("revoked".into(), Some(RevocationSource::SourceLost))
+        );
+        for (failure, reason) in [
+            (AudioFailure::Disconnected, "source_ended"),
+            (AudioFailure::Cancelled, "cancelled"),
+            (AudioFailure::MissingSamples, "provider_error"),
+        ] {
+            assert_eq!(ended(failure), (reason.into(), None));
         }
     }
 

@@ -2267,9 +2267,11 @@ fn live_voice_desktop_fixture() {
                             "long-reply" => {
                                 engine.set_system_prompt(id, "Answer with a very short first sentence. Then immediately continue with many complete sentences of detail, explaining French history, culture, geography, and food, using at least three hundred words.").unwrap();
                             }
-                            "revoke" => main
-                                .state::<crate::live_voice::VoiceDesk>()
-                                .lose_indicator(),
+                            "revoke" => {
+                                main.state::<crate::live_voice::VoiceDesk>().lose_indicator(
+                                    crate::live_voice::RevocationSource::IndicatorUnavailable,
+                                )
+                            }
                             _ => {}
                         }
                         main.eval(format!(

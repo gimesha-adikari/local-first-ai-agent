@@ -29,6 +29,14 @@ void (async () => {
   }
   const chat = (id) => invoke("get_conversation", { id });
   const status = (phase) => state()?.phase === phase;
+  // The voice token cap often ends decoding before the interrupt arrives, so
+  // cancellation is required only when the interrupt found decoding active.
+  function assertDecodeEnded(metrics, reason, message) {
+    const active = metrics.decodeActiveAtInterrupt;
+    assert(typeof active === "boolean", "The interrupt did not record the decode state");
+    assert(active ? reason === "cancelled" : reason === "token_limit" || reason === "end_of_generation",
+      message + " (" + (active ? "active" : "already ended") + ", " + reason + ")");
+  }
   async function start(mode) {
     const selects = await until(() => {
       const fields = panel().querySelectorAll("select");
@@ -80,7 +88,8 @@ void (async () => {
     const stopped = (await chat(id)).messages.at(-1);
     assert(stopped.state === "interrupted" && stopped.content.trim(), "The partial speaker answer was not saved");
     result.speakersDecodeReason = stopped.stats?.reason ?? null;
-    assert(result.speakersDecodeReason === "cancelled", "The speakers interrupt did not cancel active decoding");
+    assertDecodeEnded(result.speakers, result.speakersDecodeReason,
+      "The speakers interrupt did not cancel active decoding");
     await click("Stop", panel());
     await until(() => status("stopped") && state().receipt?.interruptions === 1, "The speakers receipt did not close");
     assert(state().receipt.transmittedGroups === 0 && state().receipt.turns === 2, "Incorrect speakers receipt");
@@ -97,13 +106,16 @@ void (async () => {
     const saved = (await chat(id)).messages;
     assert(saved[5]?.state === "interrupted" && saved[5]?.content.trim(), "The partial headphone answer was not saved");
     result.headphonesDecodeReason = saved[5]?.stats?.reason ?? null;
-    assert(result.headphonesDecodeReason === "cancelled", "The headphone interruption did not cancel active decoding");
+    assertDecodeEnded(result.headphones, result.headphonesDecodeReason,
+      "The headphone interruption did not cancel active decoding");
     await until(() => state()?.metrics.endpointMs !== result.headphones.endpointMs
       && state()?.metrics.firstTokenMs, "The barge-in utterance did not become a follow-up turn", 25_000);
     const followUp = (await chat(id)).messages[6];
     assert(/capital of australia/i.test(followUp?.content), "The retained barge-in speech was not transcribed");
     await native("revoke");
     await until(() => status("stopped") && state().receipt?.stopReason === "revoked", "Revocation did not stop voice");
+    result.revocation = state().receipt.revocation ?? null;
+    assert(result.revocation === "indicator_unavailable", "Another check revoked voice: " + result.revocation);
     await sleep(450);
     assert(status("stopped") && !panel().textContent.includes("Microphone on"), "Revoked microphone resumed");
     assert(state().receipt.onDevice && state().receipt.transmittedGroups === 0, "Incorrect headphones receipt");

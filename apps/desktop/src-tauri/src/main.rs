@@ -144,15 +144,10 @@ fn run_desktop_instance(
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::Focused(false)
-                        | tauri::WindowEvent::Destroyed
-                        | tauri::WindowEvent::CloseRequested { .. }
-                )
+                && let Some(source) = live_voice::window_event_loss(event)
                 && let Some(desk) = window.try_state::<live_voice::VoiceDesk>()
             {
-                desk.lose_indicator();
+                desk.lose_indicator(source);
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if window.label() == "interpreter"
