@@ -12,8 +12,9 @@ use agent_core::{
     agent::{AgentErrorCode, AgentResult},
     chat::{ChatStore, ConversationId, GenerationState, ModelId, ModelSettings},
     inference::{
-        Cancellation, ErrorCode, FinishReason, GenerationRequest, GenerationStats, InferenceError,
-        InferenceProvider, ModelConfig, ModelInfo, Result, ResumeState, TextDelta,
+        Cancellation, ErrorCode, FinishReason, GenerationRequest, GenerationStats,
+        GenerationThreads, InferenceError, InferenceProvider, ModelConfig, ModelInfo, Result,
+        ResumeState, TextDelta,
     },
     knowledge::{DocumentChunk, DocumentFormat, append_chunks},
 };
@@ -86,6 +87,7 @@ pub(crate) struct Seen {
     pub(crate) memories: Vec<String>,
     /// Evidence instructions the adapter appends to the system prompt.
     pub(crate) instructions: String,
+    pub(crate) threads: Option<GenerationThreads>,
 }
 
 #[derive(Clone, Default)]
@@ -124,6 +126,7 @@ impl InferenceProvider for Scripted {
         emit: &mut dyn FnMut(TextDelta) -> Result<()>,
     ) -> Result<GenerationStats> {
         self.0.0.lock().unwrap().push(Seen {
+            threads: request.threads,
             prompt: request.prompt.clone(),
             system: request.history.system.clone(),
             history_turns: request.history.turns.len(),

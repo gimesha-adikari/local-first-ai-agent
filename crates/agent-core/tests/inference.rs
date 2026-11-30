@@ -1,4 +1,4 @@
-use agent_core::inference::{ErrorCode, GenerationRequest, ModelConfig};
+use agent_core::inference::{ErrorCode, GenerationRequest, GenerationThreads, ModelConfig};
 
 #[test]
 fn validates_defaults_and_rejects_invalid_limits() {
@@ -36,4 +36,22 @@ fn rejects_blank_prompts_and_unbounded_generation() {
     request.max_tokens = 32;
     request.top_p = 1.1;
     assert!(request.validate().is_err());
+}
+
+#[test]
+fn generation_threads_default_to_the_loaded_model_and_stay_bounded() {
+    let mut request = GenerationRequest::new("Hello");
+    assert_eq!(request.threads, None);
+    request.threads = Some(GenerationThreads {
+        prompt: 4,
+        decode: 2,
+    });
+    assert!(request.validate().is_ok());
+    for (prompt, decode) in [(0, 2), (4, 0), (33, 2), (4, 33)] {
+        request.threads = Some(GenerationThreads { prompt, decode });
+        assert_eq!(
+            request.validate().unwrap_err().code,
+            ErrorCode::InvalidConfig
+        );
+    }
 }

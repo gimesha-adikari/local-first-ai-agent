@@ -339,6 +339,7 @@ impl ModelSettings {
             chat: None,
             context: None,
             context_observer: None,
+            threads: None,
             images: Vec::new(),
         }
     }

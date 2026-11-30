@@ -56,3 +56,26 @@ Kokoro runtime files whose sizes and SHA-256 hashes match the pinned
 manifest. The full Kokoro archive preparation and first-use cost were
 outside this run. Physical microphones, acoustic echo and real-room
 behavior remain unmeasured.
+
+## Voice inference threads (06-B2d)
+
+Local voice turns evaluate the prompt on four threads and decode tokens on
+two. Typed Chat keeps the loaded model's CPU thread setting for both, and
+Kokoro stays at four threads. The voice values are fixed, so they apply
+whatever that setting is.
+
+The values come from the 06-B2c contention experiment on the i5-8500 with
+LFM2.5-1.2B Q4_K_M. In its headless runs (medians, n=3), going from
+four/four to four/two prompt/decode threads beside Kokoro changed Kokoro's
+real-time factor from 1.47 to 1.18 and decoding during speech from 6.0 to
+21.0 tokens/s. The first token of a 1078-token prompt took 6.65 s and
+6.67 s. In the real app, with the opening cut disabled, median first audio of
+a long reply was 14.53 s (n=9) before and 12.62 s (n=4) with the split.
+Silences remained. These are small samples from one CPU and one model.
+
+A real-model check of the implemented path without Kokoro (1011-token prompt,
+128 output tokens, four alternating runs) read CPU time over wall time. It was
+3.8–4.0 during prompt evaluation in both configurations, and during decoding
+3.4–3.9 for typed Chat against 1.99 for voice. Median decoding alone was
+about 28 tokens/s against 23, so the split decodes more slowly until
+synthesis starts. The real-app voice fixture was not rerun on this change.

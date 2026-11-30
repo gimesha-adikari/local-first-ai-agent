@@ -25,8 +25,8 @@ use agent_core::{
         Classified, HISTORY, Labels, MEMORY, MODEL_OUTPUT, QUERY, SYSTEM_TEXT, USER_INPUT,
     },
     inference::{
-        Cancellation, ErrorCode, FinishReason, GenerationRequest, GenerationStats, InferenceError,
-        Result,
+        Cancellation, ErrorCode, FinishReason, GenerationRequest, GenerationStats,
+        GenerationThreads, InferenceError, Result,
     },
     intelligence::{ContextSource, SessionState, SourceKind},
     knowledge::{MAX_DOCUMENT_ID, MAX_DOCUMENTS},
@@ -87,6 +87,14 @@ pub trait ChatEventSink: Send + Sync + 'static {
 }
 
 pub type ChatEvents = Arc<dyn ChatEventSink>;
+
+/// Voice decodes while Kokoro synthesizes on four threads, so decoding yields
+/// cores to it. Prompt evaluation finishes before any speech exists. Measured
+/// on a six-core CPU (docs/stage-06-b2-local-voice.md).
+const VOICE_THREADS: GenerationThreads = GenerationThreads {
+    prompt: 4,
+    decode: 2,
+};
 
 /// Native voice output receives fitted provenance before any answer text.
 /// Its drain barrier keeps the durable reply pending while audio can still
@@ -1168,6 +1176,7 @@ impl ChatRuntime {
             replay: None,
         });
         request.context = context;
+        request.threads = self.voice_output.is_some().then_some(VOICE_THREADS);
         self.stream_chat(
             turn,
             request,

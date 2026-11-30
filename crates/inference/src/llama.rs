@@ -7,9 +7,9 @@ use std::{
 use agent_core::agent::{DecisionRequest, ScopeKind, ToolId};
 use agent_core::chat::{MessageRole, PromptMessage, fit_context};
 use agent_core::inference::{
-    Cancellation, ErrorCode, FinishReason, GenerationRequest, GenerationStats, InferenceError,
-    InferenceProvider, MAX_CHAT_ATTEMPT_TOKENS, ModelConfig, ModelInfo, OutputBudget, Result,
-    ResumeState, TextDelta,
+    Cancellation, ErrorCode, FinishReason, GenerationRequest, GenerationStats, GenerationThreads,
+    InferenceError, InferenceProvider, MAX_CHAT_ATTEMPT_TOKENS, ModelConfig, ModelInfo,
+    OutputBudget, Result, ResumeState, TextDelta,
 };
 use llama_cpp_2::{
     context::params::LlamaContextParams,
@@ -606,19 +606,12 @@ impl LoadedModel {
             return Ok(stats);
         }
 
-        let threads = self.config.threads as i32;
         let prefill_batch = if grammar.is_some() {
             AGENT_PREFILL_BATCH
         } else {
             PREFILL_BATCH
         };
-        let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(self.config.context_length))
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads)
-            .with_n_batch(prefill_batch as u32)
-            .with_n_ubatch(prefill_batch as u32)
-            .with_offload_kqv(false);
+        let params = context_params(self.config, request.threads, prefill_batch);
         let mut ctx = self
             .model
             .new_context(backend, params)
@@ -727,6 +720,26 @@ impl LoadedModel {
         }
         Ok(stats)
     }
+}
+
+/// llama.cpp runs single-token decodes on `n_threads` and larger prompt
+/// batches on `n_threads_batch`.
+fn context_params(
+    config: ModelConfig,
+    threads: Option<GenerationThreads>,
+    prefill_batch: usize,
+) -> LlamaContextParams {
+    let GenerationThreads { prompt, decode } = threads.unwrap_or(GenerationThreads {
+        prompt: config.threads,
+        decode: config.threads,
+    });
+    LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(config.context_length))
+        .with_n_threads(decode as i32)
+        .with_n_threads_batch(prompt as i32)
+        .with_n_batch(prefill_batch as u32)
+        .with_n_ubatch(prefill_batch as u32)
+        .with_offload_kqv(false)
 }
 
 fn replay_mismatch() -> InferenceError {
@@ -2235,6 +2248,24 @@ mod tests {
         println!(
             "native-format synthetic prompt={rendered:?}\nresponse={output:?}\nstats={stats:?}"
         );
+    }
+
+    #[test]
+    fn context_threads_follow_the_model_unless_a_request_splits_them() {
+        let config = ModelConfig {
+            context_length: 1024,
+            threads: 6,
+        };
+        let counts = |threads| {
+            let params = context_params(config, threads, PREFILL_BATCH);
+            (params.n_threads_batch(), params.n_threads())
+        };
+        assert_eq!(counts(None), (6, 6));
+        let split = GenerationThreads {
+            prompt: 4,
+            decode: 2,
+        };
+        assert_eq!(counts(Some(split)), (4, 2));
     }
 
     #[test]

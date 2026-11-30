@@ -269,3 +269,84 @@ fn playback_can_interrupt_a_saved_turn_after_decode_has_ended() {
     drop(turn);
     assert!(harness.engine.reserve().is_ok());
 }
+
+#[test]
+fn only_voice_turns_split_prompt_and_decode_threads() {
+    use crate::{
+        chat::{ChatEvent, ChatEventSink, ChatOptions, VoiceOutput},
+        live::UserGesture,
+    };
+    use agent_core::{
+        audio::{microphone_labels, transcript_labels},
+        chat::GenerationState,
+        classification::{Classified, TRANSCRIPT},
+        inference::{Cancellation, GenerationThreads},
+    };
+    use std::{future::Future, pin::Pin, sync::Arc};
+
+    /// Interrupts as soon as the first text arrives, when asked to.
+    struct Output(Option<Cancellation>);
+    impl ChatEventSink for Output {
+        fn send(&self, event: ChatEvent) {
+            if let (ChatEvent::Delta { .. }, Some(cancel)) = (event, &self.0) {
+                cancel.cancel();
+            }
+        }
+    }
+    impl VoiceOutput for Output {
+        fn fitted(&self, _: Labels) {}
+
+        fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+    }
+
+    let harness = crate::tests::harness();
+    let engine = &harness.engine;
+    let settings = agent_core::chat::ModelSettings::recommended(1024);
+    futures_executor::block_on(engine.load_model(harness.model, settings)).unwrap();
+    let id = engine.create_conversation().unwrap().id;
+    let typed = |content: &str| {
+        futures_executor::block_on(engine.send_message(
+            id,
+            content.into(),
+            ChatOptions::default(),
+            Arc::new(Output(None)),
+        ))
+        .unwrap()
+    };
+    let lease = engine
+        .open_voice_session(UserGesture::confirmed(), Duration::from_secs(10), || true)
+        .unwrap();
+    let spoken = |content: &str, interrupt: bool| {
+        let turn = engine.reserve_voice_turn(&lease).unwrap();
+        let cancel = Cancellation::default();
+        let labels = transcript_labels(&microphone_labels());
+        futures_executor::block_on(turn.reply(
+            id,
+            Classified::derived(content.into(), [&labels], TRANSCRIPT),
+            Arc::new(Output(interrupt.then(|| cancel.clone()))),
+            cancel,
+        ))
+        .unwrap()
+    };
+
+    typed("Typed before voice.");
+    spoken("Spoken question.", false);
+    // Decoding is still running when this interruption arrives.
+    let interrupted = spoken("Please wait while I interrupt.", true);
+    assert_eq!(interrupted.state, GenerationState::Interrupted);
+    typed("Typed after voice.");
+
+    let split = Some(GenerationThreads {
+        prompt: 4,
+        decode: 2,
+    });
+    let seen: Vec<_> = harness
+        .script
+        .seen()
+        .iter()
+        .map(|seen| seen.threads)
+        .collect();
+    assert_eq!(seen, [None, split, split, None]);
+}

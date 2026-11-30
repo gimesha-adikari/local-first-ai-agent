@@ -116,6 +116,14 @@ impl ModelConfig {
     }
 }
 
+/// CPU threads for one generation, in place of the loaded model's count.
+/// Prompt evaluation and token-by-token decoding are set separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationThreads {
+    pub prompt: u32,
+    pub decode: u32,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationRequest {
@@ -135,6 +143,9 @@ pub struct GenerationRequest {
     pub context: Option<crate::chat_context::ChatContext>,
     #[serde(skip)]
     pub context_observer: Option<crate::chat_context::ContextObserver>,
+    /// Native-only override. `None` keeps the loaded model's thread count.
+    #[serde(skip)]
+    pub threads: Option<GenerationThreads>,
     /// Typed image input for providers that advertise the image modality.
     #[serde(skip)]
     pub images: Vec<crate::classification::Classified<crate::capability::ImageInput>>,
@@ -193,6 +204,7 @@ impl GenerationRequest {
             chat: None,
             context: None,
             context_observer: None,
+            threads: None,
             images: Vec::new(),
         }
     }
@@ -205,6 +217,16 @@ impl GenerationRequest {
             return Err(InferenceError::new(
                 ErrorCode::InvalidConfig,
                 "Enter a nonempty prompt of at most 64 KiB without NUL characters.",
+            ));
+        }
+        if self.threads.is_some_and(|threads| {
+            [threads.prompt, threads.decode]
+                .iter()
+                .any(|count| !(1..=32).contains(count))
+        }) {
+            return Err(InferenceError::new(
+                ErrorCode::InvalidConfig,
+                "CPU thread count must be between 1 and 32.",
             ));
         }
         if !(1..=4096).contains(&self.max_tokens)
