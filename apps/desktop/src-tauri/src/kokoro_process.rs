@@ -300,6 +300,10 @@ impl Synthesizer for KokoroProcess<'_> {
         &self.offer
     }
 
+    fn can_pronounce(&self, text: &str) -> bool {
+        pronounceable(text, self.lexicon)
+    }
+
     fn synthesize(&mut self, request: Invocation<Synthesize>) -> Result<Pcm> {
         let input = request.input;
         self.offer.validate(&input)?;
@@ -315,7 +319,8 @@ impl Synthesizer for KokoroProcess<'_> {
         packet.extend_from_slice(&speaker.to_le_bytes());
         packet.extend_from_slice(&input.rate.to_le_bytes());
         packet.extend_from_slice(text);
-        let deadline = Instant::now() + Duration::from_secs(25);
+        // Synthesis can take over twice the audio's length beside a busy decoder.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let cancel = &request.cancellation;
         self.write_all(&packet, cancel, deadline)?;
         drop(packet);
@@ -346,6 +351,15 @@ impl Synthesizer for KokoroProcess<'_> {
     }
 }
 
+/// Whether the English voice has a pronunciation for every word. Other speech
+/// limits are left for synthesis to report.
+pub(crate) fn pronounceable(text: &str, lexicon: &HashSet<String>) -> bool {
+    !matches!(
+        spell_unlisted_words(text, lexicon),
+        Err(error) if error.code == ErrorCode::UnsupportedCapability
+    )
+}
+
 /// The upstream lexicon frontend skips unknown words. Spell unfamiliar
 /// English words and identifiers instead. Never substitute a guessed word.
 fn spell_unlisted_words(text: &str, lexicon: &HashSet<String>) -> Result<Zeroizing<String>> {
@@ -353,11 +367,13 @@ fn spell_unlisted_words(text: &str, lexicon: &HashSet<String>) -> Result<Zeroizi
     let mut rest = text;
     while !rest.is_empty() {
         let word_len = rest
-            .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '-' | '\'' | '’')))
+            .find(|ch: char| {
+                !(ch.is_alphanumeric() || is_combining_accent(ch) || matches!(ch, '-' | '\'' | '’'))
+            })
             .unwrap_or(rest.len());
         let word = &rest[..word_len];
         if !word.is_empty() {
-            let normalized = Zeroizing::new(word.replace('’', "'").to_lowercase());
+            let normalized = fold_latin_accents(&word.replace('’', "'").to_lowercase());
             let lookup = normalized.trim_matches(['\'', '-']);
             if lookup.is_empty()
                 || lexicon.contains(lookup)
@@ -411,6 +427,60 @@ fn spell_unlisted_words(text: &str, lexicon: &HashSet<String>) -> Result<Zeroizi
     Ok(output)
 }
 
+/// The English lexicon is ASCII only. Read an accented Latin letter as its plain
+/// letter, so a name such as "Île" doesn't stop the voice. Takes lowercase text.
+/// Other scripts pass through and are still refused.
+fn fold_latin_accents(word: &str) -> Zeroizing<String> {
+    let mut output = Zeroizing::new(String::with_capacity(word.len()));
+    for ch in word.chars() {
+        let plain = match ch {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' => "a",
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+            'ď' | 'đ' | 'ð' => "d",
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+            'ĥ' | 'ħ' => "h",
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+            'ĵ' => "j",
+            'ķ' => "k",
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+            'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' => "o",
+            'ŕ' | 'ŗ' | 'ř' => "r",
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+            'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' => "u",
+            'ŵ' => "w",
+            'ý' | 'ÿ' | 'ŷ' => "y",
+            'ź' | 'ż' | 'ž' => "z",
+            // Vietnamese letters, grouped by base letter in Unicode.
+            '\u{1ea1}'..='\u{1eb7}' => "a",
+            '\u{1eb9}'..='\u{1ec7}' => "e",
+            '\u{1ec9}'..='\u{1ecb}' => "i",
+            '\u{1ecd}'..='\u{1ee3}' => "o",
+            '\u{1ee5}'..='\u{1ef1}' => "u",
+            '\u{1ef3}'..='\u{1ef9}' => "y",
+            'ß' => "ss",
+            'æ' => "ae",
+            'œ' => "oe",
+            'ĳ' => "ij",
+            'þ' => "th",
+            // Decomposed accents, including the one lowercasing 'İ' produces.
+            ch if is_combining_accent(ch) => "",
+            _ => {
+                output.push(ch);
+                continue;
+            }
+        };
+        output.push_str(plain);
+    }
+    output
+}
+
+fn is_combining_accent(ch: char) -> bool {
+    matches!(ch, '\u{300}'..='\u{36f}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +506,73 @@ mod tests {
             "bird  slash  pier"
         );
         assert!(spell_unlisted_words("你好", &lexicon).is_err());
+    }
+
+    #[test]
+    fn only_words_outside_the_english_voice_make_text_unpronounceable() {
+        let lexicon = ["say", "the", "visit"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(pronounceable("Visit the Île.", &lexicon));
+        for text in ["Say 你好.", "Visit Αθήνα.", "Москва"] {
+            assert!(!pronounceable(text, &lexicon), "{text}");
+        }
+        // Too much spelling is a different failure, left for synthesis to report.
+        let long = "xqzv ".repeat(200);
+        assert_eq!(
+            spell_unlisted_words(&long, &lexicon).unwrap_err().code,
+            ErrorCode::ContextLimit
+        );
+        assert!(pronounceable(&long, &lexicon));
+    }
+
+    #[test]
+    fn accented_latin_words_are_read_with_their_base_letters() {
+        let lexicon = ["cafe", "the"].into_iter().map(String::from).collect();
+        assert_eq!(
+            spell_unlisted_words("The Café, Île.", &lexicon)
+                .unwrap()
+                .as_str(),
+            "the cafe, i l e."
+        );
+    }
+
+    #[test]
+    fn accent_folding_covers_latin_names_in_either_unicode_form() {
+        for (word, plain) in [
+            ("île-de-france", "ile-de-france"),
+            ("champs-élysées", "champs-elysees"),
+            ("musée", "musee"),
+            ("škoda", "skoda"),
+            ("łódź", "lodz"),
+            ("ærø", "aero"),
+            ("straße", "strasse"),
+            ("bucurești", "bucuresti"),
+            ("constanța", "constanta"),
+            ("ŵŷĝĥĵķļŗŝŧũĕĭŏŭċġǎ", "wyghjklrstueioucga"),
+            ("đà nẵng phở nguyễn", "da nang pho nguyen"),
+            ("ạẹịọụỵỹự", "aeiouyyu"),
+            // Decomposed text, and what lowercasing a capital dotted I gives.
+            ("cafe\u{301}", "cafe"),
+            ("i\u{307}stanbul", "istanbul"),
+            // Other scripts are left for the voice to refuse.
+            ("αθήνα", "αθήνα"),
+            ("москва", "москва"),
+        ] {
+            assert_eq!(fold_latin_accents(word).as_str(), plain, "{word}");
+        }
+    }
+
+    #[test]
+    fn decomposed_accents_do_not_split_a_word() {
+        let lexicon = ["cafe", "ile"].into_iter().map(String::from).collect();
+        assert_eq!(
+            spell_unlisted_words("Cafe\u{301} I\u{302}le.", &lexicon)
+                .unwrap()
+                .as_str(),
+            "cafe ile."
+        );
     }
 
     #[test]

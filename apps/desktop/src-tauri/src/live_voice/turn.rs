@@ -14,13 +14,13 @@ use agent_core::{
     chat::{GenerationState, MessageId, assistant_answer},
     classification::{Classified, Labels, TRANSCRIPT},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
-    synthesis::KOKORO_PCM,
+    synthesis::{KOKORO_PCM, SpeechSegment, SynthesisInput, Synthesizer},
 };
 use engine::{
     Engine,
     chat::{ChatEvent, ChatEventSink, VoiceOutput},
     live::voice::{Utterance, VoicePhase, VoiceTurn},
-    synthesis::{KOKORO_VOICES, ready_sentence, segments, speech_input},
+    synthesis::{KOKORO_VOICES, LocalSynthesis, ready_sentence, segments, speech_input},
 };
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
@@ -219,6 +219,22 @@ impl VoiceOutput for Output {
     }
 }
 
+/// Synthesize one segment of a spoken reply. A segment with words the voice
+/// can't read is counted and returns `None`, so the reply carries on. Every
+/// synthesis failure is still returned and ends the session.
+pub(super) fn voice_segment(
+    run: &Run,
+    synthesis: &mut LocalSynthesis<'_>,
+    provider: &mut dyn Synthesizer,
+    input: SynthesisInput,
+) -> Result<Option<SpeechSegment>> {
+    if !provider.can_pronounce(input.text.value()) {
+        run.skip_segment();
+        return Ok(None);
+    }
+    synthesis.segment(provider, input).map(Some)
+}
+
 fn speak(
     run: &Run,
     engine: &Engine,
@@ -278,10 +294,10 @@ fn speak(
             let synthesis = synthesis
                 .get_or_insert_with(|| engine.local_synthesis(text.source.clone(), cancel.clone()));
             for segment in segments(text.text.value()) {
-                let audio = synthesis.segment(
-                    &mut provider,
-                    speech_input(segment, &text, voice.language, voice.id, 1.0),
-                )?;
+                let input = speech_input(segment, &text, voice.language, voice.id, 1.0);
+                let Some(audio) = voice_segment(run, synthesis, &mut provider, input)? else {
+                    continue;
+                };
                 if playback.borrow().is_none() {
                     *playback.borrow_mut() = Some(Playback::open(KOKORO_PCM, cancel.clone())?);
                 }

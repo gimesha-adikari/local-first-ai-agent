@@ -8,11 +8,12 @@ type Phase = "starting" | "listening" | "thinking" | "speaking" | "interrupting"
 type Setup = { graph: number; devices: { id: string; name: string }[] };
 type Receipt = {
   mode: Mode; startReason: "user_gesture"; stopReason: string; turns: number; interruptions: number;
-  elapsedMs: number; onDevice: boolean; transmittedGroups: number;
+  skippedSegments: number; elapsedMs: number; onDevice: boolean; transmittedGroups: number;
 };
 type Snapshot = {
   phase: Phase; microphoneOpen: boolean; listening: boolean; conversationId: number | null;
-  transcript: string; answer: string; settled: number; notice: string | null; receipt: Receipt | null;
+  transcript: string; answer: string; settled: number; notice: string | null;
+  readingNotice: string | null; receipt: Receipt | null;
 };
 
 const phaseLabel: Record<Phase, string> = {
@@ -199,12 +200,14 @@ export default function LiveVoice({ conversationId, onSettled, onOpen }: {
           {view.answer && <p><strong>Assistant</strong> {view.answer}</p>}
         </div>
       )}
+      {view?.readingNotice && <p className="hint" role="status">{view.readingNotice}</p>}
       {view?.conversationId != null && view.settled > 0 && view.conversationId !== conversationId && (
         <button type="button" className="link-button" onClick={() => onOpen(view.conversationId!)}>Open saved chat</button>
       )}
       {view?.receipt && <details className="hint">
         <summary>Session receipt</summary>
-        <p>{view.receipt.mode === "speakers" ? "Speakers" : "Headphones"} · {view.receipt.turns} turns · {view.receipt.interruptions} interruptions</p>
+        <p>{view.receipt.mode === "speakers" ? "Speakers" : "Headphones"} · {view.receipt.turns} turns · {view.receipt.interruptions} interruptions
+          {view.receipt.skippedSegments > 0 && ` · Parts not read aloud: ${view.receipt.skippedSegments}`}</p>
         <p>Started by you · {view.receipt.stopReason.replaceAll("_", " ")} · On device · {view.receipt.transmittedGroups} sent</p>
       </details>}
     </section>

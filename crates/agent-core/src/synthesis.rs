@@ -133,6 +133,11 @@ impl Capability for Synthesize {
 /// of segments. Any future remote implementation must use trusted transport.
 pub trait Synthesizer {
     fn offer(&self) -> &SynthesisOffer;
+    /// Whether this provider's voice can pronounce `text`. Synthesis of text it
+    /// can't pronounce fails, so a caller may skip that text instead.
+    fn can_pronounce(&self, _text: &str) -> bool {
+        true
+    }
     fn synthesize(&mut self, request: Invocation<Synthesize>) -> Result<Pcm>;
 }
 

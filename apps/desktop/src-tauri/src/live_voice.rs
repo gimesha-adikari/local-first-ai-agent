@@ -41,6 +41,7 @@ use crate::{
     speech_process,
 };
 
+const UNREAD_NOTICE: &str = "Part of this reply could not be read aloud.";
 const LEASE: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
 
@@ -96,6 +97,9 @@ struct Session {
     answer: String,
     turns: u32,
     interruptions: u32,
+    skipped_segments: u32,
+    /// Whether the reply on screen has a part that wasn't read aloud.
+    partly_unread: bool,
     settled: u32,
     notice: Option<String>,
     closing: bool,
@@ -118,6 +122,7 @@ struct Receipt {
     stop_reason: TerminalReason,
     turns: u32,
     interruptions: u32,
+    skipped_segments: u32,
     elapsed_ms: u64,
     on_device: bool,
     transmitted_groups: u64,
@@ -134,6 +139,7 @@ pub(crate) struct Snapshot {
     answer: String,
     settled: u32,
     notice: Option<String>,
+    reading_notice: Option<&'static str>,
     receipt: Option<Receipt>,
     #[cfg(test)]
     metrics: Metrics,
@@ -160,6 +166,8 @@ impl Run {
                 answer: String::new(),
                 turns: 0,
                 interruptions: 0,
+                skipped_segments: 0,
+                partly_unread: false,
                 settled: 0,
                 notice: None,
                 closing: false,
@@ -319,6 +327,7 @@ impl Run {
         state.turns += 1;
         state.transcript.clear();
         state.answer.clear();
+        state.partly_unread = false;
         self.allow_samples(&state);
         Some(cancel)
     }
@@ -334,6 +343,28 @@ impl Run {
         }
     }
 
+    /// Count a reply segment that stays visible but was not read aloud.
+    fn skip_segment(&self) {
+        let mut state = self.state();
+        state.skipped_segments += 1;
+        state.partly_unread = true;
+    }
+
+    /// A failed turn ends the session with its truthful message, unless the
+    /// failure is only the echo of an interruption.
+    fn fail_turn(&self, error: InferenceError, cancel: &Cancellation) {
+        if self.lease.control().is_active()
+            && !(error.code == ErrorCode::Cancelled && cancel.is_cancelled())
+        {
+            let reason = if error.code == ErrorCode::Busy {
+                TerminalReason::ResourceBusy
+            } else {
+                TerminalReason::ProviderError
+            };
+            self.end(reason, Some(error.message));
+        }
+    }
+
     fn snapshot(&self) -> Snapshot {
         let state = self.state();
         Snapshot {
@@ -345,6 +376,7 @@ impl Run {
             answer: state.answer.clone(),
             settled: state.settled,
             notice: state.notice.clone(),
+            reading_notice: state.partly_unread.then_some(UNREAD_NOTICE),
             #[cfg(test)]
             metrics: state.metrics.clone(),
             receipt: state.closed.map(|receipt| Receipt {
@@ -353,6 +385,7 @@ impl Run {
                 stop_reason: receipt.reason,
                 turns: state.turns,
                 interruptions: state.interruptions,
+                skipped_segments: state.skipped_segments,
                 elapsed_ms: receipt.elapsed_ms,
                 on_device: true,
                 transmitted_groups: receipt.usage.transmitted_groups,
@@ -367,6 +400,7 @@ impl Run {
         state.closed = Some(receipt);
         state.transcript.clear();
         state.answer.clear();
+        state.partly_unread = false;
         if state.notice.is_none() {
             state.notice = match receipt.reason {
                 TerminalReason::UserStopped => None,
@@ -624,16 +658,8 @@ fn run_session(
                     ..Metrics::default()
                 };
             }
-            if let Err(error) = turn::process(run, engine, speech, utterance.audio, &cancel)
-                && run.lease.control().is_active()
-                && !(error.code == ErrorCode::Cancelled && cancel.is_cancelled())
-            {
-                let reason = if error.code == ErrorCode::Busy {
-                    TerminalReason::ResourceBusy
-                } else {
-                    TerminalReason::ProviderError
-                };
-                run.end(reason, Some(error.message));
+            if let Err(error) = turn::process(run, engine, speech, utterance.audio, &cancel) {
+                run.fail_turn(error, &cancel);
             }
             run.finish_turn(run.lease.control().is_active());
         }
@@ -696,6 +722,17 @@ pub(crate) fn voice_conversation_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_core::{
+        capability::Invocation,
+        classification::{Labels, SYSTEM_TEXT},
+        live::LiveEvent,
+        synthesis::{KOKORO_PCM, Pcm, SynthesisOffer, Synthesize, Synthesizer},
+    };
+    use engine::{
+        BackgroundTask, BlockingTask, Platform,
+        synthesis::{kokoro_offer, segments, speech_input},
+    };
+    use zeroize::Zeroizing;
 
     #[test]
     fn receipt_serializes_only_the_session_metadata() {
@@ -705,6 +742,7 @@ mod tests {
             stop_reason: TerminalReason::Revoked,
             turns: 2,
             interruptions: 1,
+            skipped_segments: 3,
             elapsed_ms: 1250,
             on_device: true,
             transmitted_groups: 0,
@@ -713,9 +751,171 @@ mod tests {
             serde_json::to_value(receipt).unwrap(),
             serde_json::json!({
                 "mode": "headphones", "startReason": "user_gesture", "stopReason": "revoked",
-                "turns": 2, "interruptions": 1, "elapsedMs": 1250, "onDevice": true,
-                "transmittedGroups": 0
+                "turns": 2, "interruptions": 1, "skippedSegments": 3, "elapsedMs": 1250,
+                "onDevice": true, "transmittedGroups": 0
             })
         );
+    }
+
+    struct TestHost;
+
+    impl Platform for TestHost {
+        fn spawn_blocking(&self, task: BlockingTask) {
+            drop(std::thread::spawn(task));
+        }
+
+        fn spawn(&self, task: BackgroundTask) {
+            drop(tauri::async_runtime::spawn(task));
+        }
+
+        fn available_memory(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    fn engine() -> Engine {
+        Engine::new(
+            Arc::new(TestHost),
+            Arc::new(inference::InferenceWorker::spawn(inference::LlamaProvider::default).unwrap()),
+            storage::SqliteStore::open_test_fixture(std::path::Path::new(":memory:")).unwrap(),
+            ":memory:".into(),
+        )
+        .unwrap()
+    }
+
+    fn session(engine: &Engine) -> Arc<Run> {
+        open_run(engine, VoiceMode::Speakers, None, UserGesture::confirmed()).unwrap()
+    }
+
+    fn close(run: &Run) -> Snapshot {
+        let Some(LiveEvent::SessionClosed { receipt }) =
+            tauri::async_runtime::block_on(run.lease.next_event())
+        else {
+            panic!("missing terminal event");
+        };
+        run.finish_session(receipt);
+        run.snapshot()
+    }
+
+    /// Reads what the English voice can, or fails every request when told to.
+    struct FixtureVoice {
+        offer: SynthesisOffer,
+        failure: Option<(ErrorCode, &'static str)>,
+        spoken: Vec<String>,
+    }
+
+    impl FixtureVoice {
+        fn new(failure: Option<(ErrorCode, &'static str)>) -> Self {
+            Self {
+                offer: kokoro_offer(),
+                failure,
+                spoken: Vec::new(),
+            }
+        }
+    }
+
+    impl Synthesizer for FixtureVoice {
+        fn offer(&self) -> &SynthesisOffer {
+            &self.offer
+        }
+
+        fn can_pronounce(&self, text: &str) -> bool {
+            kokoro_process::pronounceable(text, &Default::default())
+        }
+
+        fn synthesize(&mut self, request: Invocation<Synthesize>) -> Result<Pcm> {
+            if let Some((code, message)) = self.failure {
+                return Err(InferenceError::new(code, message));
+            }
+            self.spoken.push(request.input.text.value().to_string());
+            Ok(Pcm {
+                samples: Zeroizing::new(vec![1; 2_400]),
+                format: KOKORO_PCM,
+            })
+        }
+    }
+
+    /// Run one reply through the voice segment step. `true` marks audio.
+    fn read_reply(
+        engine: &Engine,
+        run: &Run,
+        cancel: &Cancellation,
+        voice: &mut FixtureVoice,
+        reply: &str,
+    ) -> Result<Vec<bool>> {
+        let labels = Labels::from_source(SYSTEM_TEXT);
+        let text = engine.spoken_voice_sentence(reply, 1, &labels)?;
+        let mut synthesis = engine.local_synthesis(text.source.clone(), cancel.clone());
+        segments(text.text.value())
+            .map(|segment| {
+                let input = speech_input(segment, &text, "en", "af_maple", 1.0);
+                turn::voice_segment(run, &mut synthesis, voice, input).map(|audio| audio.is_some())
+            })
+            .collect()
+    }
+
+    const MIXED_REPLY: &str = "The first part. 你好世界。 Then visit the Île.";
+
+    #[test]
+    fn an_unreadable_segment_is_skipped_and_later_segments_are_still_spoken() {
+        let engine = engine();
+        let run = session(&engine);
+        let cancel = run.start_turn().unwrap();
+        let mut voice = FixtureVoice::new(None);
+        let heard = read_reply(&engine, &run, &cancel, &mut voice, MIXED_REPLY).unwrap();
+        assert_eq!(heard, [true, false, true]);
+        assert_eq!(voice.spoken, ["The first part.", "Then visit the Île."]);
+        assert!(run.lease.control().is_active() && !cancel.is_cancelled());
+        let snapshot = run.snapshot();
+        assert_eq!(snapshot.reading_notice, Some(UNREAD_NOTICE));
+        assert!(snapshot.notice.is_none() && snapshot.receipt.is_none());
+    }
+
+    #[test]
+    fn a_synthesis_failure_still_ends_the_session_with_its_message() {
+        for failure in [
+            (ErrorCode::TimedOut, "Local speech synthesis took too long."),
+            (
+                ErrorCode::GenerationFailed,
+                "Kokoro could not produce audio for this text.",
+            ),
+        ] {
+            let engine = engine();
+            let run = session(&engine);
+            let cancel = run.start_turn().unwrap();
+            let mut voice = FixtureVoice::new(Some(failure));
+            let error = read_reply(&engine, &run, &cancel, &mut voice, MIXED_REPLY).unwrap_err();
+            assert_eq!(error.code, failure.0);
+            run.fail_turn(error, &cancel);
+            assert!(!run.lease.control().is_active());
+            let closed = close(&run);
+            assert_eq!(closed.notice.as_deref(), Some(failure.1));
+            let receipt = closed.receipt.unwrap();
+            assert!(matches!(receipt.stop_reason, TerminalReason::ProviderError));
+            assert_eq!(receipt.skipped_segments, 0);
+        }
+    }
+
+    #[test]
+    fn the_receipt_counts_skipped_segments_across_turns() {
+        let engine = engine();
+        let run = session(&engine);
+        let cancel = run.start_turn().unwrap();
+        let mut voice = FixtureVoice::new(None);
+        read_reply(&engine, &run, &cancel, &mut voice, "你好。 Done. Москва.").unwrap();
+        // The reply text stays on screen while listening, and so does the notice.
+        run.finish_turn(true);
+        assert_eq!(run.snapshot().reading_notice, Some(UNREAD_NOTICE));
+        let cancel = run.start_turn().unwrap();
+        assert_eq!(run.snapshot().reading_notice, None);
+        read_reply(&engine, &run, &cancel, &mut voice, "All readable.").unwrap();
+        assert_eq!(run.snapshot().reading_notice, None);
+        read_reply(&engine, &run, &cancel, &mut voice, "Αθήνα.").unwrap();
+        run.finish_turn(true);
+        run.end(TerminalReason::UserStopped, None);
+        let closed = close(&run);
+        assert!(closed.notice.is_none() && closed.reading_notice.is_none());
+        let receipt = closed.receipt.unwrap();
+        assert_eq!((receipt.turns, receipt.skipped_segments), (2, 3));
     }
 }
