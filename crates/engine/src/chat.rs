@@ -46,6 +46,7 @@ use crate::{
     network::NetworkBoundary,
     policy::Policy,
     semantic::SemanticState,
+    voice_reply::{VOICE_INSTRUCTIONS, VOICE_MAX_TOKENS, spoken_prefix},
 };
 
 #[path = "attachment_turn.rs"]
@@ -101,6 +102,9 @@ const VOICE_THREADS: GenerationThreads = GenerationThreads {
 /// be interrupted. Other Chat callers finalize as soon as generation ends.
 pub trait VoiceOutput: ChatEventSink {
     fn fitted(&self, labels: Labels);
+    /// The reply reached the token limit, so only its first `speakable` bytes
+    /// are spoken. The saved and shown text stay whole. Called before `drain`.
+    fn capped(&self, speakable: usize);
     fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
@@ -679,7 +683,7 @@ impl crate::live::voice::VoiceTurn<'_> {
                 id,
                 TurnAction::SendDictation(content),
                 ChatOptions {
-                    max_tokens: Some(256),
+                    max_tokens: Some(VOICE_MAX_TOKENS),
                     ..ChatOptions::default()
                 },
                 output,
@@ -983,6 +987,7 @@ impl ChatRuntime {
             )),
             (None, None) => None,
         };
+        let voice = self.voice_output.is_some();
         let store = Arc::clone(&self.database);
         let preparation = cancellation.clone();
         let (mut turn, context, sources, memories, coverage, deterministic) = self
@@ -1061,7 +1066,9 @@ impl ChatRuntime {
                             db.begin_routed_remote_chat(id, action, model_name.as_deref(), route)?
                         }
                     },
-                    (None, None) => match recipe {
+                    // A spoken reply keeps no replay recipe: Continue would
+                    // rebuild its prompt without the voice instructions.
+                    (None, None) => match recipe.filter(|_| !voice) {
                         Some((model_id, settings)) => db.begin_chat_attempt(
                             id,
                             action,
@@ -1125,6 +1132,14 @@ impl ChatRuntime {
                 turn.history.system.push_str("\n\n");
             }
             turn.history.system.push_str(MEMORY_INSTRUCTIONS);
+        }
+        // The app's own wording about form: it follows every other instruction
+        // and adds no source to the receipt.
+        if self.voice_output.is_some() {
+            if !turn.history.system.is_empty() {
+                turn.history.system.push_str("\n\n");
+            }
+            turn.history.system.push_str(VOICE_INSTRUCTIONS);
         }
         candidates.knowledge = sources
             .iter()
@@ -1440,6 +1455,9 @@ impl ChatRuntime {
         };
         assistant.content = content;
         let interrupted = if let Some(output) = &self.voice_output {
+            if generated.reason == FinishReason::TokenLimit {
+                output.capped(spoken_prefix(&assistant.content));
+            }
             output.drain().await;
             cancellation.is_cancelled() || generated.reason == FinishReason::Cancelled
         } else {

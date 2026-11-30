@@ -88,6 +88,7 @@ pub(crate) struct Seen {
     /// Evidence instructions the adapter appends to the system prompt.
     pub(crate) instructions: String,
     pub(crate) threads: Option<GenerationThreads>,
+    pub(crate) max_tokens: u32,
 }
 
 #[derive(Clone, Default)]
@@ -127,6 +128,7 @@ impl InferenceProvider for Scripted {
     ) -> Result<GenerationStats> {
         self.0.0.lock().unwrap().push(Seen {
             threads: request.threads,
+            max_tokens: request.max_tokens,
             prompt: request.prompt.clone(),
             system: request.history.system.clone(),
             history_turns: request.history.turns.len(),
@@ -178,6 +180,11 @@ impl InferenceProvider for Scripted {
                 text: "Opened in 2026 [S1]. Also [S7] and [S2, S9].".into(),
             })?;
             FinishReason::EndOfGeneration
+        } else if request.prompt.contains("past the cap") {
+            for piece in ["Paris is lovely. It sits", " on the"] {
+                emit(TextDelta { text: piece.into() })?;
+            }
+            FinishReason::TokenLimit
         } else if request.prompt == "Truncate this answer" {
             emit(TextDelta {
                 text: "Prefix".into(),

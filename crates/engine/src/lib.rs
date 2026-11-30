@@ -52,6 +52,7 @@ pub mod synthesis_assets;
 pub mod translation;
 pub mod usage;
 pub mod visual;
+mod voice_reply;
 
 use credentials::{CredentialSource, NoSecureStorage};
 use knowledge::KnowledgeImports;

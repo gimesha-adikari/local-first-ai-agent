@@ -773,7 +773,7 @@ mod tests {
         }
     }
 
-    fn engine() -> Engine {
+    pub(super) fn engine() -> Engine {
         Engine::new(
             Arc::new(TestHost),
             Arc::new(inference::InferenceWorker::spawn(inference::LlamaProvider::default).unwrap()),
@@ -783,7 +783,7 @@ mod tests {
         .unwrap()
     }
 
-    fn session(engine: &Engine) -> Arc<Run> {
+    pub(super) fn session(engine: &Engine) -> Arc<Run> {
         open_run(engine, VoiceMode::Speakers, None, UserGesture::confirmed()).unwrap()
     }
 

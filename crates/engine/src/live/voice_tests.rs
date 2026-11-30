@@ -225,6 +225,8 @@ fn playback_can_interrupt_a_saved_turn_after_decode_has_ended() {
             assert!(labels.contains(TRANSCRIPT));
         }
 
+        fn capped(&self, _: usize) {}
+
         fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             Box::pin(async {
                 let conversation = self.store.lock().unwrap().get(self.id).unwrap();
@@ -295,6 +297,7 @@ fn only_voice_turns_split_prompt_and_decode_threads() {
     }
     impl VoiceOutput for Output {
         fn fitted(&self, _: Labels) {}
+        fn capped(&self, _: usize) {}
 
         fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             Box::pin(async {})
@@ -349,4 +352,165 @@ fn only_voice_turns_split_prompt_and_decode_threads() {
         .map(|seen| seen.threads)
         .collect();
     assert_eq!(seen, [None, split, split, None]);
+}
+
+/// Records what a voice turn tells its speech output, in order.
+#[derive(Default)]
+struct Spoken(std::sync::Mutex<Vec<String>>);
+
+impl crate::chat::ChatEventSink for Spoken {
+    fn send(&self, _: crate::chat::ChatEvent) {}
+}
+
+impl crate::chat::VoiceOutput for Spoken {
+    fn fitted(&self, _: Labels) {}
+
+    fn capped(&self, speakable: usize) {
+        self.0.lock().unwrap().push(format!("capped {speakable}"));
+    }
+
+    fn drain(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            self.0.lock().unwrap().push("drain".into());
+        })
+    }
+}
+
+fn typed(engine: &crate::Engine, id: ConversationId, content: &str) -> agent_core::chat::Message {
+    futures_executor::block_on(engine.send_message(
+        id,
+        content.into(),
+        crate::chat::ChatOptions::default(),
+        std::sync::Arc::new(Spoken::default()),
+    ))
+    .unwrap()
+}
+
+fn voiced(
+    engine: &crate::Engine,
+    lease: &crate::live::LiveSession,
+    id: ConversationId,
+    content: &str,
+) -> (agent_core::chat::Message, Vec<String>) {
+    use agent_core::{
+        audio::{microphone_labels, transcript_labels},
+        classification::{Classified, TRANSCRIPT},
+        inference::Cancellation,
+    };
+
+    let turn = engine.reserve_voice_turn(lease).unwrap();
+    let output = std::sync::Arc::new(Spoken::default());
+    let labels = transcript_labels(&microphone_labels());
+    let reply = futures_executor::block_on(turn.reply(
+        id,
+        Classified::derived(content.into(), [&labels], TRANSCRIPT),
+        output.clone(),
+        Cancellation::default(),
+    ))
+    .unwrap();
+    let events = output.0.lock().unwrap().clone();
+    (reply, events)
+}
+
+fn loaded() -> (crate::tests::Harness, crate::live::LiveSession) {
+    let harness = crate::tests::harness();
+    let settings = agent_core::chat::ModelSettings::recommended(1024);
+    futures_executor::block_on(harness.engine.load_model(harness.model, settings)).unwrap();
+    let lease = harness
+        .engine
+        .open_voice_session(
+            crate::live::UserGesture::confirmed(),
+            Duration::from_secs(10),
+            || true,
+        )
+        .unwrap();
+    (harness, lease)
+}
+
+#[test]
+fn only_voice_turns_ask_for_a_short_spoken_reply() {
+    use crate::voice_reply::{VOICE_INSTRUCTIONS, VOICE_MAX_TOKENS};
+
+    let (harness, lease) = loaded();
+    let engine = &harness.engine;
+    let own = "Always call me Sam.";
+    let id = engine.create_conversation().unwrap().id;
+    engine.set_system_prompt(id, own).unwrap();
+    typed(engine, id, "Typed before voice.");
+    voiced(engine, &lease, id, "Spoken question.");
+    typed(engine, id, "Typed after voice.");
+    let plain = engine.create_conversation().unwrap().id;
+    let (reply, _) = voiced(engine, &lease, plain, "Spoken without instructions.");
+
+    let seen = harness.script.seen();
+    let saved = seen[0].max_tokens;
+    assert!(saved > VOICE_MAX_TOKENS);
+    assert_eq!(
+        seen.iter()
+            .map(|seen| (seen.system.clone(), seen.max_tokens))
+            .collect::<Vec<_>>(),
+        [
+            (own.to_owned(), saved),
+            (format!("{own}\n\n{VOICE_INSTRUCTIONS}"), VOICE_MAX_TOKENS),
+            (own.to_owned(), saved),
+            (VOICE_INSTRUCTIONS.to_owned(), VOICE_MAX_TOKENS),
+        ]
+    );
+    for part in [
+        "one to three short",
+        "lists",
+        "markdown",
+        "URLs",
+        "more detail",
+    ] {
+        assert!(VOICE_INSTRUCTIONS.contains(part), "missing {part}");
+    }
+    assert_eq!(engine.get_conversation(id).unwrap().system_prompt, own);
+    // The app's own wording adds nothing to the receipt.
+    let receipts = engine
+        .store()
+        .lock()
+        .unwrap()
+        .intelligence_receipts(reply.id)
+        .unwrap();
+    assert!(
+        receipts[0]["used"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["kind"] != "system_prompt")
+    );
+}
+
+#[test]
+fn a_capped_voice_reply_is_kept_whole_and_spoken_to_its_last_sentence() {
+    use agent_core::chat::GenerationState;
+
+    let (harness, lease) = loaded();
+    let engine = &harness.engine;
+    let id = engine.create_conversation().unwrap().id;
+    let (finished, events) = voiced(engine, &lease, id, "A spoken question.");
+    assert_eq!(finished.state, GenerationState::Complete);
+    assert_eq!(events, ["drain"]);
+
+    let (reply, events) = voiced(engine, &lease, id, "Run past the cap");
+    let whole = "Paris is lovely. It sits on the";
+    assert_eq!(
+        events,
+        [
+            format!("capped {}", "Paris is lovely.".len()),
+            "drain".into()
+        ]
+    );
+    assert_eq!(reply.state, GenerationState::Truncated);
+    assert_eq!(reply.content, whole);
+    let saved = engine.get_conversation(id).unwrap().messages;
+    assert_eq!(saved.last().unwrap().content, whole);
+    // Continue would replay the prompt without the voice instruction, so a
+    // spoken reply doesn't offer it.
+    assert!(engine.continuation_remaining(id, reply.id).is_err());
+
+    let reply = typed(engine, id, "Run past the cap");
+    assert_eq!(reply.state, GenerationState::Truncated);
+    assert_eq!(engine.continuation_remaining(id, reply.id).unwrap(), 3);
 }

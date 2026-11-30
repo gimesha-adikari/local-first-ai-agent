@@ -209,6 +209,15 @@ impl VoiceOutput for Output {
         self.text.lock().expect("voice answer output").labels = Some(labels);
     }
 
+    // Only the speech buffer shrinks; the screen and saved text are separate.
+    fn capped(&self, speakable: usize) {
+        self.text
+            .lock()
+            .expect("voice answer output")
+            .text
+            .truncate(speakable);
+    }
+
     fn drain(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {
             self.generation_done.store(true, Ordering::Release);
@@ -324,4 +333,29 @@ fn speak(
     drop(playback.borrow_mut().take());
     drop(provider);
     produced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::tests, *};
+
+    #[test]
+    fn a_capped_reply_shortens_speech_and_leaves_the_screen_text() {
+        let engine = tests::engine();
+        let output = Output::new(tests::session(&engine), Cancellation::default());
+        for text in ["Paris is lovely. It sits", " on the"] {
+            output.send(ChatEvent::Delta {
+                id: 1,
+                text: text.into(),
+            });
+        }
+        output.capped("Paris is lovely.".len());
+
+        let speech = output.text.lock().unwrap();
+        assert_eq!(speech.text.as_str(), "Paris is lovely.");
+        assert_eq!(
+            output.run.state().answer.as_str(),
+            "Paris is lovely. It sits on the"
+        );
+    }
 }

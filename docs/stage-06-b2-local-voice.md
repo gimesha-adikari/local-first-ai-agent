@@ -79,3 +79,66 @@ A real-model check of the implemented path without Kokoro (1011-token prompt,
 3.4–3.9 for typed Chat against 1.99 for voice. Median decoding alone was
 about 28 tokens/s against 23, so the split decodes more slowly until
 synthesis starts. The real-app voice fixture was not rerun on this change.
+
+## Short voice replies
+
+A voice turn appends this after the conversation's instructions:
+
+> Speak briefly. Give the direct answer in one to three short sentences, with
+> no lists, markdown, headings or URLs. If more detail would help, offer it in
+> a few words instead of giving it. When the user asks for more, share new
+> facts in a few plain sentences.
+
+Its generation cap is 120 tokens, replacing the 256 given above. Typed Chat
+and Read aloud are unchanged, and the instruction adds no receipt source.
+
+When a reply reaches the cap, speech stops after the last complete sentence; a
+reply without one is spoken whole. Periods in decimals, common titles and
+abbreviations, initials and list numbers don't end a sentence. The saved and
+on-screen text stay as generated. The cap is known only when generation ends,
+so text already queued for speech stays queued: the streaming splitter still
+breaks after "Dr. " and inside a sentence longer than 180 characters. A spoken
+reply keeps no continuation state, so Continue is not offered for it:
+continuing would rebuild the prompt without the voice instruction.
+
+The cap leaves room for an answer several sentences long. In earlier runs
+speech averaged 15 characters a second and replies 5 characters a token. Two
+replies forced to the cap held 34 and 36 s of speech and took 42 s from first
+to last audio; 256-token replies below held about 70 s.
+
+### Wording
+
+The wording was chosen on LFM2.5-1.2B Q4_K_M outside the app, with six
+questions at temperature 0 (once) and 0.7 (three seeds). The final text stayed
+within three sentences in all 24 samples and never offered more detail. A first
+wording that quoted an example offer added an offer to all 20 first-turn
+samples, ran to six sentences, and in the app lengthened "What is the capital of
+France?" from one spoken sentence to three or four. In the app, the follow-up
+"Can you tell me more about that?" drew two or three sentences, shorter than
+the first answer (27 and 34 tokens against 49, n=2). Other models were not
+tried.
+
+### Measurements
+
+The real-app voice fixture ran `6d249e4` and this change alternately on the
+i5-8500, with the opening cut absent from both, 4/2 voice threads, temperature
+0, no conversation instructions, Whisper Base, synthetic speech and virtual
+PipeWire routes. Medians with ranges, n=3. Silences are monitor gaps over
+400 ms between first and last audio.
+
+| Measure | Capital, before | Capital, after | "Tell me about Paris.", before | after |
+| --- | ---: | ---: | ---: | ---: |
+| End of speech → first token | 1.98 s (1.97–1.98) | 2.38 s (2.38–2.39) | 1.97 s (1.95–1.97) | 2.32 s (2.31–2.34) |
+| End of speech → first audio | 5.65 s (5.65–5.65) | 5.73 s (5.69–5.82) | 11.69 s (11.01–13.66) | 9.22 s (9.05–9.33) |
+| First → last audio | 1.64 s (1.64–1.64) | 1.64 s (1.56–1.64) | 96.5 s (93.2–99.1) | 15.4 s (13.8–17.9) |
+| Silences, count | 0 | 0 | 10 (7–10) | 1 (1–1) |
+| Silences, total | 0 s | 0 s | 27.2 s (26.1–28.5) | 2.2 s (2.2–4.1) |
+| Reply tokens | 9 | 7 | 256 | 43 (43–50) |
+| Speech ended on a complete sentence | 3 of 3 | 3 of 3 | 0 of 3 | 3 of 3 |
+
+The instruction adds about 66 prompt tokens, and the first token arrived about
+0.35–0.4 s later. The shorter Paris reply has less silence because there is
+less of it; one pause of 2.2–4.1 s remained, and synthesis speed is unchanged.
+The third "before" Paris run played its whole reply and then stopped with "The
+microphone indicator is no longer visible"; its values are included and the
+cause was not examined.
