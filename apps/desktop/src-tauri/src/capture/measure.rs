@@ -179,7 +179,8 @@ fn begin(engine: &Arc<Engine>, screen: &mut Screen) -> Watching {
             control.source_ended();
         }
     });
-    listed.blocking_recv().expect("node listed");
+    listed.blocking_recv().expect("stream running");
+    watch.screen_shared();
     Watching {
         session,
         watch,
@@ -658,6 +659,31 @@ fn peak_during<T>(stage: &str, run: impl FnOnce() -> T) -> T {
         );
         value
     })
+}
+
+/// The monitor reports a share only once its stream runs, and a still
+/// screen's picture then arrives. No model is needed.
+#[test]
+#[ignore = "needs the synthetic screen session"]
+fn measure_ready() {
+    let engine = engine();
+    let mut screen = Screen::open();
+    screen.show(&asks()[0].screen);
+    for run in 1..=7 {
+        let began = Instant::now();
+        let watching = begin(&engine, &mut screen);
+        let running = began.elapsed();
+        let first_frame = until(Duration::from_secs(10), "a frame", || {
+            watching.watch.frames().holds_frame()
+        });
+        assert!(watching.session.control().is_active());
+        println!(
+            "RESULT ready run={run} running_ms={:.1} then_frame_ms={:.1}",
+            running.as_secs_f64() * 1000.0,
+            first_frame.as_secs_f64() * 1000.0
+        );
+        end(watching, &mut screen);
+    }
 }
 
 /// (e) Peak memory of this process and its helpers while watching with the

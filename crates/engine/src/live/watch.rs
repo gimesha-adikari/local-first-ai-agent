@@ -1,6 +1,7 @@
 //! Screen watching with the vision model kept ready. Watching is the screen
-//! lease: the model is loaded when it starts, and everything here ends with it.
-//! No lease means no helper process and no frame.
+//! lease: the model is loaded once the host says the screen is shared, and
+//! everything here ends with the lease. No lease means no helper process and no
+//! frame.
 //!
 //! One thread owns the model for the length of a watch, so the helper is
 //! started, kept, asked and stopped from the same place. Another follows the
@@ -176,6 +177,8 @@ impl ScreenFrames {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ModelState {
+    /// The screen is not shared yet, so nothing has been opened or started.
+    AwaitingScreen,
     Loading,
     Ready,
     /// It could not be loaded. Watching goes on until the user stops it, and
@@ -256,6 +259,17 @@ impl Watch {
     fn check(&self) -> Result<()> {
         if self.live() { Ok(()) } else { Err(ended()) }
     }
+
+    /// Wait for the screen to be shared. False if watching ended first.
+    fn shared_screen(&self) -> bool {
+        while self.live() {
+            if self.state().model != ModelState::AwaitingScreen {
+                return true;
+            }
+            thread::sleep(self.pace.poll);
+        }
+        false
+    }
 }
 
 /// How a question reached the host.
@@ -335,6 +349,15 @@ impl ScreenWatch {
         self.shared.lease
     }
 
+    /// The share the user allowed is granted and running: start loading the
+    /// model. Nothing is opened or started before this.
+    pub fn screen_shared(&self) {
+        let mut state = self.shared.state();
+        if state.model == ModelState::AwaitingScreen {
+            state.model = ModelState::Loading;
+        }
+    }
+
     pub fn status(&self) -> WatchStatus {
         let (model, preload) = {
             let state = self.shared.state();
@@ -375,8 +398,9 @@ impl Drop for ScreenWatch {
 }
 
 impl Engine {
-    /// Start the vision model for a screen watch the user has allowed. It
-    /// loads in the background; [`ScreenWatch::status`] says where it stands.
+    /// Prepare the vision model of a screen watch the user has allowed. Once
+    /// [`ScreenWatch::screen_shared`] is called it loads in the background;
+    /// [`ScreenWatch::status`] says where it stands.
     pub fn watch_screen(
         self: &Arc<Self>,
         session: &LiveSession,
@@ -411,7 +435,7 @@ impl Engine {
             frames: ScreenFrames::default(),
             ending: Cancellation::default(),
             state: Mutex::new(Standing {
-                model: ModelState::Loading,
+                model: ModelState::AwaitingScreen,
                 preload: None,
                 name: None,
             }),
@@ -656,7 +680,7 @@ impl Watch {
                     ));
                 }
                 ModelState::Ended => return Err(ended().into()),
-                ModelState::Loading => {}
+                ModelState::AwaitingScreen | ModelState::Loading => {}
             }
             if began.elapsed() >= self.pace.ready {
                 return Err(InferenceError::new(
@@ -692,6 +716,9 @@ fn keep(engine: &Engine, watch: &Watch, loader: VisionLoader, jobs: &Receiver<Jo
     // Declared first, so the model is released before the end is announced,
     // however this thread ends.
     let _over = Over(watch);
+    if !watch.shared_screen() {
+        return;
+    }
     {
         let mut parts = prepare(watch, loader);
         let mut kept = Instant::now();

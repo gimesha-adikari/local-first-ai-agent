@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run one measurement inside the disposable screen session, with no network.
 # Usage: run.sh <test binary> <evidence directory> <model profile directory> <part>
-# <part> is revocation, idle, asks, cancel or memory. The evidence directory
+# <part> is ready, revocation, idle, asks, cancel or memory. The evidence directory
 # holds asks.json and screens/. For `memory`, AGENT_MEASURE_CHAT_MODEL names a
 # local chat model.
 set -eu

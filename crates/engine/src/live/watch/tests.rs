@@ -34,6 +34,8 @@ const WAIT: Duration = Duration::from_secs(5);
 /// What the stand-in model did, seen from the test.
 #[derive(Default)]
 struct Seen {
+    /// Times the model's files were looked for and opened.
+    opened: AtomicU32,
     loads: AtomicU32,
     kept: AtomicU32,
     released: AtomicBool,
@@ -148,7 +150,9 @@ fn parts(load: Load, answer: Answer) -> (VisionLoader, Arc<Seen>) {
         load,
         answer,
     };
+    let opening = Arc::clone(&seen);
     let loader: VisionLoader = Box::new(move |_| {
+        opening.opened.fetch_add(1, Ordering::SeqCst);
         Ok((
             Box::new(model) as Box<dyn WatchedVision>,
             Box::new(reader) as Box<dyn ScreenReader>,
@@ -235,7 +239,15 @@ struct Watched {
     watch: ScreenWatch,
 }
 
+/// A watch whose screen the host has said is shared.
 fn watched(loader: VisionLoader, lifetime: Duration, keep_every: Duration) -> Watched {
+    let watched = unshared(loader, lifetime, keep_every);
+    watched.watch.screen_shared();
+    watched
+}
+
+/// A watch still waiting for the user's screen choice.
+fn unshared(loader: VisionLoader, lifetime: Duration, keep_every: Duration) -> Watched {
     let engine = Arc::new(harness().engine);
     let session = screen(&engine, LiveSource::PortalScreen, lifetime);
     let watch = engine
@@ -279,6 +291,69 @@ fn watching_loads_the_model_in_the_background_and_says_when_it_is_ready() {
     assert!(!seen.released.load(Ordering::SeqCst));
     // Nothing about watching holds the operation gate.
     assert!(watched.engine.reserve().is_ok());
+}
+
+#[test]
+fn nothing_is_opened_or_loaded_until_the_screen_is_shared() {
+    let (loader, seen) = quick();
+    let watched = unshared(loader, LONG, Duration::from_millis(5));
+    watched.watch.frames().push(frame(1));
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(model(&watched), ModelState::AwaitingScreen);
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.kept.load(Ordering::SeqCst), 0);
+    watched.watch.screen_shared();
+    until("ready", || model(&watched) == ModelState::Ready);
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 1);
+    // The picture that arrived before then is still held.
+    assert!(watched.watch.frames().holds_frame());
+    // Saying so again starts nothing again.
+    watched.watch.screen_shared();
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(model(&watched), ModelState::Ready);
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn watching_that_ends_before_the_screen_is_shared_loads_nothing() {
+    for how in ENDINGS {
+        let (loader, seen) = quick();
+        ends_from(unshared, how, loader, |watched| {
+            assert_eq!(model(watched), ModelState::AwaitingScreen);
+        });
+        // The loader and its model are dropped unused.
+        until("dropped", || Arc::strong_count(&seen) == 1);
+        assert_eq!(seen.opened.load(Ordering::SeqCst), 0, "{how:?}");
+        assert_eq!(seen.loads.load(Ordering::SeqCst), 0, "{how:?}");
+    }
+}
+
+#[test]
+fn a_share_that_arrives_after_watching_ended_loads_nothing() {
+    let (loader, seen) = quick();
+    let watched = unshared(loader, LONG, LONG);
+    assert!(watched.session.control().revoke());
+    watched.watch.screen_shared();
+    assert!(watched.watch.wait_stopped(WAIT));
+    assert_eq!(model(&watched), ModelState::Ended);
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_question_asked_before_the_screen_is_shared_waits_for_the_model() {
+    let (loader, seen) = quick();
+    let watched = unshared(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| ask(&watched).0);
+        thread::sleep(Duration::from_millis(60));
+        assert!(!asking.is_finished());
+        watched.watch.screen_shared();
+        assert!(asking.join().unwrap().answer.is_ok());
+    });
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -337,11 +412,21 @@ const ENDINGS: [Ending; 7] = [
 /// Start watching, end it in the given way, and check that the model is
 /// released, the frame dropped and the lease over.
 fn ends(how: Ending, loader: VisionLoader, seen: &Seen, started: impl FnOnce(&Watched)) {
+    ends_from(watched, how, loader, started);
+    until("released", || seen.released.load(Ordering::SeqCst));
+}
+
+fn ends_from(
+    start: fn(VisionLoader, Duration, Duration) -> Watched,
+    how: Ending,
+    loader: VisionLoader,
+    started: impl FnOnce(&Watched),
+) {
     let lifetime = match how {
         Ending::Expire => Duration::from_millis(300),
         _ => LONG,
     };
-    let watched = watched(loader, lifetime, LONG);
+    let watched = start(loader, lifetime, LONG);
     let frames = watched.watch.frames();
     frames.push(frame(1));
     assert!(frames.holds_frame(), "{how:?}");
@@ -362,7 +447,6 @@ fn ends(how: Ending, loader: VisionLoader, seen: &Seen, started: impl FnOnce(&Wa
         Ending::DropWatch => watch = None,
         Ending::DropSession => session = None,
     }
-    until("released", || seen.released.load(Ordering::SeqCst));
     until("frame dropped", || !frames.holds_frame());
     assert!(!control.is_active(), "{how:?}");
     // A frame arriving late is not kept.

@@ -3,11 +3,31 @@
 
 use std::time::Duration;
 
-use engine::live::{LiveControl, watch::ScreenFrames};
+use engine::live::{
+    LiveControl,
+    watch::{ScreenFrames, ScreenWatch},
+};
 use gtk::glib;
 use tokio::sync::oneshot;
 
 use super::{CaptureError, Permit, open_error, pipewire, portal};
+
+/// Wait for [`hold`] to report the share. Only a granted, running share starts
+/// the screen model; anything else ends watching with nothing opened or loaded.
+pub(crate) async fn start_when_ready(
+    ready: oneshot::Receiver<Result<(), CaptureError>>,
+    watch: &ScreenWatch,
+) -> Result<(), &'static str> {
+    let shared = match ready.await {
+        Ok(shared) => shared.map_err(CaptureError::message),
+        Err(_) => Err("Screen monitoring stopped."),
+    };
+    match shared {
+        Ok(()) => watch.screen_shared(),
+        Err(_) => watch.stop(),
+    }
+    shared
+}
 
 pub(crate) struct HeldScreen {
     pub ready: oneshot::Receiver<Result<(), CaptureError>>,
@@ -105,7 +125,15 @@ mod tests {
         BackgroundTask, BlockingTask, Engine, Platform,
         live::{LiveRequest, LiveSession, UserGesture},
     };
-    use std::{path::Path, sync::Arc};
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+    };
+
+    use engine::live::watch::{ModelState, VisionLoader};
 
     struct TestHost;
 
@@ -171,6 +199,77 @@ mod tests {
             assert_eq!(receipt.reason, TerminalReason::Revoked);
             assert!(session.next_event().await.is_none());
         });
+    }
+
+    /// A loader that counts how often anything was opened for the model.
+    fn counting() -> (VisionLoader, Arc<AtomicU32>) {
+        let opened = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&opened);
+        let loader: VisionLoader = Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(agent_core::inference::InferenceError::new(
+                agent_core::inference::ErrorCode::LoadFailed,
+                "stand-in loader",
+            ))
+        });
+        (loader, opened)
+    }
+
+    #[test]
+    fn consent_that_is_denied_cancelled_or_fails_starts_no_screen_model() {
+        use CaptureError as E;
+        // `None` is a portal worker that went away without answering.
+        for outcome in [
+            Some(E::Denied),
+            Some(E::Cancelled),
+            Some(E::Unavailable),
+            Some(E::Unsupported),
+            Some(E::Timeout),
+            Some(E::Failed),
+            Some(E::Interrupted),
+            None,
+        ] {
+            let engine = Arc::new(engine());
+            let live = open(&engine, Duration::from_secs(30), || true);
+            let (loader, opened) = counting();
+            let watch = engine.watch_screen(&live, loader).unwrap();
+            let (notify, ready) = oneshot::channel();
+            match outcome {
+                Some(error) => assert!(notify.send(Err(error)).is_ok()),
+                None => drop(notify),
+            }
+            let message = tauri::async_runtime::block_on(start_when_ready(ready, &watch))
+                .expect_err("no share");
+            assert_eq!(
+                message,
+                outcome.map_or("Screen monitoring stopped.", CaptureError::message),
+                "{outcome:?}"
+            );
+            assert!(watch.wait_stopped(Duration::from_secs(5)), "{outcome:?}");
+            assert_eq!(watch.status().model, ModelState::Ended, "{outcome:?}");
+            assert!(!live.control().is_active(), "{outcome:?}");
+            assert_eq!(opened.load(Ordering::SeqCst), 0, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn the_screen_model_starts_once_the_share_is_running() {
+        let engine = Arc::new(engine());
+        let live = open(&engine, Duration::from_secs(30), || true);
+        let (loader, opened) = counting();
+        let watch = engine.watch_screen(&live, loader).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(watch.status().model, ModelState::AwaitingScreen);
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+        let (notify, ready) = oneshot::channel();
+        notify.send(Ok(())).unwrap();
+        tauri::async_runtime::block_on(start_when_ready(ready, &watch)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while opened.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(live.control().is_active());
     }
 
     #[test]

@@ -238,8 +238,9 @@ pub(crate) async fn live_session_open(
                 move || sleep.awake(),
             )
             .map_err(open_error)?;
-        // Watching is the lease: the model starts loading with it, and a
-        // session that cannot have one is dropped, which ends it.
+        // Watching is the lease: the model waits for the share to be granted
+        // and running, and a session that cannot have one is dropped, which
+        // ends it.
         let watch = screen
             .then(|| {
                 desktop
@@ -279,10 +280,11 @@ pub(crate) async fn live_session_open(
             let _ = released.await;
             lifecycle.source_released.store(true, Ordering::Release);
         }));
-        ready
-            .await
-            .map_err(|_| "Screen monitoring stopped.")?
-            .map_err(capture::CaptureError::message)?;
+        let watch = active
+            .watch
+            .as_ref()
+            .ok_or("Screen watching could not start.")?;
+        capture::live::start_when_ready(ready, watch).await?;
         active.source_ready.store(true, Ordering::Release);
     }
     Ok(with_voice(&app, &desktop, active.status()))

@@ -890,6 +890,8 @@ pub(crate) struct ScreenNodeWatch {
 const WATCH_FPS: u32 = 5;
 /// How long a failed stream waits for its node's removal to be announced.
 const REMOVAL: Duration = Duration::from_millis(300);
+/// How long an attached screen stream may take to start running.
+const STARTING: Duration = Duration::from_secs(5);
 
 impl ScreenNodeWatch {
     pub(crate) fn removed(&self, id: u32) {
@@ -900,7 +902,8 @@ impl ScreenNodeWatch {
 }
 
 /// Wait for the initial node listing, then hold a stream to the node, keeping
-/// only its latest picture, until the lease ends.
+/// only its latest picture, until the lease ends. `ready` is told once the
+/// stream is running.
 pub(super) fn monitor_screen(
     remote: OwnedFd,
     watch: ScreenNodeWatch,
@@ -916,10 +919,16 @@ pub(super) fn monitor_screen(
             hooks.registry_proxy = list_registry(shared, core, hooks, data)?;
             let started = Instant::now();
             let mut ready = Some(ready);
+            let mut attached = None;
             while control.is_active() {
-                let (error, listed, seen) = {
+                let (error, listed, seen, streaming) = {
                     let state = shared.state.lock().map_err(|_| StreamError::Failed)?;
-                    (state.error, state.listed, state.screen_seen)
+                    (
+                        state.error,
+                        state.listed,
+                        state.screen_seen,
+                        state.streaming,
+                    )
                 };
                 if let Some(error) = error {
                     // The stream may have failed because its node went away,
@@ -938,13 +947,18 @@ pub(super) fn monitor_screen(
                     control.revoke();
                     return Err(StreamError::Disconnected);
                 }
-                if listed && ready.is_some() {
+                if listed && attached.is_none() {
                     attach(shared, core, node, &mut hooks.stream, data)?;
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(());
-                    }
+                    attached = Some(Instant::now());
                 }
-                if ready.is_some() && started.elapsed() >= LISTING {
+                if streaming && let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
+                let late = match attached {
+                    Some(at) => at.elapsed() >= STARTING,
+                    None => started.elapsed() >= LISTING,
+                };
+                if ready.is_some() && late {
                     return Err(StreamError::Timeout);
                 }
                 sleep(shared);
