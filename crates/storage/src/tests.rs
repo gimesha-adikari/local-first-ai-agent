@@ -821,7 +821,7 @@ fn schema_eleven_context_and_memory_reload_with_conservative_labels() {
     store
         .connection
         .execute_batch(
-            "DROP TABLE visual_settings; DROP TABLE chat_attachments; DROP TABLE web_research_settings; DROP TABLE model_downloads;
+            "DROP TABLE cloud_voice_settings; DROP TABLE visual_settings; DROP TABLE chat_attachments; DROP TABLE web_research_settings; DROP TABLE model_downloads;
          ALTER TABLE personal_memories DROP COLUMN provenance; ALTER TABLE personal_memories DROP COLUMN classification;
          DROP TABLE provider_usage; DROP TABLE intelligence_settings; DROP TABLE providers;
          ALTER TABLE models DROP COLUMN artifact_key; DROP TABLE intelligence_receipts;
@@ -879,7 +879,7 @@ fn schema_fourteen_memories_upgrade_without_provenance_and_panel_memories_keep_t
     store
         .connection
         .execute_batch(
-            "DROP TABLE visual_settings; DROP TABLE chat_attachments; DROP TABLE web_research_settings; DROP TABLE model_downloads;
+            "DROP TABLE cloud_voice_settings; DROP TABLE visual_settings; DROP TABLE chat_attachments; DROP TABLE web_research_settings; DROP TABLE model_downloads;
              ALTER TABLE personal_memories DROP COLUMN provenance;
              ALTER TABLE personal_memories DROP COLUMN classification;
              ALTER TABLE intelligence_settings ADD COLUMN local_only INTEGER NOT NULL DEFAULT 1 CHECK (local_only IN (0, 1));

@@ -11,6 +11,7 @@
 //! against any live provider.
 
 mod audio;
+mod config;
 mod protocol;
 mod provider;
 mod state;
@@ -36,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
+pub use self::config::{CloudVoiceConfig, CloudVoiceConfigError};
 use self::{
     provider::{BoundaryLink, Link, Target, Timings, drive},
     state::State,
@@ -70,7 +72,7 @@ const MAX_RECEIPTS: usize = 32;
 const MAX_MODEL: usize = 128;
 
 /// What the person set up. The model identifier has no default.
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloudVoiceSettings {
     /// The server's address, beginning `wss://`.

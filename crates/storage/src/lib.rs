@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 mod agent;
 pub mod attachments;
 pub mod chat_context;
+mod cloud_voice;
 mod continuation;
 mod conversation;
 mod intelligence;
@@ -35,7 +36,7 @@ pub use conversation::{AgentTurnLink, ConversationTurn, TurnKind};
 #[cfg(test)]
 mod agent_tests;
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 const MODEL_COLUMNS: &str = "id, file_name, settings, bundled_resource IS NOT NULL, settings_mode = 'automatic', artifact_key";
 const NEW_TITLE: &str = "New conversation";
 
@@ -197,6 +198,11 @@ impl SqliteStore {
                 .execute_batch(include_str!(
                     "../migrations/020_chat_provider_selection.sql"
                 ))
+                .map_err(sql_error)?;
+        }
+        if version < 21 {
+            transaction
+                .execute_batch(include_str!("../migrations/021_cloud_voice_settings.sql"))
                 .map_err(sql_error)?;
             transaction
                 .pragma_update(None, "user_version", SCHEMA_VERSION)

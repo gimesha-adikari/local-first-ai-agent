@@ -344,7 +344,8 @@ fn opening_a_legacy_profile_with_a_configured_provider_keeps_transport_idle() {
     }
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "ALTER TABLE intelligence_settings ADD COLUMN local_only INTEGER NOT NULL DEFAULT 1 CHECK (local_only IN (0, 1));
+        "DROP TABLE cloud_voice_settings;
+         ALTER TABLE intelligence_settings ADD COLUMN local_only INTEGER NOT NULL DEFAULT 1 CHECK (local_only IN (0, 1));
          PRAGMA user_version = 19;",
     ).unwrap();
     drop(old);

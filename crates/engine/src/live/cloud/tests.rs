@@ -396,6 +396,82 @@ fn phase(session: &CloudVoiceSession, expected: CloudVoicePhase) {
     until("the phase changes", || session.status().phase == expected);
 }
 
+fn switched_on(settings: CloudVoiceSettings) -> CloudVoiceConfig {
+    CloudVoiceConfig {
+        enabled: true,
+        settings: Some(settings),
+    }
+}
+
+#[test]
+fn cloud_voice_is_off_until_the_person_saves_it_on() {
+    let engine = engine();
+    let initial = engine.cloud_voice_config().unwrap();
+    assert!(!initial.enabled);
+    assert!(initial.settings.is_none());
+    let chosen = switched_on(settings());
+    engine.save_cloud_voice_config(&chosen).unwrap();
+    assert_eq!(engine.cloud_voice_config().unwrap(), chosen);
+    // Saving settings grants nothing and opens nothing.
+    assert!(engine.cloud_voice_receipts().is_empty());
+    assert!(!engine.voice_turn_active());
+}
+
+#[test]
+fn only_settings_the_engine_accepts_are_saved() {
+    let engine = engine();
+    let kept = switched_on(settings());
+    engine.save_cloud_voice_config(&kept).unwrap();
+    let plaintext = CloudVoiceSettings {
+        url: "ws://voice.example.test/v1/realtime".into(),
+        ..settings()
+    };
+    for enabled in [true, false] {
+        assert_eq!(
+            engine.save_cloud_voice_config(&CloudVoiceConfig {
+                enabled,
+                settings: Some(plaintext.clone()),
+            }),
+            Err(CloudVoiceConfigError::Settings(
+                CloudVoiceSettingsError::NotSecure
+            ))
+        );
+    }
+    assert_eq!(
+        engine.save_cloud_voice_config(&CloudVoiceConfig {
+            enabled: true,
+            settings: None,
+        }),
+        Err(CloudVoiceConfigError::Missing)
+    );
+    assert_eq!(engine.cloud_voice_config().unwrap(), kept);
+    engine
+        .save_cloud_voice_config(&CloudVoiceConfig::default())
+        .unwrap();
+    assert_eq!(
+        engine.cloud_voice_config().unwrap(),
+        CloudVoiceConfig::default()
+    );
+}
+
+#[test]
+fn the_saved_settings_have_no_place_for_a_key() {
+    let saved = serde_json::to_value(switched_on(settings())).unwrap();
+    assert_eq!(
+        saved,
+        json!({"enabled": true, "settings": {
+            "url": URL, "model": "synthetic-realtime-1", "retention": "provider_policy",
+            "mode": "speakers", "capSeconds": 600,
+        }})
+    );
+    let mut extra = saved.clone();
+    extra["settings"]["apiKey"] = json!("synthetic");
+    assert!(serde_json::from_value::<CloudVoiceConfig>(extra).is_err());
+    let mut extra = saved;
+    extra["apiKey"] = json!("synthetic");
+    assert!(serde_json::from_value::<CloudVoiceConfig>(extra).is_err());
+}
+
 #[test]
 fn an_open_session_counts_as_voice_for_screen_work() {
     let engine = engine();

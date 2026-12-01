@@ -265,7 +265,7 @@ fn schema_twelve_profiles_upgrade_with_local_chat_and_keep_their_models() {
         .unwrap();
         db.connection
             .execute_batch(
-                "DROP TABLE visual_settings; DROP TABLE chat_attachments; DROP TABLE web_research_settings; DROP TABLE model_downloads;
+                "DROP TABLE cloud_voice_settings; DROP TABLE visual_settings; DROP TABLE chat_attachments; DROP TABLE web_research_settings; DROP TABLE model_downloads;
          ALTER TABLE personal_memories DROP COLUMN provenance; ALTER TABLE personal_memories DROP COLUMN classification;
          DROP TABLE provider_usage; DROP TABLE intelligence_settings; DROP TABLE providers;
                  ALTER TABLE models DROP COLUMN artifact_key; PRAGMA user_version = 12;",
@@ -304,7 +304,8 @@ fn schema_nineteen_migrates_the_effective_chat_target() {
             let saved = db.save_provider(None, &settings()).unwrap();
             db.connection
                 .execute_batch(
-                    "DROP TABLE intelligence_settings;
+                    "DROP TABLE cloud_voice_settings;
+                     DROP TABLE intelligence_settings;
                      CREATE TABLE intelligence_settings (
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          local_only INTEGER NOT NULL DEFAULT 1 CHECK (local_only IN (0, 1)),

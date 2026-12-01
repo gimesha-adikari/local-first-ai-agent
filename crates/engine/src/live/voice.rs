@@ -29,7 +29,7 @@ const MAX_TURN_MS: usize = 15_000;
 const MAX_TURN: usize = CAPTURE_RATE * MAX_TURN_MS / 1000;
 const RMS_THRESHOLD: i64 = 350;
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceMode {
     Speakers,
