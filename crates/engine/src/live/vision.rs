@@ -120,6 +120,8 @@ pub struct VisionReceipt {
 pub(crate) struct AskTrace {
     pub timings: AskTimings,
     pub screen_text: Option<ScreenReading>,
+    /// Some of the answer arrived.
+    pub text_began: bool,
 }
 
 pub struct ScreenAnswer {
@@ -260,6 +262,7 @@ impl Engine {
         let AskTrace {
             timings,
             screen_text,
+            text_began,
         } = trace;
         let name = reader.engine().to_owned();
         // Set once the job is over, so that a reader still at work stops.
@@ -312,6 +315,7 @@ impl Engine {
                 &mut |piece| {
                     let first = *first_text_ms.get_or_insert_with(|| millis(began));
                     timings.first_text_ms = first;
+                    *text_began = true;
                     // The session may have ended since the last poll.
                     if !control.is_active() || cancellation.is_cancelled() {
                         return Err(ended());
@@ -1630,6 +1634,11 @@ mod tests {
         for (file, source) in [
             ("engine/live/vision.rs", include_str!("vision.rs")),
             ("engine/live/screen_text.rs", include_str!("screen_text.rs")),
+            ("engine/live/watch.rs", include_str!("watch.rs")),
+            (
+                "engine/live/watch/receipt.rs",
+                include_str!("watch/receipt.rs"),
+            ),
             (
                 "tools/screen_text.rs",
                 include_str!("../../../tools/src/screen_text.rs"),

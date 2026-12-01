@@ -29,6 +29,13 @@ use agent_core::{
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+mod receipt;
+
+pub(crate) use receipt::Ledger;
+#[cfg(test)]
+use receipt::MAX_RECEIPTS;
+pub use receipt::{AskOutcome, AskPhases, FrameState, OcrStatus, ScreenAskReceipt};
+
 use super::{
     LiveControl, LiveSession, UserGesture,
     vision::{AskTrace, MAX_SCREEN_QUESTION_BYTES, ScreenAnswer},
@@ -209,13 +216,21 @@ pub type VisionParts = (Box<dyn WatchedVision>, Box<dyn ScreenReader>);
 /// cancellation it is given is cancelled, which the end of watching does.
 pub type VisionLoader = Box<dyn FnOnce(&Cancellation) -> Result<VisionParts> + Send>;
 
+/// Where the model of a watch stands.
+struct Standing {
+    model: ModelState,
+    preload: Option<Preload>,
+    /// The model's name, once it has been prepared.
+    name: Option<String>,
+}
+
 struct Watch {
     control: LiveControl,
     lease: LiveSessionId,
     frames: ScreenFrames,
     /// Cancelled when watching ends.
     ending: Cancellation,
-    state: Mutex<(ModelState, Option<Preload>)>,
+    state: Mutex<Standing>,
     stopped: Condvar,
     /// A question is being taken up or answered.
     asking: AtomicBool,
@@ -223,14 +238,14 @@ struct Watch {
 }
 
 impl Watch {
-    fn state(&self) -> MutexGuard<'_, (ModelState, Option<Preload>)> {
+    fn state(&self) -> MutexGuard<'_, Standing> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set(&self, model: ModelState) {
-        self.state().0 = model;
+        self.state().model = model;
         self.stopped.notify_all();
     }
 
@@ -273,12 +288,10 @@ pub enum AskRefusal {
     ModelUnavailable,
 }
 
-/// What became of one question.
+/// What became of one question: its receipt, whatever happened, and the
+/// answer or why there is none.
 pub struct ScreenReply {
-    pub refused: Option<AskRefusal>,
-    /// Whether the screen was still changing when its picture was taken.
-    /// `None` when none was.
-    pub changing: Option<bool>,
+    pub receipt: ScreenAskReceipt,
     pub answer: Result<ScreenAnswer>,
 }
 
@@ -294,7 +307,7 @@ struct Job {
 enum Answering {
     Started,
     Text(ScreenText),
-    Done(Box<Result<ScreenAnswer>>),
+    Done(Box<(Result<ScreenAnswer>, AskTrace)>),
 }
 
 /// The one question being taken up. Dropping it admits the next.
@@ -323,7 +336,10 @@ impl ScreenWatch {
     }
 
     pub fn status(&self) -> WatchStatus {
-        let (model, preload) = self.shared.state().clone();
+        let (model, preload) = {
+            let state = self.shared.state();
+            (state.model.clone(), state.preload)
+        };
         WatchStatus {
             lease: self.shared.lease,
             model,
@@ -346,9 +362,9 @@ impl ScreenWatch {
         let (state, _) = self
             .shared
             .stopped
-            .wait_timeout_while(state, timeout, |state| state.0 != ModelState::Ended)
+            .wait_timeout_while(state, timeout, |state| state.model != ModelState::Ended)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.0 == ModelState::Ended
+        state.model == ModelState::Ended
     }
 }
 
@@ -394,7 +410,11 @@ impl Engine {
             lease: shared.id,
             frames: ScreenFrames::default(),
             ending: Cancellation::default(),
-            state: Mutex::new((ModelState::Loading, None)),
+            state: Mutex::new(Standing {
+                model: ModelState::Loading,
+                preload: None,
+                name: None,
+            }),
             stopped: Condvar::new(),
             asking: AtomicBool::new(false),
             pace,
@@ -423,7 +443,8 @@ impl Engine {
     /// app watch. It waits for the model to be loaded and for the screen to
     /// hold still, then asks about the latest frame as
     /// [`Engine::answer_screen_question`] does. A question that cannot be
-    /// taken up is refused with its reason; nothing is queued for later.
+    /// taken up is refused with its reason; nothing is queued for later. Every
+    /// call leaves one receipt.
     pub fn ask_screen(
         &self,
         watch: Option<&ScreenWatch>,
@@ -433,25 +454,34 @@ impl Engine {
     ) -> ScreenReply {
         // The gesture is spent on this one question.
         let UserGesture(_) = gesture;
-        let mut changing = None;
-        let answer = self.take_up(watch, ask, &mut changing, on_text);
-        let (refused, answer) = match answer {
-            Ok(answer) => (None, Ok(answer)),
-            Err(Unanswered::Refused(why, error)) => (Some(why), Err(error)),
-            Err(Unanswered::Failed(error)) => (None, Err(error)),
+        let began = Instant::now();
+        let mut receipt = ScreenAskReceipt::begun(watch.map(ScreenWatch::lease));
+        let answer = match self.take_up(watch, ask, &mut receipt, on_text) {
+            Ok(answer) => Ok(answer),
+            Err(Unanswered::Refused(why, error)) => {
+                receipt.refusal = Some(why);
+                Err(error)
+            }
+            Err(Unanswered::Failed(error)) => Err(error),
         };
+        receipt.ended(&answer);
+        receipt.timings.total_ms = millis(began);
         ScreenReply {
-            refused,
-            changing,
+            receipt: self.screen_receipts.record(receipt),
             answer,
         }
+    }
+
+    /// The receipts of the latest questions about the screen, oldest first.
+    pub fn screen_ask_receipts(&self) -> Vec<ScreenAskReceipt> {
+        self.screen_receipts.all()
     }
 
     fn take_up(
         &self,
         watch: Option<&ScreenWatch>,
         ask: ScreenAsk,
-        changing: &mut Option<bool>,
+        receipt: &mut ScreenAskReceipt,
         on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
     ) -> std::result::Result<ScreenAnswer, Unanswered> {
         use AskRefusal as Why;
@@ -467,6 +497,9 @@ impl Engine {
             ));
         }
         let length = question.trim().len();
+        if let Some(watch) = watch {
+            receipt.model = watch.shared.state().name.clone();
+        }
         if length == 0 || length > MAX_SCREEN_QUESTION_BYTES {
             return Err(refused(
                 Why::InvalidQuestion,
@@ -504,14 +537,25 @@ impl Engine {
             }
             shared.check()
         };
-        shared.ready(&check)?;
+        let waiting = Instant::now();
+        let ready = shared.ready(&check);
+        receipt.timings.ready_wait_ms = Some(millis(waiting));
+        receipt.model = shared.state().name.clone();
+        ready?;
         // One may have begun while the model was loading.
         self.free_to_look()?;
         let pace = shared.pace;
-        let (frame, still) = shared
+        let settling = Instant::now();
+        let settled = shared
             .frames
-            .settled(pace.quiet, pace.settle, pace.poll, &check)?;
-        *changing = Some(!still);
+            .settled(pace.quiet, pace.settle, pace.poll, &check);
+        receipt.timings.settle_ms = Some(millis(settling));
+        let (frame, still) = settled?;
+        receipt.frame = Some(if still {
+            FrameState::Settled
+        } else {
+            FrameState::Changing
+        });
         let (reply, replies) = mpsc::channel();
         watch
             .jobs
@@ -537,16 +581,26 @@ impl Engine {
                         cancellation.cancel();
                     }
                 }
-                Ok(Answering::Done(answer)) => {
+                Ok(Answering::Done(done)) => {
+                    let (answer, trace) = *done;
+                    receipt.traced(&trace);
                     return match undelivered {
                         Some(error) => Err(error.into()),
-                        None => Ok((*answer)?),
+                        None => Ok(answer?),
                     };
                 }
                 // A question the model's thread has not reached can be left
                 // at once; it checks for itself when it gets there.
                 Err(RecvTimeoutError::Timeout) if !started => check()?,
                 Err(RecvTimeoutError::Timeout) => {}
+                // Its thread died with the question.
+                Err(RecvTimeoutError::Disconnected) if started => {
+                    return Err(InferenceError::new(
+                        ErrorCode::WorkerStopped,
+                        "The screen model stopped unexpectedly.",
+                    )
+                    .into());
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err(ended().into()),
             }
         }
@@ -592,7 +646,7 @@ impl Watch {
         loop {
             check()?;
             // Bound first, so the lock is not held while sleeping.
-            let model = self.state().0.clone();
+            let model = self.state().model.clone();
             match model {
                 ModelState::Ready => return Ok(()),
                 ModelState::Failed { code, message } => {
@@ -635,7 +689,9 @@ fn follow(watch: &Watch) {
 
 /// Own the model from its loading until watching ends.
 fn keep(engine: &Engine, watch: &Watch, loader: VisionLoader, jobs: &Receiver<Job>) {
-    // Released in this order: the model, then the end is announced.
+    // Declared first, so the model is released before the end is announced,
+    // however this thread ends.
+    let _over = Over(watch);
     {
         let mut parts = prepare(watch, loader);
         let mut kept = Instant::now();
@@ -659,8 +715,19 @@ fn keep(engine: &Engine, watch: &Watch, loader: VisionLoader, jobs: &Receiver<Jo
             }
         }
     }
-    watch.frames.close();
-    watch.set(ModelState::Ended);
+}
+
+/// Dropping it ends watching: without its model's thread nothing can be
+/// asked, so nothing may go on looking as if it could.
+struct Over<'a>(&'a Watch);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.control.cancel();
+        self.0.ending.cancel();
+        self.0.frames.close();
+        self.0.set(ModelState::Ended);
+    }
 }
 
 /// Answer one question on the model's thread. Its frame and text are dropped
@@ -675,6 +742,7 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
     } = job;
     // A caller that has gone hears nothing, which ends nothing here.
     let _ = reply.send(Answering::Started);
+    let mut trace = AskTrace::default();
     let result = match parts {
         Some((runtime, reader)) => {
             let input = ScreenQuestion {
@@ -685,7 +753,7 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
                 &watch.control,
                 Invocation::new(input, cancellation),
                 changing,
-                &mut AskTrace::default(),
+                &mut trace,
                 reader.as_mut(),
                 runtime.as_mut(),
                 &mut |piece| reply.send(Answering::Text(piece)).map_err(|_| stopped()),
@@ -696,13 +764,14 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
             "The screen model is not loaded.",
         )),
     };
-    let _ = reply.send(Answering::Done(Box::new(result)));
+    let _ = reply.send(Answering::Done(Box::new((result, trace))));
 }
 
 /// The first load of a watch. `None` when it failed or watching ended.
 fn prepare(watch: &Watch, loader: VisionLoader) -> Option<VisionParts> {
     let began = Instant::now();
     let loaded = loader(&watch.ending).and_then(|mut parts| {
+        watch.state().name = Some(parts.0.model_id().to_owned());
         watch.check()?;
         let open_ms = millis(began);
         let loading = Instant::now();
@@ -717,7 +786,7 @@ fn prepare(watch: &Watch, loader: VisionLoader) -> Option<VisionParts> {
     });
     match loaded {
         Ok((parts, preload)) => {
-            watch.state().1 = Some(preload);
+            watch.state().preload = Some(preload);
             watch.set(ModelState::Ready);
             Some(parts)
         }

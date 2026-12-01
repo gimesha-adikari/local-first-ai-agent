@@ -22,7 +22,10 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::{
-    live::{LiveRequest, UserGesture, vision::MAX_SCREEN_QUESTION_BYTES},
+    live::{
+        LiveRequest, UserGesture,
+        vision::{MAX_SCREEN_QUESTION_BYTES, SelectionMode},
+    },
     tests::harness,
 };
 
@@ -41,7 +44,16 @@ struct Seen {
     asked: AtomicU32,
     pixel: AtomicU32,
     prompt: Mutex<String>,
+    /// The next answers reach the token limit.
+    truncated: AtomicBool,
+    /// What reading the screen finds.
+    screen: AtomicU32,
 }
+
+/// What [`Seen::screen`] makes the reader do.
+const READS: u32 = 0;
+const BLANK: u32 = 1;
+const UNREADABLE: u32 = 2;
 
 /// While the model loads.
 type Load = Box<dyn FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()> + Send>;
@@ -82,6 +94,7 @@ impl VisionRuntime for Model {
             output_tokens: 3,
             image_ms: 11,
             prompt_ms: 12,
+            truncated: self.seen.truncated.load(Ordering::SeqCst),
             ..Default::default()
         })
     }
@@ -108,7 +121,7 @@ impl Drop for Model {
 
 const ON_SCREEN: &str = "Open port 5817 on host\n";
 
-struct Reader;
+struct Reader(Arc<Seen>);
 
 impl ScreenReader for Reader {
     fn engine(&self) -> &str {
@@ -116,12 +129,20 @@ impl ScreenReader for Reader {
     }
 
     fn read(&mut self, _: &VisionFrame, _: &dyn Fn() -> Result<()>) -> Result<Zeroizing<String>> {
-        Ok(Zeroizing::new(ON_SCREEN.into()))
+        match self.0.screen.load(Ordering::SeqCst) {
+            READS => Ok(Zeroizing::new(ON_SCREEN.into())),
+            BLANK => Ok(Zeroizing::new(String::new())),
+            _ => Err(InferenceError::new(
+                ErrorCode::UnsupportedCapability,
+                "no reader",
+            )),
+        }
     }
 }
 
 fn parts(load: Load, answer: Answer) -> (VisionLoader, Arc<Seen>) {
     let seen = Arc::new(Seen::default());
+    let reader = Reader(Arc::clone(&seen));
     let model = Model {
         seen: Arc::clone(&seen),
         load,
@@ -130,7 +151,7 @@ fn parts(load: Load, answer: Answer) -> (VisionLoader, Arc<Seen>) {
     let loader: VisionLoader = Box::new(move |_| {
         Ok((
             Box::new(model) as Box<dyn WatchedVision>,
-            Box::new(Reader) as Box<dyn ScreenReader>,
+            Box::new(reader) as Box<dyn ScreenReader>,
         ))
     });
     (loader, seen)
@@ -549,8 +570,8 @@ fn a_typed_question_is_answered_from_the_still_screen() {
     let (reply, passed) = ask(&watched);
     // A screen that is already still is not waited for.
     assert!(began.elapsed() < SETTLE, "{:?}", began.elapsed());
-    assert_eq!(reply.refused, None);
-    assert_eq!(reply.changing, Some(false));
+    assert_eq!(reply.receipt.refusal, None);
+    assert_eq!(reply.receipt.frame, Some(FrameState::Settled));
     let answer = reply.answer.unwrap();
     assert_eq!(answer.text.value().as_str(), "Port 5817.");
     assert_eq!(passed, "Port 5817.");
@@ -602,7 +623,7 @@ fn a_screen_that_never_holds_still_is_sent_late_and_noted() {
     let began = Instant::now();
     let (reply, _) = ask(&watched);
     assert!(began.elapsed() >= SETTLE, "{:?}", began.elapsed());
-    assert_eq!(reply.changing, Some(true));
+    assert_eq!(reply.receipt.frame, Some(FrameState::Changing));
     assert!(reply.answer.is_ok());
     // The latest frame, not the one held when the question came.
     assert!([20, 21].contains(&seen.pixel.load(Ordering::SeqCst)));
@@ -620,7 +641,7 @@ fn a_stream_repeating_the_same_picture_is_still() {
     let began = Instant::now();
     let (reply, _) = ask(&watched);
     assert!(began.elapsed() < SETTLE, "{:?}", began.elapsed());
-    assert_eq!(reply.changing, Some(false));
+    assert_eq!(reply.receipt.frame, Some(FrameState::Settled));
 }
 
 #[test]
@@ -632,7 +653,7 @@ fn a_question_waits_for_a_screen_that_has_just_changed() {
     let began = Instant::now();
     let (reply, _) = ask(&watched);
     assert!(began.elapsed() >= QUIET / 2, "{:?}", began.elapsed());
-    assert_eq!(reply.changing, Some(false));
+    assert_eq!(reply.receipt.frame, Some(FrameState::Settled));
     assert_eq!(seen.pixel.load(Ordering::SeqCst), 30);
 }
 
@@ -643,7 +664,7 @@ fn without_any_frame_the_question_times_out() {
     until("ready", || model(&watched) == ModelState::Ready);
     let (reply, _) = ask(&watched);
     assert_eq!(code(&reply), ErrorCode::TimedOut);
-    assert_eq!((reply.changing, reply.refused), (None, None));
+    assert_eq!((reply.receipt.frame, reply.receipt.refusal), (None, None));
     assert_eq!(seen.asked.load(Ordering::SeqCst), 0);
     // A first frame arriving while the question waits is used.
     let frames = watched.watch.frames();
@@ -750,8 +771,10 @@ fn what_cannot_be_asked_is_refused_with_its_reason_before_the_model_sees_it() {
     let watch = Some(&watched.watch);
     let refused = |watch: Option<&ScreenWatch>, ask: ScreenAsk, why: AskRefusal, expected| {
         let (reply, passed) = send(engine, watch, ask);
-        assert_eq!(reply.refused, Some(why));
-        assert_eq!(reply.changing, None);
+        assert_eq!(reply.receipt.refusal, Some(why));
+        assert_eq!(reply.receipt.outcome, AskOutcome::Refused);
+        assert_eq!(reply.receipt.error, Some(expected));
+        assert_eq!(reply.receipt.frame, None);
         assert_eq!(code(&reply), expected, "{why:?}");
         let message = reply.answer.err().unwrap().message;
         assert!(message.len() > 10, "{why:?}");
@@ -823,7 +846,7 @@ fn a_model_that_failed_to_load_refuses_questions() {
     // Asked while it is still loading, and again afterwards.
     for _ in 0..2 {
         let (reply, _) = ask(&watched);
-        assert_eq!(reply.refused, Some(AskRefusal::ModelUnavailable));
+        assert_eq!(reply.receipt.refusal, Some(AskRefusal::ModelUnavailable));
         assert_eq!(code(&reply), ErrorCode::LoadFailed);
         assert_eq!(reply.answer.err().unwrap().message, "no model here");
         until("released", || seen.released.load(Ordering::SeqCst));
@@ -846,7 +869,7 @@ fn a_voice_turn_that_starts_while_the_question_waits_refuses_it() {
         let turn = watched.engine.reserve_voice_turn(&voice).unwrap();
         release.send(()).unwrap();
         let reply = asking.join().unwrap();
-        assert_eq!(reply.refused, Some(AskRefusal::VoiceActive));
+        assert_eq!(reply.receipt.refusal, Some(AskRefusal::VoiceActive));
         drop(turn);
     });
     assert_eq!(seen.asked.load(Ordering::SeqCst), 0);
@@ -866,7 +889,7 @@ fn one_question_is_answered_at_a_time() {
         let first = scope.spawn(|| ask(&watched).0);
         answering_now.recv_timeout(WAIT).unwrap();
         let (second, _) = ask(&watched);
-        assert_eq!(second.refused, Some(AskRefusal::AskInProgress));
+        assert_eq!(second.receipt.refusal, Some(AskRefusal::AskInProgress));
         release.send(()).unwrap();
         assert!(first.join().unwrap().answer.is_ok());
     });
@@ -920,7 +943,7 @@ fn the_end_of_watching_stops_a_question_being_answered() {
             }
             let (reply, passed) = asking.join().unwrap();
             assert_eq!(code(&reply), ErrorCode::Cancelled, "{how:?}");
-            assert_eq!(reply.changing, Some(false));
+            assert_eq!(reply.receipt.frame, Some(FrameState::Settled));
             assert_eq!(passed, "part ", "{how:?}");
         });
         assert!(watched.watch.wait_stopped(WAIT), "{how:?}");
@@ -992,4 +1015,222 @@ fn a_host_that_cannot_take_the_text_stops_the_question() {
     assert_eq!(code(&reply), ErrorCode::StreamClosed);
     assert!(watched.session.control().is_active());
     until("free", || watched.engine.reserve().is_ok());
+}
+
+const SECRETS: [&str; 5] = ["Which", "port is open", "5817", "on host", "screenshot"];
+
+/// A receipt names no word of the question, the screen or the answer.
+fn holds_no_content(receipt: &ScreenAskReceipt) {
+    let recorded = serde_json::to_string(receipt).unwrap() + &format!("{receipt:?}");
+    for content in SECRETS {
+        assert!(!recorded.contains(content), "{content}: {recorded}");
+    }
+}
+
+/// The one receipt kept for a reply.
+fn kept(engine: &Engine, reply: &ScreenReply) -> ScreenAskReceipt {
+    let kept = engine.screen_ask_receipts();
+    assert_eq!(kept.last(), Some(&reply.receipt));
+    holds_no_content(&reply.receipt);
+    reply.receipt.clone()
+}
+
+#[test]
+fn an_answered_question_has_a_receipt_of_what_happened() {
+    let (loader, _) = quick();
+    let watched = ready_with(loader);
+    thread::sleep(QUIET);
+    assert!(watched.engine.screen_ask_receipts().is_empty());
+    let (reply, _) = ask(&watched);
+    let receipt = kept(&watched.engine, &reply);
+    assert_eq!(receipt.lease, Some(watched.watch.lease()));
+    assert_eq!(receipt.outcome, AskOutcome::Answered);
+    assert_eq!((receipt.error, receipt.refusal), (None, None));
+    assert_eq!(receipt.frame, Some(FrameState::Settled));
+    assert_eq!((receipt.ocr, receipt.ocr_error), (OcrStatus::Read, None));
+    assert!(!receipt.truncated && !receipt.image_only);
+    assert_eq!(receipt.selection, Some(SelectionMode::Whole));
+    assert_eq!(receipt.model.as_deref(), Some("stand-in-vision"));
+    let timings = receipt.timings;
+    for phase in [
+        timings.ready_wait_ms,
+        timings.settle_ms,
+        timings.ocr_ms,
+        timings.waited_ms,
+        timings.selection_ms,
+        timings.load_ms,
+        timings.image_ms,
+        timings.prompt_ms,
+        timings.first_text_ms,
+    ] {
+        assert!(phase.is_some(), "{timings:?}");
+    }
+    assert_eq!((timings.image_ms, timings.prompt_ms), (Some(11), Some(12)));
+    // The host passes exactly these fields on.
+    let value = serde_json::to_value(&receipt).unwrap();
+    let fields: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "error",
+            "frame",
+            "id",
+            "imageOnly",
+            "lease",
+            "model",
+            "ocr",
+            "ocrError",
+            "outcome",
+            "refusal",
+            "selection",
+            "timings",
+            "truncated",
+        ]
+    );
+    assert_eq!(value["outcome"], "answered");
+    assert_eq!(value["frame"], "settled");
+    assert_eq!(value["selection"], "whole");
+}
+
+#[test]
+fn cut_picture_only_and_changing_answers_are_receipted_as_such() {
+    let (loader, seen) = quick();
+    let watched = ready_with(loader);
+    seen.truncated.store(true, Ordering::SeqCst);
+    let receipt = kept(&watched.engine, &ask(&watched).0);
+    assert_eq!(receipt.outcome, AskOutcome::Cut);
+    assert!(receipt.truncated && !receipt.image_only);
+    for (screen, ocr, ocr_error) in [
+        (BLANK, OcrStatus::NoText, None),
+        (
+            UNREADABLE,
+            OcrStatus::Failed,
+            Some(ErrorCode::UnsupportedCapability),
+        ),
+    ] {
+        seen.screen.store(screen, Ordering::SeqCst);
+        // A cut answer from the picture alone is both, and says both.
+        let receipt = kept(&watched.engine, &ask(&watched).0);
+        assert_eq!(receipt.outcome, AskOutcome::ImageOnly);
+        assert!(receipt.truncated && receipt.image_only);
+        assert_eq!((receipt.ocr, receipt.ocr_error), (ocr, ocr_error));
+        assert_eq!(receipt.error, None);
+        assert_eq!(receipt.selection.is_some(), screen == BLANK);
+    }
+    seen.screen.store(READS, Ordering::SeqCst);
+    seen.truncated.store(false, Ordering::SeqCst);
+    let _moving = Pushing::start(watched.watch.frames(), |turn| (turn % 2) as u8);
+    thread::sleep(Duration::from_millis(20));
+    let receipt = kept(&watched.engine, &ask(&watched).0);
+    assert_eq!(receipt.outcome, AskOutcome::Answered);
+    assert_eq!(receipt.frame, Some(FrameState::Changing));
+    assert!(receipt.timings.settle_ms >= Some(SETTLE.as_millis() as u64));
+}
+
+#[test]
+fn refused_cancelled_timed_out_and_failed_questions_are_receipted() {
+    let mut turn = 0;
+    let (loader, _) = answering(Box::new(move |check, on_text| {
+        turn += 1;
+        match turn {
+            1 => Err(InferenceError::new(
+                ErrorCode::GenerationFailed,
+                "the model said 5817",
+            )),
+            _ => {
+                on_text("5817")?;
+                let deadline = Instant::now() + WAIT;
+                while Instant::now() < deadline {
+                    check()?;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                panic!("never stopped")
+            }
+        }
+    }));
+    let watched = watched(loader, LONG, LONG);
+    until("ready", || model(&watched) == ModelState::Ready);
+    let engine = &watched.engine;
+
+    // No frame yet.
+    let receipt = kept(engine, &ask(&watched).0);
+    assert_eq!(receipt.outcome, AskOutcome::TimedOut);
+    assert_eq!(receipt.error, Some(ErrorCode::TimedOut));
+    assert_eq!((receipt.frame, receipt.ocr), (None, OcrStatus::NotUsed));
+    assert!(receipt.timings.ready_wait_ms.is_some());
+    assert!(receipt.timings.settle_ms >= Some(SETTLE.as_millis() as u64));
+    assert_eq!(receipt.timings.ocr_ms, None);
+
+    watched.watch.frames().push(frame(9));
+    let receipt = kept(engine, &ask(&watched).0);
+    assert_eq!(receipt.outcome, AskOutcome::Failed);
+    assert_eq!(receipt.error, Some(ErrorCode::GenerationFailed));
+    assert_eq!(receipt.frame, Some(FrameState::Settled));
+    // What was reached before the failure is still told.
+    assert_eq!(receipt.ocr, OcrStatus::Read);
+    assert_eq!(receipt.selection, Some(SelectionMode::Whole));
+    assert_eq!(receipt.timings.first_text_ms, None);
+    assert_eq!(receipt.timings.image_ms, None);
+
+    let waiting = question(QUESTION);
+    let cancellation = waiting.cancellation.clone();
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| send(engine, Some(&watched.watch), waiting).0);
+        thread::sleep(Duration::from_millis(150));
+        // Refused while another is answered.
+        let receipt = kept(engine, &ask(&watched).0);
+        assert_eq!(receipt.outcome, AskOutcome::Refused);
+        assert_eq!(receipt.refusal, Some(AskRefusal::AskInProgress));
+        assert_eq!(receipt.lease, Some(watched.watch.lease()));
+        cancellation.cancel();
+        let receipt = kept(engine, &asking.join().unwrap());
+        assert_eq!(receipt.outcome, AskOutcome::Cancelled);
+        assert_eq!(receipt.error, Some(ErrorCode::Cancelled));
+        assert!(receipt.timings.first_text_ms.is_some());
+    });
+
+    let receipt = kept(engine, &send(engine, None, question(QUESTION)).0);
+    assert_eq!(receipt.outcome, AskOutcome::Refused);
+    assert_eq!(receipt.refusal, Some(AskRefusal::NotWatching));
+    assert_eq!((receipt.lease, receipt.model), (None, None));
+
+    // One receipt for each question, in order.
+    let ids: Vec<u64> = engine
+        .screen_ask_receipts()
+        .iter()
+        .map(|receipt| receipt.id)
+        .collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn only_the_latest_receipts_are_kept() {
+    let engine = harness().engine;
+    for _ in 0..MAX_RECEIPTS + 3 {
+        send(&engine, None, question(QUESTION));
+    }
+    let kept = engine.screen_ask_receipts();
+    assert_eq!(kept.len(), MAX_RECEIPTS);
+    assert_eq!(kept[0].id, 4);
+    assert_eq!(kept.last().unwrap().id, MAX_RECEIPTS as u64 + 3);
+}
+
+#[test]
+fn a_model_thread_that_dies_ends_watching_and_is_receipted_as_a_failure() {
+    let (loader, seen) = answering(Box::new(|_, _| panic!("model thread")));
+    let watched = ready_with(loader);
+    let frames = watched.watch.frames();
+    let receipt = kept(&watched.engine, &ask(&watched).0);
+    assert_eq!(receipt.outcome, AskOutcome::Failed);
+    assert_eq!(receipt.error, Some(ErrorCode::WorkerStopped));
+    assert!(watched.watch.wait_stopped(WAIT));
+    assert!(!watched.session.control().is_active());
+    assert!(!frames.holds_frame());
+    assert!(seen.released.load(Ordering::SeqCst));
+    assert!(watched.engine.reserve().is_ok());
 }
