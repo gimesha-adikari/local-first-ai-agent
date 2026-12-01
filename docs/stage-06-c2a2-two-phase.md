@@ -155,11 +155,12 @@ the frozen questions reuse on-screen words, as recorded in 06-C1b.
 | Dense whole-ask median at most 10 s | 8.91 s | yes |
 | Dense slowest at most 12 s | 11.55 s | yes |
 
-**Note on webpage-q2.** The answer was "17 February 2028". The closing date on
-the screen has no year; 2028 appears elsewhere, in the works schedule. It is
-counted right because it holds the expected date, as the accepted answers list
-it. **Counted wrong, frozen text would be 11/13 and the total 20/39, and both of
-those criteria would fail.**
+**Note on webpage-q2.** The answer was "17 February 2028". The screen line
+that holds the closing date has no year; 2028 appears elsewhere, in the works
+schedule. It is counted correct under the rule that an answer containing an
+accepted answer is right. **Without that rule's benefit, frozen text would be
+11/13 and the total 20/39, and both of those criteria would fail.** Several
+criteria passed exactly at their threshold, from a single run.
 
 Frozen text, the frozen total and the earlier ten are each exactly on their
 bar. Two frozen answers were gained (editor-q6, sheet-q6) and two lost
