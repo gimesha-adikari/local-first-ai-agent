@@ -17,6 +17,11 @@ fn error(code: ErrorCode, message: &str) -> InferenceError {
 
 #[tauri::command]
 pub(crate) async fn captions_open(window: WebviewWindow) -> Result<()> {
+    // A new window would take the focus a cloud voice session depends on.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    window
+        .state::<crate::speech_output::SpeechDesk>()
+        .cloud_free()?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return open_audio_window(
         window,
@@ -32,6 +37,11 @@ pub(crate) async fn captions_open(window: WebviewWindow) -> Result<()> {
 
 #[tauri::command]
 pub(crate) async fn interpreter_open(window: WebviewWindow) -> Result<()> {
+    // A new window would take the focus a cloud voice session depends on.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    window
+        .state::<crate::speech_output::SpeechDesk>()
+        .cloud_free()?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return open_audio_window(
         window,

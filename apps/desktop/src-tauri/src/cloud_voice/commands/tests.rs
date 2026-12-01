@@ -175,6 +175,32 @@ fn every_command_is_registered_and_granted_to_the_main_window_alone() {
 }
 
 #[test]
+fn other_microphone_features_refuse_before_they_take_the_focus() {
+    // A native question or a new window would revoke the running session, so
+    // each of these has to refuse first.
+    let after = |source: &'static str, start: &str| &source[source.find(start).unwrap()..];
+    let local = after(
+        include_str!("../../live_voice.rs"),
+        "async fn voice_conversation_start(",
+    );
+    assert!(local.find("speech.cloud_free()?;").unwrap() < local.find("confirm(").unwrap());
+    for command in ["fn captions_open(", "fn interpreter_open("] {
+        let body = after(include_str!("../../captions.rs"), command);
+        assert!(
+            body.find("cloud_free()?;").unwrap() < body.find("open_audio_window(").unwrap(),
+            "{command}"
+        );
+        assert!(body.find("cloud_free()?;").unwrap() < body.find("#[cfg(not(").unwrap());
+    }
+}
+
+#[test]
+fn a_cloud_session_takes_the_microphone_as_cloud() {
+    let source = include_str!("../commands.rs");
+    assert!(source.contains("let capture = speech.capture_cloud()?;"));
+}
+
+#[test]
 fn only_the_main_window_may_call() {
     assert!(main_window("main").is_ok());
     for label in ["panel", "captions", "interpreter", ""] {

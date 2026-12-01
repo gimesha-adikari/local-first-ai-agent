@@ -658,6 +658,7 @@ pub(crate) async fn voice_conversation_start(
             "Wait for the current voice session to stop.",
         ));
     }
+    speech.cloud_free()?;
     let serial = request
         .device
         .parse()

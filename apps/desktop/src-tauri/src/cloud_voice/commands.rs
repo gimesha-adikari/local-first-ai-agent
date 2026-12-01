@@ -931,7 +931,7 @@ pub(crate) async fn cloud_voice_start(
             InferenceError::new(ErrorCode::InvalidConfig, "Choose an available microphone.")
         })?;
     free(&desk, &local, &speech)?;
-    let capture = speech.capture()?;
+    let capture = speech.capture_cloud()?;
     let run = Arc::new(Run::new(super::open(&desktop.engine, grant)?, terms));
     desk.set(run.clone());
     let id = run.session.id();

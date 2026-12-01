@@ -46,8 +46,16 @@ struct Desk {
 struct Admission {
     current: Option<Arc<Job>>,
     running: usize,
-    capture: bool,
+    capture: Option<Microphone>,
     revoked: VecDeque<(&'static str, String)>,
+}
+
+/// What holds the microphone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Microphone {
+    /// Captions, dictation, interpretation or local voice.
+    Local,
+    CloudVoice,
 }
 
 struct Job {
@@ -82,7 +90,7 @@ pub(crate) struct AudioCaptureGuard(Arc<Desk>);
 impl Drop for AudioCaptureGuard {
     fn drop(&mut self) {
         if let Ok(mut state) = self.0.state.lock() {
-            state.capture = false;
+            state.capture = None;
         }
     }
 }
@@ -96,6 +104,21 @@ fn capture_busy() -> InferenceError {
         ErrorCode::Busy,
         "Stop captions, finish dictation, or stop playback before starting another speech operation.",
     )
+}
+
+fn cloud_busy() -> InferenceError {
+    InferenceError::new(
+        ErrorCode::Busy,
+        "A cloud voice session is using the microphone. Stop it first.",
+    )
+}
+
+/// Why a microphone held by `holder` refuses another use.
+fn held(holder: Microphone) -> InferenceError {
+    match holder {
+        Microphone::Local => capture_busy(),
+        Microphone::CloudVoice => cloud_busy(),
+    }
 }
 
 impl SpeechDesk {
@@ -113,8 +136,8 @@ impl SpeechDesk {
         {
             return Err(cancelled());
         }
-        if state.capture {
-            return Err(capture_busy());
+        if let Some(holder) = state.capture {
+            return Err(held(holder));
         }
         if state.running >= 2 || state.current.as_ref().is_some_and(|job| job.id == id) {
             return Err(InferenceError::new(
@@ -139,12 +162,35 @@ impl SpeechDesk {
     }
 
     pub(crate) fn capture(&self) -> Result<AudioCaptureGuard> {
+        self.hold(Microphone::Local)
+    }
+
+    /// The microphone for a cloud voice session, so that whatever is refused
+    /// meanwhile says why.
+    pub(crate) fn capture_cloud(&self) -> Result<AudioCaptureGuard> {
+        self.hold(Microphone::CloudVoice)
+    }
+
+    fn hold(&self, holder: Microphone) -> Result<AudioCaptureGuard> {
         let mut state = self.0.state.lock().map_err(|_| unavailable())?;
-        if state.capture || state.running != 0 {
+        if let Some(current) = state.capture {
+            return Err(held(current));
+        }
+        if state.running != 0 {
             return Err(capture_busy());
         }
-        state.capture = true;
+        state.capture = Some(holder);
         Ok(AudioCaptureGuard(Arc::clone(&self.0)))
+    }
+
+    /// Refused while a cloud voice session runs. For what must not even open a
+    /// dialog or window then, since taking the focus would end that session.
+    pub(crate) fn cloud_free(&self) -> Result<()> {
+        let state = self.0.state.lock().map_err(|_| unavailable())?;
+        if state.capture == Some(Microphone::CloudVoice) {
+            return Err(cloud_busy());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -533,6 +579,34 @@ fn send(events: &Channel<Event>, event: Event) -> Result<()> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn a_cloud_voice_session_is_named_as_why_other_speech_is_refused() {
+        const REASON: &str = "A cloud voice session is using the microphone. Stop it first.";
+        let desk = SpeechDesk::default();
+        assert!(desk.cloud_free().is_ok());
+        let cloud = desk.capture_cloud().unwrap();
+        let playback = desk
+            .register("main", "one".into(), Cancellation::default())
+            .map(drop);
+        for refused in [
+            desk.capture().map(drop),
+            desk.capture_cloud().map(drop),
+            desk.cloud_free(),
+            playback,
+        ] {
+            let error = refused.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Busy);
+            assert_eq!(error.message, REASON);
+        }
+        drop(cloud);
+        let local = desk.capture().unwrap();
+        assert!(desk.cloud_free().is_ok());
+        let error = desk.capture_cloud().map(drop).unwrap_err();
+        assert_eq!(error.message, capture_busy().message);
+        drop(local);
+        assert!(desk.capture_cloud().is_ok());
+    }
 
     #[test]
     fn capture_and_read_aloud_share_one_admission_slot() {
