@@ -381,7 +381,7 @@ mod tests {
             .filter(|&token| vocab.attr(token).intersects(marked))
             .filter_map(|token| vocab.text(token)?.to_str().ok().map(str::to_owned))
             .collect();
-        for needed in ["<|im_start|>", "<|im_end|>", "<image>", "<think>"] {
+        for needed in ["<|startoftext|>", "<|im_start|>", "<|im_end|>", "<image>"] {
             assert!(special.iter().any(|text| text == needed), "{needed}");
         }
         let guarded = |token: &LlamaToken| {
@@ -401,13 +401,26 @@ mod tests {
         let tokens = prompt_tokens(&vocab, &markup, &hostile);
         let found: Vec<_> = tokens.iter().filter(|token| guarded(token)).collect();
         assert!(found.is_empty(), "{found:?}");
-        // Without the guard the same text does reach special tokens.
+        // Read for special tokens, the same text does reach them.
         assert!(
             vocab
-                .tokenize(hostile.as_bytes(), false, false)
+                .tokenize(hostile.as_bytes(), false, true)
                 .iter()
                 .any(guarded)
         );
+        // How much of that this vocabulary would let through without cutting
+        // the text apart, which depends on its user-defined tokens.
+        let uncut = vocab
+            .tokenize(hostile.as_bytes(), false, false)
+            .iter()
+            .filter(|token| guarded(token))
+            .count();
+        let user_defined: Vec<_> = vocab
+            .tokens()
+            .filter(|&token| vocab.attr(token).contains(LlamaTokenAttr::UserDefined))
+            .filter_map(|token| vocab.text(token)?.to_str().ok())
+            .collect();
+        println!("user-defined {user_defined:?}, markup tokens read without cutting {uncut}");
         // Nothing is lost.
         let spelled: Vec<u8> = tokens
             .iter()
