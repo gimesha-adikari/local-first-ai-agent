@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   answerMarkers, appendPiece, keepLease, modelText, placeTurns, remainingText, rescope, screenCopy,
-  screenSendBlock, screenToggleBlock, settleTurn, startTurn, watchView,
+  screenComposerStatus, screenSendBlock, screenToggleBlock, settleTurn, startTurn, watchView,
 } from "./screen.ts";
 
 const live = (changes = {}) => ({
@@ -82,9 +82,21 @@ test("the copy states the limits and what is sent", () => {
   const text = Object.values(screenCopy).join(" ");
   for (const phrase of [
     /typed question/, /one current picture/, /on this computer/, /not the selected chat provider/,
-    /aren't saved/, /Exact on-screen text is reliable/, /highlights, counts and layout on dense screens are best-effort/i,
+    /Screen questions and answers are not saved\./, /Exact on-screen text is reliable/, /highlights, counts and layout on dense screens are best-effort/i,
     /10 minutes/, /Only you can renew/, /Fullscreen apps can hide/, /microphone and camera are not part of this/i,
   ]) assert.match(text, phrase);
+});
+
+test("the composer says a screen question is not saved", () => {
+  const idle = { asking: false, stopping: false, included: true, busy: false, blocked: null };
+  assert.equal(screenComposerStatus(idle),
+    "Your question and the current screen go to the local screen model. Screen questions and answers are not saved.");
+  assert.equal(screenComposerStatus({ ...idle, blocked: "No." }), "No.");
+  assert.match(screenComposerStatus({ ...idle, asking: true }), /Answering a screen question/);
+  assert.equal(screenComposerStatus({ ...idle, asking: true, stopping: true }), "Stopping…");
+  // Otherwise the composer has other things to say.
+  assert.equal(screenComposerStatus({ ...idle, included: false }), null);
+  assert.equal(screenComposerStatus({ ...idle, busy: true }), null);
 });
 
 const ask = (key = 1, changes = {}) =>

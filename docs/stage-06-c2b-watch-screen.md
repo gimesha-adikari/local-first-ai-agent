@@ -97,8 +97,13 @@ one to the window. Nothing shows a list of them.
 
 Frames, screen text, questions and answers are not written to disk or logged.
 The question and answer are shown in the open window only and are cleared when
-watching ends. They are not saved in Chat history, which differs from the rule
-that every Chat turn is saved.
+watching ends.
+
+They are deliberately not saved to Chat history: screen content is never
+persisted, and both are made from it. This is a decided exception to the rule
+that every Chat turn is saved, recorded in `AGENTS.md`. The watch panel and the
+composer say "Screen questions and answers are not saved." Receipts hold no
+content.
 
 ## Limits shown to the person
 

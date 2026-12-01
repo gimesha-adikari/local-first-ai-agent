@@ -58,7 +58,7 @@ import {
   emptyResearch, researchOptions, researchPlan,
   type ResearchDraft, type ResearchStage, type WebResearchView,
 } from "./research";
-import { placeTurns, screenSendBlock, screenToggleBlock } from "./screen";
+import { placeTurns, screenComposerStatus, screenSendBlock, screenToggleBlock } from "./screen";
 import { ScreenToggle, ScreenTurnView, ScreenWatchPanel, useScreenWatch } from "./ScreenWatch";
 
 type Modal = "settings" | "access" | "rename" | "delete" | "instructions";
@@ -1346,9 +1346,9 @@ export default function App() {
         ? researchReady
         : chatReady && !knowledgeBlocked)));
 
-  const composerStatus = screen.asking ? (screen.stopping ? "Stopping…" : "Answering a screen question. Stop ends only this question.")
-    : screenIncluded && !busy ? screenBlocked ?? "Your question and the current screen go to the local screen model. Nothing is saved."
-    : dictateBlocked ? "To send this dictation, use local Chat with Search off."
+  const composerStatus = screenComposerStatus({
+    asking: screen.asking, stopping: screen.stopping, included: screenIncluded, busy, blocked: screenBlocked,
+  }) ?? (dictateBlocked ? "To send this dictation, use local Chat with Search off."
     : !snapshot ? (startupError ? "The app couldn't start." : "Starting…")
     : generating ? (stopping ? "Stopping…" : pendingChat ? pendingChat.label
       : researching ? "Web research in progress. Stop ends all searching and page reading."
@@ -1369,7 +1369,7 @@ export default function App() {
               ? "Agent doesn't read Chat attachments. Switch to Chat to ask about them."
               : "Agent runs on this device with the tools and files you allow"))
               : knowledgeBlocked ? `${readiness.blocked!.title}. ${readiness.blocked!.detail}`
-              : `Local inference · ${snapshot.preferences.enterToSend ? "Enter to send, Shift+Enter for a new line" : "Use the send button to send"}`;
+              : `Local inference · ${snapshot.preferences.enterToSend ? "Enter to send, Shift+Enter for a new line" : "Use the send button to send"}`);
 
   const inThread = view.kind === "conversation" && !!conversation?.turns.length;
   const placeholder = mode === "agent"

@@ -46,7 +46,9 @@ export type WatchView =
 
 export const screenCopy = {
   sends: "Include my screen sends your typed question, one current picture of the shared screen and the text read from it to the screen model on this computer, not the selected chat provider. Earlier messages, attached files, documents and web search are left out.",
-  kept: "Screen questions and answers aren't saved. They are cleared when watching ends.",
+  // Screen content is never persisted, so neither is anything asked about it.
+  notSaved: "Screen questions and answers are not saved.",
+  cleared: "They are cleared when watching ends.",
   accuracy: "Exact on-screen text is reliable. Highlights, counts and layout on dense screens are best-effort.",
   limit: "Watching lasts at most 10 minutes. Only you can renew it, with Allow 10 more minutes. Fullscreen apps can hide GNOME's top-bar sharing indicator.",
   excluded: "The microphone and camera are not part of this.",
@@ -100,6 +102,15 @@ export function screenSendBlock({ research, attachments, documents, ...availabil
   if (unavailable) return `${unavailable} Turn off Include my screen to send this as ordinary Chat.`;
   const extra = research ? "Search" : attachments ? "attached files" : documents ? "documents" : null;
   return extra ? `A screen question can't use ${extra}. Turn off ${extra === "Search" ? "Search" : `the ${extra}`} or Include my screen.` : null;
+}
+
+/** What the composer says while a screen question is in play, if anything. */
+export function screenComposerStatus({ asking, stopping, included, busy, blocked }: {
+  asking: boolean; stopping: boolean; included: boolean; busy: boolean; blocked: string | null;
+}) {
+  if (asking) return stopping ? "Stopping…" : "Answering a screen question. Stop ends only this question.";
+  if (!included || busy) return null;
+  return blocked ?? `Your question and the current screen go to the local screen model. ${screenCopy.notSaved}`;
 }
 
 export function modelText(model: ScreenModelState, preload: { totalMs: number } | null) {

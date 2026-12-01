@@ -166,7 +166,8 @@ export function ScreenWatchPanel({ screen, unavailable }: {
       {view.kind === "watching" && model && <p className="hint" role="status">{modelText(model, screen.status!.screen!.preload)}</p>}
       {view.kind === "ended" && <p className="hint" role="status">{endedText(view.reason)}</p>}
       {unavailable && <p className="hint">Include my screen: {unavailable}</p>}
-      <p className="hint">{screenCopy.sends} {screenCopy.kept}</p>
+      <p className="hint">{screenCopy.sends}</p>
+      <p className="hint">{screenCopy.notSaved} {screenCopy.cleared}</p>
       <p className="hint">{screenCopy.accuracy} {screenCopy.limit} {screenCopy.excluded}</p>
       {screen.problem && <p className="error-text" role="alert">{screen.problem}</p>}
     </section>
