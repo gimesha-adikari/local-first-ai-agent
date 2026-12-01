@@ -90,3 +90,75 @@ pub(crate) fn loader(engine: Arc<Engine>) -> VisionLoader {
         Ok((model, reader))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Layout(PathBuf);
+
+    impl Layout {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("screen-helper-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("layout directory");
+            Self(root)
+        }
+
+        fn file(&self, path: &str) -> PathBuf {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            fs::write(&path, b"").expect("file");
+            path
+        }
+    }
+
+    impl Drop for Layout {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_helper_is_found_beside_the_app_in_development_and_installed_layouts() {
+        let layout = Layout::new("found");
+        for directory in ["target/debug", "target/release", "usr/bin"] {
+            let app = layout.file(&format!("{directory}/local-first-ai-agent"));
+            let helper = layout.file(&format!("{directory}/{HELPER}"));
+            assert_eq!(helper_beside(&app), Some(helper), "{directory}");
+        }
+    }
+
+    #[test]
+    fn nothing_but_a_file_beside_the_app_is_taken_as_the_helper() {
+        let layout = Layout::new("missing");
+        let app = layout.file("target/debug/local-first-ai-agent");
+        // Another profile's helper, one in a subdirectory and a directory.
+        layout.file(&format!("target/release/{HELPER}"));
+        layout.file(&format!("target/debug/deps/{HELPER}"));
+        assert_eq!(helper_beside(&app), None);
+        fs::create_dir(app.with_file_name(HELPER)).expect("directory");
+        assert_eq!(helper_beside(&app), None);
+    }
+
+    #[test]
+    fn development_and_release_builds_put_the_helper_beside_the_app() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("configuration");
+        for (command, build) in [
+            (
+                "beforeDevCommand",
+                "cargo build --locked -p agent-vision-worker",
+            ),
+            (
+                "beforeBuildCommand",
+                "cargo build --release --locked -p agent-vision-worker",
+            ),
+        ] {
+            let command = config["build"][command].as_str().expect("command");
+            assert!(command.contains(build), "{command}");
+        }
+    }
+}
