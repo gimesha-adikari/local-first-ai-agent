@@ -3,6 +3,9 @@
 //! everything here ends with the lease. No lease means no helper process and no
 //! frame.
 //!
+//! Loading gives way to voice: it does not start during a voice turn, is given
+//! up when one starts, and runs again once that ends.
+//!
 //! One thread owns the model for the length of a watch, so the helper is
 //! started, kept, asked and stopped from the same place. Another follows the
 //! lease, so the frame is dropped even while the model's thread is busy.
@@ -179,6 +182,8 @@ impl ScreenFrames {
 pub enum ModelState {
     /// The screen is not shared yet, so nothing has been opened or started.
     AwaitingScreen,
+    /// A voice turn is going on, and the model is loaded once it ends.
+    WaitingForVoice,
     Loading,
     Ready,
     /// It could not be loaded. Watching goes on until the user stops it, and
@@ -191,7 +196,8 @@ pub enum ModelState {
     Ended,
 }
 
-/// How long the first load of a watch took.
+/// How long the first load of a watch took, without the time it gave way to
+/// voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preload {
@@ -216,8 +222,10 @@ pub struct WatchStatus {
 pub type VisionParts = (Box<dyn WatchedVision>, Box<dyn ScreenReader>);
 
 /// Prepares the parts on the watch's own thread. It must give up when the
-/// cancellation it is given is cancelled, which the end of watching does.
-pub type VisionLoader = Box<dyn FnOnce(&Cancellation) -> Result<VisionParts> + Send>;
+/// cancellation it is given is cancelled, which the end of watching and the
+/// start of a voice turn do. After the latter it is called again; once it has
+/// returned the parts it is not.
+pub type VisionLoader = Box<dyn FnMut(&Cancellation) -> Result<VisionParts> + Send>;
 
 /// Where the model of a watch stands.
 struct Standing {
@@ -233,6 +241,8 @@ struct Watch {
     frames: ScreenFrames,
     /// Cancelled when watching ends.
     ending: Cancellation,
+    /// What stops the step of loading being run.
+    loading: Mutex<Cancellation>,
     state: Mutex<Standing>,
     stopped: Condvar,
     /// A question is being taken up or answered.
@@ -250,6 +260,20 @@ impl Watch {
     fn set(&self, model: ModelState) {
         self.state().model = model;
         self.stopped.notify_all();
+    }
+
+    fn loading(&self) -> MutexGuard<'_, Cancellation> {
+        self.loading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Stop everything the end of watching stops.
+    fn wind_up(&self) {
+        // Ending first: a step registered after this sees that it is over.
+        self.ending.cancel();
+        self.loading().cancel();
+        self.frames.close();
     }
 
     fn live(&self) -> bool {
@@ -434,6 +458,7 @@ impl Engine {
             lease: shared.id,
             frames: ScreenFrames::default(),
             ending: Cancellation::default(),
+            loading: Mutex::default(),
             state: Mutex::new(Standing {
                 model: ModelState::AwaitingScreen,
                 preload: None,
@@ -562,7 +587,7 @@ impl Engine {
             shared.check()
         };
         let waiting = Instant::now();
-        let ready = shared.ready(&check);
+        let ready = shared.ready(&check, &|| self.free_to_look());
         receipt.timings.ready_wait_ms = Some(millis(waiting));
         receipt.model = shared.state().name.clone();
         ready?;
@@ -664,8 +689,13 @@ fn refused(why: AskRefusal, message: &str) -> Unanswered {
 }
 
 impl Watch {
-    /// Wait until the model is loaded.
-    fn ready(&self, check: &dyn Fn() -> Result<()>) -> std::result::Result<(), Unanswered> {
+    /// Wait until the model is loaded. A voice turn ends the wait, since the
+    /// model is not loaded while one goes on.
+    fn ready(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+        free: &dyn Fn() -> std::result::Result<(), Unanswered>,
+    ) -> std::result::Result<(), Unanswered> {
         let began = Instant::now();
         loop {
             check()?;
@@ -680,7 +710,9 @@ impl Watch {
                     ));
                 }
                 ModelState::Ended => return Err(ended().into()),
-                ModelState::AwaitingScreen | ModelState::Loading => {}
+                ModelState::AwaitingScreen | ModelState::WaitingForVoice | ModelState::Loading => {
+                    free()?
+                }
             }
             if began.elapsed() >= self.pace.ready {
                 return Err(InferenceError::new(
@@ -707,8 +739,7 @@ fn follow(watch: &Watch) {
     while watch.live() {
         thread::sleep(watch.pace.poll);
     }
-    watch.ending.cancel();
-    watch.frames.close();
+    watch.wind_up();
 }
 
 /// Own the model from its loading until watching ends.
@@ -720,7 +751,7 @@ fn keep(engine: &Engine, watch: &Watch, loader: VisionLoader, jobs: &Receiver<Jo
         return;
     }
     {
-        let mut parts = prepare(watch, loader);
+        let mut parts = prepare(engine, watch, loader);
         let mut kept = Instant::now();
         while watch.live() {
             // Whether the model should be asked to stay loaded now.
@@ -737,7 +768,7 @@ fn keep(engine: &Engine, watch: &Watch, loader: VisionLoader, jobs: &Receiver<Jo
                 continue;
             };
             kept = Instant::now();
-            if !runtime.keep_loaded() && !load(watch, runtime.as_mut()) {
+            if !runtime.keep_loaded() && !load(engine, watch, runtime.as_mut()) {
                 parts = None;
             }
         }
@@ -751,8 +782,7 @@ struct Over<'a>(&'a Watch);
 impl Drop for Over<'_> {
     fn drop(&mut self) {
         self.0.control.cancel();
-        self.0.ending.cancel();
-        self.0.frames.close();
+        self.0.wind_up();
         self.0.set(ModelState::Ended);
     }
 }
@@ -794,20 +824,70 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
     let _ = reply.send(Answering::Done(Box::new((result, trace))));
 }
 
+/// Run one step of loading outside voice turns: it waits for one going on, is
+/// stopped by one that starts, and is then run again. The step's time is that
+/// of the run that finished. `None` once watching has ended.
+fn between_voice_turns<T>(
+    engine: &Engine,
+    watch: &Watch,
+    mut step: impl FnMut(&Cancellation) -> Result<T>,
+) -> Option<Result<(T, u64)>> {
+    while watch.live() {
+        let attempt = Cancellation::default();
+        let Some(turn) = engine.live_slots.yield_to_voice(attempt.clone()) else {
+            watch.set(ModelState::WaitingForVoice);
+            thread::sleep(watch.pace.poll);
+            continue;
+        };
+        *watch.loading() = attempt.clone();
+        if !watch.live() {
+            break;
+        }
+        watch.set(ModelState::Loading);
+        let began = Instant::now();
+        match step(&attempt) {
+            Err(_) if turn.to_voice() => {}
+            result => return Some(result.map(|done| (done, millis(began)))),
+        }
+    }
+    None
+}
+
+/// Load the model into the helper, between voice turns.
+fn load_into(
+    engine: &Engine,
+    watch: &Watch,
+    runtime: &mut dyn WatchedVision,
+) -> Option<Result<((), u64)>> {
+    between_voice_turns(engine, watch, |attempt| {
+        runtime.load(&mut || {
+            watch.check()?;
+            if attempt.is_cancelled() {
+                return Err(InferenceError::new(
+                    ErrorCode::Cancelled,
+                    "Loading gave way to a voice turn.",
+                ));
+            }
+            Ok(())
+        })
+    })
+}
+
 /// The first load of a watch. `None` when it failed or watching ended.
-fn prepare(watch: &Watch, loader: VisionLoader) -> Option<VisionParts> {
-    let began = Instant::now();
-    let loaded = loader(&watch.ending).and_then(|mut parts| {
+fn prepare(engine: &Engine, watch: &Watch, mut loader: VisionLoader) -> Option<VisionParts> {
+    let opened = between_voice_turns(engine, watch, &mut loader)?;
+    let loaded = opened.and_then(|(mut parts, open_ms)| {
         watch.state().name = Some(parts.0.model_id().to_owned());
         watch.check()?;
-        let open_ms = millis(began);
-        let loading = Instant::now();
-        parts.0.load(&mut || watch.check())?;
+        let Some(loaded) = load_into(engine, watch, parts.0.as_mut()) else {
+            return Err(ended());
+        };
+        let ((), load_ms) = loaded?;
         watch.check()?;
         let preload = Preload {
             open_ms,
-            load_ms: millis(loading),
-            total_ms: millis(began),
+            load_ms,
+            total_ms: open_ms.saturating_add(load_ms),
         };
         Ok((parts, preload))
     });
@@ -825,17 +905,17 @@ fn prepare(watch: &Watch, loader: VisionLoader) -> Option<VisionParts> {
 }
 
 /// Load a model that is no longer loaded.
-fn load(watch: &Watch, runtime: &mut dyn WatchedVision) -> bool {
-    watch.set(ModelState::Loading);
-    match runtime.load(&mut || watch.check()) {
-        Ok(()) => {
+fn load(engine: &Engine, watch: &Watch, runtime: &mut dyn WatchedVision) -> bool {
+    match load_into(engine, watch, runtime) {
+        Some(Ok(_)) => {
             watch.set(ModelState::Ready);
             true
         }
-        Err(error) => {
+        Some(Err(error)) => {
             failed(watch, error);
             false
         }
+        None => false,
     }
 }
 

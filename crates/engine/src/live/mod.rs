@@ -96,11 +96,62 @@ pub enum ResourceSlot {
 pub(crate) struct Slots {
     voice: Arc<AtomicBool>,
     vision: Arc<AtomicBool>,
+    /// Work that gives way to voice.
+    yielding: Mutex<Vec<Weak<Yield>>>,
+}
+
+/// Work that is cancelled when the voice slot is claimed, for as long as this
+/// is held.
+pub(crate) struct Yield {
+    work: Cancellation,
+    to_voice: AtomicBool,
+}
+
+impl Yield {
+    /// Whether voice is what cancelled it.
+    pub(crate) fn to_voice(&self) -> bool {
+        self.to_voice.load(Ordering::Acquire)
+    }
 }
 
 impl Slots {
     pub(crate) fn voice_held(&self) -> bool {
         self.voice.load(Ordering::Acquire)
+    }
+
+    fn yielding(&self) -> MutexGuard<'_, Vec<Weak<Yield>>> {
+        // Nothing under this lock can leave the list half written.
+        self.yielding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Have `work` cancelled the moment voice starts. `None` while it is
+    /// already going on.
+    pub(crate) fn yield_to_voice(&self, work: Cancellation) -> Option<Arc<Yield>> {
+        let mut yielding = self.yielding();
+        if self.voice_held() {
+            return None;
+        }
+        yielding.retain(|entry| entry.strong_count() > 0);
+        let entry = Arc::new(Yield {
+            work,
+            to_voice: AtomicBool::new(false),
+        });
+        yielding.push(Arc::downgrade(&entry));
+        Some(entry)
+    }
+
+    /// Cancel what gives way to voice. Only sets flags: voice never waits for
+    /// the work to stop.
+    fn give_way(&self) {
+        for entry in self.yielding().iter().filter_map(Weak::upgrade) {
+            // Work already stopped for another reason keeps that reason.
+            if !entry.work.is_cancelled() {
+                entry.to_voice.store(true, Ordering::Release);
+                entry.work.cancel();
+            }
+        }
     }
 
     fn claim(&self, slot: ResourceSlot) -> Result<Claim, LiveOpenError> {
@@ -110,7 +161,11 @@ impl Slots {
         };
         held.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| LiveOpenError::Busy)?;
-        Ok(Claim(Arc::clone(held)))
+        let claim = Claim(Arc::clone(held));
+        if matches!(slot, ResourceSlot::VoiceInference) {
+            self.give_way();
+        }
+        Ok(claim)
     }
 }
 

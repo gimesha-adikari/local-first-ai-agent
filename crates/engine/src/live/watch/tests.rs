@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::{
     live::{
-        LiveRequest, UserGesture,
+        LiveRequest, ResourceSlot, UserGesture,
         vision::{MAX_SCREEN_QUESTION_BYTES, SelectionMode},
     },
     tests::harness,
@@ -151,8 +151,10 @@ fn parts(load: Load, answer: Answer) -> (VisionLoader, Arc<Seen>) {
         answer,
     };
     let opening = Arc::clone(&seen);
+    let mut made = Some((model, reader));
     let loader: VisionLoader = Box::new(move |_| {
         opening.opened.fetch_add(1, Ordering::SeqCst);
+        let (model, reader) = made.take().expect("prepared once");
         Ok((
             Box::new(model) as Box<dyn WatchedVision>,
             Box::new(reader) as Box<dyn ScreenReader>,
@@ -354,6 +356,178 @@ fn a_question_asked_before_the_screen_is_shared_waits_for_the_model() {
         assert!(asking.join().unwrap().answer.is_ok());
     });
     assert_eq!(seen.asked.load(Ordering::SeqCst), 1);
+}
+
+/// A voice session of the engine, whose turns hold the voice slot.
+fn voice(engine: &Engine) -> LiveSession {
+    engine
+        .open_voice_session(UserGesture::confirmed(), LONG, || true)
+        .unwrap()
+}
+
+#[test]
+fn preload_waits_for_a_voice_turn_to_end() {
+    let (loader, seen) = quick();
+    let watched = unshared(loader, LONG, LONG);
+    let voice = voice(&watched.engine);
+    let turn = watched.engine.reserve_voice_turn(&voice).unwrap();
+    watched.watch.screen_shared();
+    until("waiting", || model(&watched) == ModelState::WaitingForVoice);
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(model(&watched), ModelState::WaitingForVoice);
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 0);
+    drop(turn);
+    until("ready", || model(&watched) == ModelState::Ready);
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_voice_turn_stops_the_opening_of_the_model_until_it_ends() {
+    let (mut opens, seen) = quick();
+    let (inside, opening) = mpsc::channel();
+    let mut first = true;
+    // Verifying the files the first time goes on until it is told to stop.
+    let loader: VisionLoader = Box::new(move |cancellation| {
+        if std::mem::replace(&mut first, false) {
+            inside.send(()).unwrap();
+            let deadline = Instant::now() + WAIT;
+            while !cancellation.is_cancelled() {
+                assert!(Instant::now() < deadline, "never told to stop");
+                thread::sleep(Duration::from_millis(2));
+            }
+            return Err(InferenceError::new(ErrorCode::Cancelled, "stopped"));
+        }
+        opens(cancellation)
+    });
+    let watched = watched(loader, LONG, LONG);
+    opening.recv_timeout(WAIT).unwrap();
+    let voice = voice(&watched.engine);
+    let turn = watched.engine.reserve_voice_turn(&voice).unwrap();
+    until("waiting", || model(&watched) == ModelState::WaitingForVoice);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 0);
+    drop(turn);
+    until("ready", || model(&watched) == ModelState::Ready);
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 1);
+}
+
+/// A first load that goes on until it is told to stop, after saying it began;
+/// later loads succeed at once.
+fn first_load_endless() -> (VisionLoader, Arc<Seen>, mpsc::Receiver<()>) {
+    let (inside, loading_now) = mpsc::channel();
+    let mut first = true;
+    let (loader, seen) = loading(Box::new(move |check| {
+        if std::mem::replace(&mut first, false) {
+            inside.send(()).unwrap();
+            let deadline = Instant::now() + WAIT;
+            loop {
+                check()?;
+                assert!(Instant::now() < deadline, "never told to stop");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(())
+    }));
+    (loader, seen, loading_now)
+}
+
+#[test]
+fn a_voice_turn_stops_the_loading_of_the_model_until_it_ends() {
+    let (loader, seen, loading_now) = first_load_endless();
+    let watched = watched(loader, LONG, LONG);
+    loading_now.recv_timeout(WAIT).unwrap();
+    let voice = voice(&watched.engine);
+    let turn = watched.engine.reserve_voice_turn(&voice).unwrap();
+    until("waiting", || model(&watched) == ModelState::WaitingForVoice);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 1);
+    assert!(!seen.released.load(Ordering::SeqCst));
+    drop(turn);
+    until("ready", || model(&watched) == ModelState::Ready);
+    // The files are not opened and verified a second time.
+    assert_eq!(seen.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_voice_turn_starts_at_once_while_the_model_is_busy_loading() {
+    let (inside, busy) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    // Inside one native call, which hears nothing.
+    let (loader, _) = loading(Box::new(move |_| {
+        inside.send(()).unwrap();
+        held.recv_timeout(WAIT).unwrap();
+        Ok(())
+    }));
+    let watched = watched(loader, LONG, LONG);
+    busy.recv_timeout(WAIT).unwrap();
+    let voice = voice(&watched.engine);
+    let began = Instant::now();
+    let turn = watched.engine.reserve_voice_turn(&voice);
+    let took = began.elapsed();
+    assert!(turn.is_ok());
+    assert!(took < Duration::from_millis(250), "{took:?}");
+    release.send(()).unwrap();
+}
+
+#[test]
+fn a_lost_model_is_loaded_again_only_after_the_voice_turn() {
+    let (loader, seen) = quick();
+    let watched = watched(loader, LONG, Duration::from_millis(10));
+    until("ready", || model(&watched) == ModelState::Ready);
+    let voice = voice(&watched.engine);
+    let turn = watched.engine.reserve_voice_turn(&voice).unwrap();
+    seen.lost.store(true, Ordering::SeqCst);
+    until("waiting", || model(&watched) == ModelState::WaitingForVoice);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 1);
+    drop(turn);
+    until("ready", || model(&watched) == ModelState::Ready);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn watching_that_ends_while_preload_waits_for_voice_loads_nothing() {
+    for how in ENDINGS {
+        let (loader, seen) = quick();
+        let held = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&held);
+        ends_from(unshared, how, loader, move |watched| {
+            *slot.lock().unwrap() = Some(
+                watched
+                    .engine
+                    .live_slots
+                    .claim(ResourceSlot::VoiceInference)
+                    .unwrap_or_else(|_| panic!("the voice slot is free")),
+            );
+            watched.watch.screen_shared();
+            until("waiting", || model(watched) == ModelState::WaitingForVoice);
+        });
+        until("dropped", || Arc::strong_count(&seen) == 1);
+        assert_eq!(seen.opened.load(Ordering::SeqCst), 0, "{how:?}");
+    }
+}
+
+#[test]
+fn a_question_waiting_for_the_model_is_refused_as_soon_as_voice_starts() {
+    let (loader, seen, loading_now) = first_load_endless();
+    let watched = watched(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    loading_now.recv_timeout(WAIT).unwrap();
+    let voice = voice(&watched.engine);
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| ask(&watched).0);
+        thread::sleep(Duration::from_millis(40));
+        let turn = watched.engine.reserve_voice_turn(&voice).unwrap();
+        // Answered while the turn goes on: it is not queued behind it.
+        let reply = asking.join().unwrap();
+        assert_eq!(reply.receipt.refusal, Some(AskRefusal::VoiceActive));
+        drop(turn);
+    });
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 0);
 }
 
 #[test]

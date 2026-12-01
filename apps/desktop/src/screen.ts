@@ -4,6 +4,7 @@
 
 export type ScreenModelState =
   | { state: "awaiting_screen" }
+  | { state: "waiting_for_voice" }
   | { state: "loading" }
   | { state: "ready" }
   | { state: "failed"; code: string; message: string }
@@ -99,6 +100,7 @@ export function screenSendBlock({ research, attachments, documents, ...availabil
 export function modelText(model: ScreenModelState, preload: { totalMs: number } | null) {
   switch (model.state) {
     case "awaiting_screen": return "The screen model loads once your screen is shared.";
+    case "waiting_for_voice": return "Waiting for voice: the screen model loads when the voice turn ends.";
     case "loading": return "Loading the screen model… A question sent now waits for it.";
     case "ready": return preload ? `Screen model ready (loaded in ${(preload.totalMs / 1000).toFixed(1)} s)` : "Screen model ready";
     case "failed": return `The screen model couldn't load. ${model.message}`;

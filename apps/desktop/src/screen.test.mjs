@@ -70,6 +70,8 @@ test("model state and remaining time are said in words", () => {
   assert.equal(modelText({ state: "ready" }, { totalMs: 3040 }), "Screen model ready (loaded in 3.0 s)");
   assert.equal(modelText({ state: "ready" }, null), "Screen model ready");
   assert.equal(modelText({ state: "awaiting_screen" }, null), "The screen model loads once your screen is shared.");
+  assert.equal(modelText({ state: "waiting_for_voice" }, null),
+    "Waiting for voice: the screen model loads when the voice turn ends.");
   assert.match(modelText({ state: "failed", code: "load_failed", message: "No model." }, null), /No model\./);
   assert.equal(remainingText(581_000), "9:41 left");
   assert.equal(remainingText(999), "0:01 left");

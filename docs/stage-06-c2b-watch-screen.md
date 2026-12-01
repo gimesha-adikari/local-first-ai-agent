@@ -17,6 +17,7 @@ Watching is the screen lease. It starts from the person's action, lasts at most
 | The lease starts | the portal asks for a screen: `awaiting_screen`, with nothing opened or started |
 | The share is granted and its stream is running | a model thread verifies and loads both model files in the background: `loading`, `ready` or `failed` |
 | Consent is denied, cancelled or fails | watching ends; no file is opened and no helper starts |
+| A voice turn is going on, or starts during loading | `waiting_for_voice`: loading is not started, or is given up, and runs again after the turn |
 | A frame arrives | it replaces the one held; only the latest is kept |
 | A question is asked while loading | it waits, at most 180 s, and can be cancelled |
 | The helper is lost | it is loaded again while the lease lasts |
@@ -29,6 +30,13 @@ the app's process dies (`PR_SET_PDEATHSIG`).
 "Running" is the PipeWire stream reaching its streaming state, within 5 s of
 connecting to it. Seven runs in the headless session took 15 to 21 ms from the
 request for the screen.
+
+Loading gives way to voice through the voice slot, which a voice turn holds. It
+does not take the engine's operation gate: holding that gate would make a voice
+turn started during the load fail as busy. Loading given up during the helper's
+start begins that step again without verifying the files a second time. Frequent
+voice turns can keep the model from ever loading. The reload of a lost helper
+waits in the same way, and the preload time reported excludes the waiting.
 
 The portal's `Session.Closed` and the removal of the PipeWire node revoke the
 lease. Watching never resumes by itself.
@@ -178,7 +186,7 @@ window's WebView were not loaded, so this is not the figure for a voice session.
   left to owner acceptance (06-F).
 - The window components have no tests; their pure helpers do.
 - Preloading does not take the engine's operation gate, so it can compete with
-  voice or Chat.
+  Chat and other work. It gives way only to voice turns.
 - A voice turn that starts after a question reached the model is not covered by
   a test.
 - A compositor offering only DMA-BUF frames would deliver none, and questions
