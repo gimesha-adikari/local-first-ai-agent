@@ -21,6 +21,8 @@ mod orientation;
 mod pdf;
 #[cfg(target_os = "linux")]
 mod sandbox;
+#[cfg(target_os = "linux")]
+pub mod screen_text;
 
 #[cfg(target_os = "linux")]
 pub use applications::{ApplicationCatalog, ApplicationTarget};
