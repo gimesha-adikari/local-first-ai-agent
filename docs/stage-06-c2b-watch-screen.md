@@ -208,7 +208,10 @@ window's WebView were not loaded, so this is not the figure for a voice session.
 - The real portal, a real `Session.Closed` signal, the Tauri commands and the
   window have not been exercised together; the UI has not been run. This is
   left to owner acceptance (06-F).
-- The window components have no tests; their pure helpers do.
+- The panel, toggle, composer and answer components are tested without a DOM
+  (`apps/desktop/src/screen-components.test.mjs`): markup is rendered and
+  handlers are called directly. The wiring in `App.tsx` that connects them has
+  no test.
 - Preloading does not take the engine's operation gate, so it can compete with
   Chat and other work. It gives way only to voice turns.
 - Voice priority covers voice turns. Dictation and read-aloud still find the

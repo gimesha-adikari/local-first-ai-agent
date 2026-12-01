@@ -58,7 +58,7 @@ import {
   emptyResearch, researchOptions, researchPlan,
   type ResearchDraft, type ResearchStage, type WebResearchView,
 } from "./research";
-import { placeTurns, screenComposerStatus, screenSendBlock, screenToggleBlock } from "./screen";
+import { placeTurns, screenCanSend, screenComposerStatus, screenSendBlock, screenToggleBlock } from "./screen";
 import { ScreenToggle, ScreenTurnView, ScreenWatchPanel, useScreenWatch } from "./ScreenWatch";
 
 type Modal = "settings" | "access" | "rename" | "delete" | "instructions";
@@ -1338,13 +1338,16 @@ export default function App() {
     status: screen.status, dictated: !!dictation, research: research.enabled,
     attachments: composerAttachments.length, documents: selection.enabled,
   });
-  const canSend = !busy && !voiceBusy && !speech.busy && !screen.asking && !!draft.trim() && (screenIncluded
-    ? !screenBlocked && (view.kind === "empty" || view.kind === "conversation")
-    : !dictateBlocked && (mode === "agent"
+  const idle = !busy && !voiceBusy && !speech.busy && !screen.asking;
+  const canSend = screenIncluded
+    ? screenCanSend({
+      idle, draft, blocked: screenBlocked, threadOpen: view.kind === "empty" || view.kind === "conversation",
+    })
+    : idle && !!draft.trim() && !dictateBlocked && (mode === "agent"
       ? agentAvailable && validTimeout(Number(taskTimeout))
       : !!snapshot && !reviewRegeneration && !Number.isNaN(parsedOverride) && !attachmentProblem && (research.enabled
         ? researchReady
-        : chatReady && !knowledgeBlocked)));
+        : chatReady && !knowledgeBlocked));
 
   const composerStatus = screenComposerStatus({
     asking: screen.asking, stopping: screen.stopping, included: screenIncluded, busy, blocked: screenBlocked,

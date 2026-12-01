@@ -16,8 +16,9 @@ export type ScreenSetback = { title: string; detail: string };
  * The window's view of screen watching. The host owns the watch; this polls it
  * and keeps the questions asked of it in memory until the watch ends.
  */
-export function useScreenWatch(supported: boolean) {
-  const [status, setStatus] = useState<ScreenLiveStatus | null>(null);
+export function useScreenWatch(supported: boolean, known: ScreenLiveStatus | null = null) {
+  // `known` is what the host last said, until the first poll answers.
+  const [status, setStatus] = useState<ScreenLiveStatus | null>(known);
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState<Control | null>(null);
   const [problem, setProblem] = useState<string | null>(null);

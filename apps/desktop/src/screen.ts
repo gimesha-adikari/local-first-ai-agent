@@ -104,6 +104,16 @@ export function screenSendBlock({ research, attachments, documents, ...availabil
   return extra ? `A screen question can't use ${extra}. Turn off ${extra === "Search" ? "Search" : `the ${extra}`} or Include my screen.` : null;
 }
 
+/**
+ * Whether the composer may send a screen question. A blocked one is never sent,
+ * and never turned into ordinary Chat. `idle` is that nothing else is running.
+ */
+export function screenCanSend({ idle, draft, blocked, threadOpen }: {
+  idle: boolean; draft: string; blocked: string | null; threadOpen: boolean;
+}) {
+  return idle && !!draft.trim() && !blocked && threadOpen;
+}
+
 /** What the composer says while a screen question is in play, if anything. */
 export function screenComposerStatus({ asking, stopping, included, busy, blocked }: {
   asking: boolean; stopping: boolean; included: boolean; busy: boolean; blocked: string | null;
