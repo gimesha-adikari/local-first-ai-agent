@@ -1,7 +1,12 @@
-//! The helper's side: one request at a time from the host, a reader thread so
-//! cancellation is heard while the model works, and exit when idle.
+//! The helper's side: one job at a time from the host, in two phases, a reader
+//! thread so cancellation is heard while the model works, and exit when idle.
+//!
+//! A job opens with the picture. Once the model has taken it in, the helper
+//! says so and waits, counting lines of text for the host meanwhile, until the
+//! text that follows the picture arrives. Only then does the model answer.
 
 use std::{
+    cell::RefCell,
     io::{self, Read, Write},
     sync::{
         Arc,
@@ -23,15 +28,21 @@ use agent_core::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-/// One downscaled frame and what to ask about it.
+/// One downscaled frame to answer about.
 pub struct Job<'a> {
     pub width: u32,
     pub height: u32,
     /// Packed RGB.
     pub rgb: &'a [u8],
-    pub prompt: &'a str,
     pub max_tokens: u32,
 }
+
+/// The model's token count of one line of untrusted text, with its line break.
+pub type CountLine<'a> = dyn FnMut(&str) -> Result<u32, Failure> + 'a;
+
+/// Waits for the text that follows the picture and returns it. It is given the
+/// model's counter, since the host counts lines while it prepares that text.
+pub type Rest<'a> = dyn FnMut(&mut CountLine<'_>) -> Result<Zeroizing<String>, Failure> + 'a;
 
 /// What the model counted while answering.
 #[derive(Clone, Copy, Default)]
@@ -40,24 +51,26 @@ pub struct Counts {
     pub prompt_tokens: u32,
     pub output_tokens: u32,
     pub truncated: bool,
-    /// Filling the template and tokenizing the text around the picture.
+    /// Filling the chat template.
     pub template_ms: u64,
     /// Preparing and encoding the picture.
     pub image_ms: u64,
-    /// Evaluating the text after the picture.
+    /// Tokenizing the text after the picture.
+    pub suffix_ms: u64,
+    /// Evaluating it.
     pub prompt_ms: u64,
 }
 
 pub trait Model {
-    /// Tokens of one line of untrusted text, with its line break.
-    fn count(&mut self, line: &str) -> Result<u32, Failure>;
-
-    /// Pass each complete piece of the answer to `emit`. Stop with
-    /// [`Failure::Cancelled`] soon after `cancelled` reports true.
+    /// Take the picture in, then call `rest` once for the text that follows
+    /// it, and pass each complete piece of the answer to `emit`. Stop with
+    /// [`Failure::Cancelled`] soon after `cancelled` reports true, and with
+    /// the error of `rest` if it fails.
     fn answer(
         &mut self,
         job: &Job<'_>,
         cancelled: &dyn Fn() -> bool,
+        rest: &mut Rest<'_>,
         emit: &mut dyn FnMut(&str) -> Result<(), Failure>,
     ) -> Result<Counts, Failure>;
 }
@@ -88,13 +101,23 @@ fn prepare(
     }
 }
 
-/// Serve the host until it closes the stream, asks to stop, or sends nothing
-/// for `idle`.
+/// How long the helper waits.
+#[derive(Debug, Clone, Copy)]
+pub struct Waits {
+    /// Without a job, before it exits.
+    pub idle: Duration,
+    /// Within a job, for the text after the picture, before it gives the job
+    /// up.
+    pub suffix: Duration,
+}
+
+/// Serve the host until it closes the stream, asks to stop, or sends no job
+/// for the idle wait.
 pub fn serve<L: Loader>(
     mut loader: L,
     mut input: impl Read + Send + 'static,
     mut output: impl Write,
-    idle: Duration,
+    waits: Waits,
 ) -> io::Result<()> {
     // The newest cancelled job. Jobs are numbered from one.
     let cancelled = Arc::new(AtomicU64::new(0));
@@ -107,20 +130,18 @@ pub fn serve<L: Loader>(
             while let Ok(Some((request, body))) =
                 wire::read::<Request>(&mut input, screen::MAX_FRAME_BYTES)
             {
-                match request {
-                    Request::Cancel { job } => heard.store(job, Ordering::Release),
-                    request => {
-                        if send.send((request, body)).is_err() {
-                            break;
-                        }
-                    }
+                // Recorded at once for a working model, and queued to wake
+                // a job that waits for its text.
+                if let Request::Cancel { job } = request {
+                    heard.store(job, Ordering::Release);
+                }
+                if send.send((request, body)).is_err() {
+                    break;
                 }
             }
         })?;
     let mut model = None;
-    while let Ok((request, mut body)) = requests.recv_timeout(idle) {
-        // Only a count answers with bytes of its own.
-        let mut counted = Vec::new();
+    while let Ok((request, mut body)) = requests.recv_timeout(waits.idle) {
         let reply = match request {
             Request::Load {
                 model: path,
@@ -148,43 +169,57 @@ pub fn serve<L: Loader>(
                 height,
                 stride,
                 format,
-                prompt,
                 max_tokens,
                 longest_side,
             } => {
                 let started = Instant::now();
-                let prompt = Zeroizing::new(prompt);
                 let image = prepare(&mut body, width, height, stride, format, longest_side);
                 drop(body);
                 let result = image.and_then(|(width, height, rgb)| {
                     let model = model.as_mut().ok_or(Failure::Request)?;
-                    if !prompt_usable(&prompt)
-                        || !(1..=MAX_VISION_ANSWER_TOKENS).contains(&max_tokens)
-                    {
+                    if !(1..=MAX_VISION_ANSWER_TOKENS).contains(&max_tokens) {
                         return Err(Failure::Request);
                     }
                     let stop = || cancelled.load(Ordering::Acquire) == job;
                     if stop() {
                         return Err(Failure::Cancelled);
                     }
-                    let (mut sent, mut first) = (0, None);
+                    let (mut sent, mut first, mut wait_ms) = (0, None, 0);
+                    // Both phases write replies.
+                    let output = RefCell::new(&mut output);
                     let counts = model.answer(
                         &Job {
                             width,
                             height,
                             rgb: rgb.as_slice(),
-                            prompt: &prompt,
                             max_tokens,
                         },
                         &stop,
+                        &mut |count| {
+                            let waiting = Instant::now();
+                            let text = rest_of(
+                                &requests,
+                                job,
+                                count,
+                                &stop,
+                                &mut **output.borrow_mut(),
+                                waits.suffix,
+                            );
+                            wait_ms = millis(waiting);
+                            text
+                        },
                         &mut |text| {
                             sent += text.len();
                             if sent > MAX_VISION_ANSWER_BYTES {
                                 return Err(Failure::ContextLimit);
                             }
                             first.get_or_insert_with(|| millis(started));
-                            wire::write(&mut output, &Reply::Text { job }, text.as_bytes())
-                                .map_err(|_| Failure::Inference)
+                            wire::write(
+                                &mut **output.borrow_mut(),
+                                &Reply::Text { job },
+                                text.as_bytes(),
+                            )
+                            .map_err(|_| Failure::Inference)
                         },
                     )?;
                     let total_ms = millis(started);
@@ -198,6 +233,8 @@ pub fn serve<L: Loader>(
                         load_ms: 0,
                         template_ms: counts.template_ms,
                         image_ms: counts.image_ms,
+                        wait_ms,
+                        suffix_ms: counts.suffix_ms,
                         prompt_ms: counts.prompt_ms,
                         first_token_ms: first.unwrap_or(total_ms),
                         total_ms,
@@ -208,36 +245,68 @@ pub fn serve<L: Loader>(
                     Err(failure) => Reply::Failed { failure },
                 }
             }
-            Request::Count { job } => {
-                let stop = || cancelled.load(Ordering::Acquire) == job;
-                match count(model.as_mut(), &body, &stop) {
-                    Ok(counts) => {
-                        counted = counts;
-                        Reply::Counted { job }
-                    }
-                    Err(failure) => Reply::Failed { failure },
-                }
-            }
             Request::Unload => {
                 model = None;
                 Reply::Unloaded
             }
             Request::Shutdown => break,
-            // Taken by the reader.
-            Request::Cancel { .. } => continue,
+            // The reader recorded the cancellation, and what is left over from
+            // a job that is over needs no answer.
+            Request::Cancel { .. } | Request::Count { .. } | Request::Ask { .. } => continue,
         };
-        wire::write(&mut output, &reply, &counted)?;
+        wire::write(&mut output, &reply, &[])?;
     }
     Ok(())
 }
 
+/// The second phase of `job`, whose picture the model has taken in: say so,
+/// count lines for the host, and return the text it then sends.
+fn rest_of(
+    requests: &mpsc::Receiver<(Request, Zeroizing<Vec<u8>>)>,
+    job: u64,
+    count: &mut CountLine<'_>,
+    stop: &dyn Fn() -> bool,
+    output: &mut impl Write,
+    wait: Duration,
+) -> Result<Zeroizing<String>, Failure> {
+    let replied = |written: io::Result<()>| written.map_err(|_| Failure::Inference);
+    replied(wire::write(output, &Reply::Prepared { job }, &[]))?;
+    let until = Instant::now() + wait;
+    loop {
+        if stop() {
+            return Err(Failure::Cancelled);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        let (request, body) = requests.recv_timeout(left).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => Failure::Abandoned,
+            mpsc::RecvTimeoutError::Disconnected => Failure::Request,
+        })?;
+        match request {
+            Request::Count { job: asked } if asked == job => {
+                let counts = count_lines(count, &body, stop)?;
+                replied(wire::write(output, &Reply::Counted { job }, &counts))?;
+            }
+            Request::Ask { job: asked, prompt } if asked == job => {
+                let prompt = Zeroizing::new(prompt);
+                if stop() {
+                    return Err(Failure::Cancelled);
+                }
+                return prompt_usable(&prompt)
+                    .then_some(prompt)
+                    .ok_or(Failure::Request);
+            }
+            Request::Cancel { .. } | Request::Count { .. } | Request::Ask { .. } => {}
+            _ => return Err(Failure::Request),
+        }
+    }
+}
+
 /// One little-endian token count for each line of `text`.
-fn count(
-    model: Option<&mut impl Model>,
+fn count_lines(
+    count: &mut CountLine<'_>,
     text: &[u8],
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, Failure> {
-    let model = model.ok_or(Failure::Request)?;
     let lines = std::str::from_utf8(text)
         .ok()
         .filter(|lines| count_usable(lines))
@@ -247,7 +316,7 @@ fn count(
         if stop() {
             return Err(Failure::Cancelled);
         }
-        counts.extend_from_slice(&model.count(line)?.to_le_bytes());
+        counts.extend_from_slice(&count(line)?.to_le_bytes());
     }
     Ok(counts)
 }
@@ -267,18 +336,17 @@ mod tests {
     struct Fake;
 
     impl Model for Fake {
-        fn count(&mut self, line: &str) -> Result<u32, Failure> {
-            Ok(line.chars().count() as u32)
-        }
-
         fn answer(
             &mut self,
             job: &Job<'_>,
             _: &dyn Fn() -> bool,
+            rest: &mut Rest<'_>,
             emit: &mut dyn FnMut(&str) -> Result<(), Failure>,
         ) -> Result<Counts, Failure> {
             assert_eq!(job.rgb.len() as u32, job.width * job.height * 3);
-            emit(&format!("{}x{} {}", job.width, job.height, job.prompt))?;
+            // A character stands in for a token.
+            let text = rest(&mut |line| Ok(line.chars().count() as u32))?;
+            emit(&format!("{}x{} {}", job.width, job.height, *text))?;
             Ok(Counts {
                 image_tokens: 2,
                 prompt_tokens: 5,
@@ -286,6 +354,7 @@ mod tests {
                 truncated: false,
                 template_ms: 1,
                 image_ms: 2,
+                suffix_ms: 4,
                 prompt_ms: 3,
             })
         }
@@ -298,11 +367,26 @@ mod tests {
         }
     }
 
-    fn start(idle: Duration) -> (UnixStream, thread::JoinHandle<io::Result<()>>) {
+    type Served = (UnixStream, thread::JoinHandle<io::Result<()>>);
+
+    fn start(idle: Duration) -> Served {
+        start_waiting(idle, Duration::from_secs(5))
+    }
+
+    fn start_waiting(idle: Duration, suffix: Duration) -> Served {
         let (host, helper) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let input = helper.try_clone().unwrap();
-        let worker = thread::spawn(move || serve(Fake, input, helper, idle));
+        let waits = Waits { idle, suffix };
+        let worker = thread::spawn(move || serve(Fake, input, helper, waits));
+        (host, worker)
+    }
+
+    /// A helper that has loaded its model.
+    fn loaded() -> Served {
+        let (mut host, worker) = start(Duration::from_secs(5));
+        send(&mut host, &load("model"), &[]);
+        assert_eq!(reply(&mut host).0, Reply::Loaded);
         (host, worker)
     }
 
@@ -330,7 +414,6 @@ mod tests {
             height: 64,
             stride: 512,
             format: VisionPixels::Bgrx,
-            prompt: "what".into(),
             max_tokens: 8,
             longest_side,
         }
@@ -340,6 +423,34 @@ mod tests {
 
     fn failed(failure: Failure) -> (Reply, Vec<u8>) {
         (Reply::Failed { failure }, Vec::new())
+    }
+
+    fn prepared(job: u64) -> (Reply, Vec<u8>) {
+        (Reply::Prepared { job }, Vec::new())
+    }
+
+    fn ask(job: u64, prompt: &str) -> Request {
+        Request::Ask {
+            job,
+            prompt: prompt.into(),
+        }
+    }
+
+    /// Open a job and wait until its picture is taken in.
+    fn open(host: &mut UnixStream, job: u64) {
+        send(host, &observe(job, 64), &FRAME);
+        assert_eq!(reply(host), prepared(job));
+    }
+
+    /// Both phases of a job that succeeds, to its report.
+    fn answered(host: &mut UnixStream, job: u64) -> VisionReport {
+        open(host, job);
+        send(host, &ask(job, "what"), &[]);
+        assert_eq!(reply(host), (Reply::Text { job }, b"64x32 what".to_vec()));
+        match reply(host).0 {
+            Reply::Done { job: done, report } if done == job => report,
+            other => panic!("no report: {other:?}"),
+        }
     }
 
     #[test]
@@ -359,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_needs_a_loaded_model_and_is_answered_with_its_report() {
+    fn a_job_needs_a_loaded_model_and_is_answered_in_two_phases() {
         let (mut host, worker) = start(Duration::from_secs(5));
         send(&mut host, &observe(1, 64), &FRAME);
         assert_eq!(reply(&mut host), failed(Failure::Request));
@@ -367,7 +478,9 @@ mod tests {
         assert_eq!(reply(&mut host), failed(Failure::Load));
         send(&mut host, &load("model"), &[]);
         assert_eq!(reply(&mut host).0, Reply::Loaded);
-        send(&mut host, &observe(2, 64), &FRAME);
+        open(&mut host, 2);
+        thread::sleep(Duration::from_millis(60));
+        send(&mut host, &ask(2, "what"), &[]);
         assert_eq!(
             reply(&mut host),
             (Reply::Text { job: 2 }, b"64x32 what".to_vec())
@@ -379,9 +492,12 @@ mod tests {
         assert_eq!((report.image_tokens, report.prompt_tokens), (2, 5));
         assert_eq!((report.output_tokens, report.truncated), (1, false));
         assert_eq!(
-            (report.template_ms, report.image_ms, report.prompt_ms),
-            (1, 2, 3)
+            (report.template_ms, report.image_ms, report.suffix_ms),
+            (1, 2, 4)
         );
+        assert_eq!(report.prompt_ms, 3);
+        assert!(report.wait_ms >= 60, "{}", report.wait_ms);
+        assert!(report.total_ms >= report.wait_ms);
 
         // A short body, an unusable size and an unloaded model are refused.
         send(&mut host, &observe(3, 64), &FRAME[..100]);
@@ -397,58 +513,55 @@ mod tests {
     }
 
     #[test]
-    fn lines_are_counted_by_a_loaded_model() {
-        let (mut host, worker) = start(Duration::from_secs(5));
+    fn lines_are_counted_while_a_job_waits_for_its_text() {
+        let (mut host, worker) = loaded();
         let lines = "ab\nété\n".as_bytes();
-        send(&mut host, &Request::Count { job: 1 }, lines);
-        assert_eq!(reply(&mut host), failed(Failure::Request));
-        send(&mut host, &load("model"), &[]);
-        assert_eq!(reply(&mut host).0, Reply::Loaded);
-        send(&mut host, &Request::Count { job: 2 }, lines);
+        open(&mut host, 1);
         let counts = [3u32, 4].map(u32::to_le_bytes).concat();
-        assert_eq!(reply(&mut host), (Reply::Counted { job: 2 }, counts));
-        // Unfinished, undecodable and excessive texts are refused.
+        for _ in 0..2 {
+            send(&mut host, &Request::Count { job: 1 }, lines);
+            assert_eq!(
+                reply(&mut host),
+                (Reply::Counted { job: 1 }, counts.clone())
+            );
+        }
+        send(&mut host, &ask(1, "what"), &[]);
+        assert_eq!(reply(&mut host).0, Reply::Text { job: 1 });
+        assert!(matches!(reply(&mut host).0, Reply::Done { job: 1, .. }));
+        // Unfinished, undecodable and excessive texts end the job.
         let many = "\n".repeat(MAX_VISION_COUNT_LINES + 1);
         for (job, refused) in [&b""[..], b"open", b"\xff\n", many.as_bytes()]
             .into_iter()
             .enumerate()
         {
-            send(
-                &mut host,
-                &Request::Count {
-                    job: job as u64 + 3,
-                },
-                refused,
-            );
+            let job = job as u64 + 2;
+            open(&mut host, job);
+            send(&mut host, &Request::Count { job }, refused);
             assert_eq!(reply(&mut host), failed(Failure::Request), "{job}");
         }
-        send(&mut host, &Request::Cancel { job: 9 }, &[]);
-        send(&mut host, &Request::Count { job: 9 }, lines);
-        assert_eq!(reply(&mut host), failed(Failure::Cancelled));
+        // A count without an open job gets no answer, and the next job does.
+        send(&mut host, &Request::Count { job: 99 }, lines);
+        answered(&mut host, 100);
         drop(host);
         worker.join().unwrap().unwrap();
     }
 
     #[test]
-    fn a_prompt_with_control_characters_never_reaches_the_model() {
-        let (mut host, worker) = start(Duration::from_secs(5));
-        send(&mut host, &load("model"), &[]);
-        assert_eq!(reply(&mut host).0, Reply::Loaded);
+    fn text_with_control_characters_never_reaches_the_model() {
+        let (mut host, worker) = loaded();
         for (job, text) in ["a\u{0}b", "a\rb", ""].into_iter().enumerate() {
-            let mut request = observe(job as u64 + 1, 64);
-            let Request::Observe { prompt, .. } = &mut request else {
-                unreachable!()
-            };
-            *prompt = text.into();
-            send(&mut host, &request, &FRAME);
+            let job = job as u64 + 1;
+            open(&mut host, job);
+            send(&mut host, &ask(job, text), &[]);
             assert_eq!(reply(&mut host), failed(Failure::Request), "{text:?}");
         }
+        answered(&mut host, 9);
         drop(host);
         worker.join().unwrap().unwrap();
     }
 
     #[test]
-    fn a_job_cancelled_before_it_starts_never_reaches_the_model() {
+    fn a_job_is_cancelled_before_it_starts_or_while_it_waits_for_text() {
         let (mut host, worker) = start(Duration::from_secs(5));
         // The cancellation overtakes the queued job it names.
         send(&mut host, &Request::Cancel { job: 7 }, &[]);
@@ -456,8 +569,54 @@ mod tests {
         assert_eq!(reply(&mut host).0, Reply::Loaded);
         send(&mut host, &observe(7, 64), &FRAME);
         assert_eq!(reply(&mut host), failed(Failure::Cancelled));
+        // While it waits, at once, whatever the wait allows.
+        open(&mut host, 8);
+        let started = Instant::now();
+        send(&mut host, &Request::Cancel { job: 8 }, &[]);
+        assert_eq!(reply(&mut host), failed(Failure::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // What was still on its way for that job is dropped unanswered.
+        send(&mut host, &ask(8, "late"), &[]);
+        // A cancellation of another job leaves this one open.
+        open(&mut host, 9);
+        send(&mut host, &Request::Cancel { job: 8 }, &[]);
+        send(&mut host, &ask(9, "what"), &[]);
+        assert_eq!(reply(&mut host).0, Reply::Text { job: 9 });
+        assert!(matches!(reply(&mut host).0, Reply::Done { job: 9, .. }));
         drop(host);
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn text_that_never_arrives_ends_the_job_and_the_helper_goes_on() {
+        // The wait for the text is its own, longer here than the idle limit.
+        let (mut host, worker) =
+            start_waiting(Duration::from_millis(100), Duration::from_millis(250));
+        send(&mut host, &load("model"), &[]);
+        assert_eq!(reply(&mut host).0, Reply::Loaded);
+        open(&mut host, 1);
+        let started = Instant::now();
+        assert_eq!(reply(&mut host), failed(Failure::Abandoned));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        send(&mut host, &Request::Count { job: 1 }, b"a\n");
+        send(&mut host, &ask(1, "late"), &[]);
+        answered(&mut host, 2);
+        drop(host);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn another_request_in_place_of_the_text_ends_the_job() {
+        let (mut host, worker) = loaded();
+        open(&mut host, 1);
+        send(&mut host, &observe(2, 64), &FRAME);
+        assert_eq!(reply(&mut host), failed(Failure::Request));
+        answered(&mut host, 3);
+        // The host leaving ends a waiting helper too: there is no one left to
+        // tell, so how it ends does not matter.
+        open(&mut host, 4);
+        drop(host);
+        let _ = worker.join().unwrap();
     }
 
     #[test]

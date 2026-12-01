@@ -27,13 +27,13 @@ mod linux {
     use agent_core::{
         inference::{ErrorCode, InferenceError, Result},
         vision::{
-            LineTokens, MAX_VISION_COUNT_BYTES, MAX_VISION_COUNT_LINES, MAX_VISION_PROMPT_BYTES,
-            VisionFrame, VisionPixels, VisionReport, VisionRequest, VisionRuntime, wire::Failure,
+            MAX_VISION_COUNT_BYTES, MAX_VISION_COUNT_LINES, MAX_VISION_PROMPT_BYTES, VisionFrame,
+            VisionPixels, VisionReport, VisionRequest, VisionRuntime, wire::Failure,
         },
     };
     use agent_vision_worker::{
         host::{Limits, ModelFiles, VisionWorker},
-        serve::{Counts, Job, Loader, Model, serve},
+        serve::{Counts, Job, Loader, Model, Rest, Waits, serve},
     };
     use zeroize::Zeroizing;
 
@@ -88,28 +88,52 @@ mod linux {
         )
     }
 
-    impl Model for FakeModel {
-        /// A line's length stands in for its tokens.
-        fn count(&mut self, line: &str) -> std::result::Result<u32, Failure> {
-            match line {
-                "crash\n" => std::process::abort(),
-                "hang\n" => loop {
-                    thread::sleep(Duration::from_secs(1));
-                },
-                "slow\n" => thread::sleep(Duration::from_millis(20)),
-                "fail\n" => return Err(Failure::Inference),
-                _ => {}
-            }
-            Ok(line.len() as u32)
-        }
+    /// The pixel value of an ordinary frame, and of frames that make the
+    /// first phase behave otherwise.
+    const PLAIN: u8 = 40;
+    const SLOW: u8 = 41;
+    const HANGS: u8 = 42;
+    const FAILS: u8 = 43;
+    const RETIRES: u8 = 44;
+    /// How long the stand-in helper waits for the text after a picture.
+    const SUFFIX: Duration = Duration::from_millis(400);
 
+    /// A line's length stands in for its tokens.
+    fn tokens(line: &str) -> std::result::Result<u32, Failure> {
+        match line {
+            "crash\n" => std::process::abort(),
+            "hang\n" => loop {
+                thread::sleep(Duration::from_secs(1));
+            },
+            "slow\n" => thread::sleep(Duration::from_millis(20)),
+            "fail\n" => return Err(Failure::Inference),
+            _ => {}
+        }
+        Ok(line.len() as u32)
+    }
+
+    impl Model for FakeModel {
         fn answer(
             &mut self,
             job: &Job<'_>,
             cancelled: &dyn Fn() -> bool,
+            rest: &mut Rest<'_>,
             emit: &mut dyn FnMut(&str) -> std::result::Result<(), Failure>,
         ) -> std::result::Result<Counts, Failure> {
-            match job.prompt {
+            match job.rgb[0] {
+                SLOW => thread::sleep(Duration::from_millis(100)),
+                HANGS => loop {
+                    thread::sleep(Duration::from_secs(1));
+                },
+                FAILS => return Err(Failure::Inference),
+                RETIRES if self.answered > 0 => std::process::exit(0),
+                _ => {}
+            }
+            if cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            let prompt = rest(&mut tokens)?;
+            match prompt.as_str() {
                 "crash" => {
                     emit("partial")?;
                     std::process::abort();
@@ -124,7 +148,6 @@ mod linux {
                     emit(".")?;
                     thread::sleep(Duration::from_millis(10));
                 },
-                "retire" if self.answered > 0 => std::process::exit(0),
                 "probe" => emit(&containment(&self.paths))?,
                 "fail" => return Err(Failure::Inference),
                 _ => {
@@ -145,7 +168,11 @@ mod linux {
 
     pub fn helper(idle: String) {
         let idle = Duration::from_millis(idle.parse().expect("idle milliseconds"));
-        serve(FakeLoader, std::io::stdin(), std::io::stdout(), idle).expect("serve");
+        let waits = Waits {
+            idle,
+            suffix: SUFFIX,
+        };
+        serve(FakeLoader, std::io::stdin(), std::io::stdout(), waits).expect("serve");
     }
 
     fn file(content: &str) -> File {
@@ -184,15 +211,47 @@ mod linux {
         worker_with("model", Duration::from_secs(30))
     }
 
-    fn frame() -> VisionFrame {
+    /// For helpers that crash. The system's crash handler runs before the
+    /// socket closes, which can outlast the short job limit; these tests are
+    /// about the crash, not that limit.
+    fn crashing_worker() -> VisionWorker {
+        worker().with_limits(Limits {
+            load: Duration::from_secs(5),
+            job: Duration::from_secs(10),
+            cancel_grace: Duration::from_millis(200),
+        })
+    }
+
+    fn sized(width: u32, height: u32, value: u8) -> VisionFrame {
+        let stride = width * 4;
         VisionFrame::new(
-            1280,
-            720,
-            5120,
+            width,
+            height,
+            stride,
             VisionPixels::Bgrx,
-            Zeroizing::new(vec![40; 5120 * 720]),
+            Zeroizing::new(vec![value; (stride * height) as usize]),
         )
         .unwrap()
+    }
+
+    fn frame_of(value: u8) -> VisionFrame {
+        sized(1280, 720, value)
+    }
+
+    fn request(frame: &VisionFrame) -> VisionRequest<'_> {
+        VisionRequest {
+            frame,
+            max_tokens: 16,
+            longest_side: 512,
+        }
+    }
+
+    fn stopped() -> InferenceError {
+        InferenceError::new(ErrorCode::Cancelled, "stopped")
+    }
+
+    fn text(prompt: &str) -> Result<Zeroizing<String>> {
+        Ok(Zeroizing::new(prompt.to_owned()))
     }
 
     /// One job whose `check` succeeds until `stop` returns true for the text
@@ -202,32 +261,52 @@ mod linux {
         prompt: &str,
         stop: impl Fn(&str) -> bool,
     ) -> (Result<VisionReport>, String) {
-        let frame = frame();
-        let text = std::cell::RefCell::new(String::new());
+        let frame = frame_of(PLAIN);
+        let seen = std::cell::RefCell::new(String::new());
         let result = worker.observe(
-            &VisionRequest {
-                frame: &frame,
-                prompt,
-                max_tokens: 16,
-                longest_side: 512,
-            },
+            &request(&frame),
+            &mut |_| text(prompt),
             &mut || {
-                if stop(&text.borrow()) {
-                    Err(InferenceError::new(ErrorCode::Cancelled, "stopped"))
+                if stop(&seen.borrow()) {
+                    Err(stopped())
                 } else {
                     Ok(())
                 }
             },
             &mut |part| {
-                text.borrow_mut().push_str(part);
+                seen.borrow_mut().push_str(part);
                 Ok(())
             },
         );
-        (result, text.into_inner())
+        (result, seen.into_inner())
     }
 
     fn ask(worker: &mut VisionWorker, prompt: &str) -> (Result<VisionReport>, String) {
         ask_until(worker, prompt, |_| false)
+    }
+
+    /// One job on a frame of `value`, whose second phase is `compose`. Also
+    /// returns how often that was called.
+    fn two_phase(
+        worker: &mut VisionWorker,
+        value: u8,
+        mut compose: impl FnMut(&mut dyn FnMut(&str) -> Result<Vec<u32>>) -> Result<Zeroizing<String>>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> (Result<VisionReport>, u32) {
+        // Small enough to be sent at once, so that what happens next is
+        // about the phases.
+        let frame = sized(128, 72, value);
+        let mut composed = 0;
+        let result = worker.observe(
+            &request(&frame),
+            &mut |count| {
+                composed += 1;
+                compose(count)
+            },
+            &mut check,
+            &mut |_| Ok(()),
+        );
+        (result, composed)
     }
 
     fn answered(worker: &mut VisionWorker) -> u32 {
@@ -285,7 +364,7 @@ mod linux {
     }
 
     fn a_crash_is_a_typed_error_and_the_next_job_restarts() {
-        let mut worker = worker();
+        let mut worker = crashing_worker();
         let first = answered(&mut worker);
         let (result, text) = ask(&mut worker, "crash");
         assert_eq!(code(result), ErrorCode::WorkerStopped);
@@ -343,14 +422,10 @@ mod linux {
     fn a_refused_sink_stops_the_job() {
         let mut worker = worker();
         let first = answered(&mut worker);
-        let frame = frame();
+        let frame = frame_of(PLAIN);
         let result = worker.observe(
-            &VisionRequest {
-                frame: &frame,
-                prompt: "slow",
-                max_tokens: 16,
-                longest_side: 512,
-            },
+            &request(&frame),
+            &mut |_| text("slow"),
             &mut || Ok(()),
             &mut |_| Err(InferenceError::new(ErrorCode::StreamClosed, "closed")),
         );
@@ -365,39 +440,217 @@ mod linux {
         assert_eq!(worker.process_id(), None);
     }
 
-    fn count(worker: &mut VisionWorker, lines: &str) -> Result<LineTokens> {
-        worker.count_line_tokens(lines, &mut || Ok(()))
+    fn lines_are_counted_between_the_phases() {
+        let mut worker = worker();
+        let most = "y\n".repeat(MAX_VISION_COUNT_LINES);
+        let mut counts = Vec::new();
+        let (result, composed) = two_phase(
+            &mut worker,
+            PLAIN,
+            |count| {
+                counts.push(count("ab\n\nmulti é\n")?);
+                // The largest count the helper accepts.
+                counts.push(count(&most)?);
+                text("look")
+            },
+            || Ok(()),
+        );
+        result.unwrap();
+        assert_eq!(composed, 1);
+        assert_eq!(counts[0], [3, 1, 9]);
+        assert_eq!(counts[1], vec![2; MAX_VISION_COUNT_LINES]);
+        let first = worker.process_id().unwrap();
+        assert_eq!(answered(&mut worker), first);
     }
 
-    fn lines_are_counted_on_the_helper_that_answers() {
+    fn the_text_is_asked_for_only_after_the_picture_is_taken_in() {
         let mut worker = worker();
-        let counted = count(&mut worker, "ab\n\nmulti é\n").unwrap();
-        assert_eq!(counted.counts, [3, 1, 9]);
-        let first = worker.process_id().unwrap();
-        let again = count(&mut worker, "x\n").unwrap();
-        assert_eq!((again.counts, again.load_ms), (vec![2], 0));
-        // The job that follows needs no second load.
-        assert_eq!(answered(&mut worker), first);
-        // The largest count the helper accepts.
-        let most = "y\n".repeat(MAX_VISION_COUNT_LINES);
-        assert_eq!(
-            count(&mut worker, &most).unwrap().counts,
-            vec![2; MAX_VISION_COUNT_LINES]
+        let first = answered(&mut worker);
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        let (result, composed) = two_phase(
+            &mut worker,
+            SLOW,
+            |_| {
+                waited = started.elapsed();
+                text("look")
+            },
+            || Ok(()),
         );
+        result.unwrap();
+        assert_eq!(composed, 1);
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
         assert_eq!(worker.process_id(), Some(first));
     }
 
-    fn unusable_counts_are_refused_before_any_process() {
+    fn a_picture_the_model_cannot_take_in_never_asks_for_text() {
         let mut worker = worker();
+        let first = answered(&mut worker);
+        let (result, composed) = two_phase(&mut worker, FAILS, |_| text("look"), || Ok(()));
+        assert_eq!(code(result), ErrorCode::GenerationFailed);
+        assert_eq!(composed, 0);
+        assert!(!alive(first));
+        answered(&mut worker);
+    }
+
+    fn unusable_counts_and_text_are_refused_and_the_helper_is_kept() {
+        let mut worker = worker();
+        let first = answered(&mut worker);
         let many = "\n".repeat(MAX_VISION_COUNT_LINES + 1);
         let long = format!("{}\n", "x".repeat(MAX_VISION_COUNT_BYTES));
         for lines in ["", "no break", many.as_str(), long.as_str()] {
-            assert_eq!(
-                count(&mut worker, lines).unwrap_err().code,
-                ErrorCode::InvalidConfig
+            let (result, _) = two_phase(
+                &mut worker,
+                PLAIN,
+                |count| {
+                    count(lines)?;
+                    text("look")
+                },
+                || Ok(()),
             );
+            assert_eq!(code(result), ErrorCode::InvalidConfig);
+            assert_eq!(worker.process_id(), Some(first));
         }
-        assert_eq!(worker.process_id(), None);
+        let long = "x".repeat(MAX_VISION_PROMPT_BYTES + 1);
+        for prompt in ["", long.as_str(), "bell\u{7}"] {
+            assert_eq!(code(ask(&mut worker, prompt).0), ErrorCode::InvalidConfig);
+            assert_eq!(worker.process_id(), Some(first));
+        }
+        assert_eq!(answered(&mut worker), first);
+    }
+
+    fn a_second_phase_that_fails_ends_the_job_and_keeps_the_helper() {
+        let mut worker = worker();
+        let first = answered(&mut worker);
+        let (result, _) = two_phase(
+            &mut worker,
+            PLAIN,
+            |_| Err(InferenceError::new(ErrorCode::TimedOut, "no text")),
+            || Ok(()),
+        );
+        assert_eq!(result.unwrap_err().message, "no text");
+        assert_eq!(worker.process_id(), Some(first));
+        assert_eq!(answered(&mut worker), first);
+    }
+
+    /// Text that arrives after the helper gave the job up, however the host
+    /// learns of that.
+    fn text_that_comes_too_late_is_a_typed_error_and_the_helper_is_kept() {
+        let mut worker = worker();
+        let first = answered(&mut worker);
+        let late = || thread::sleep(SUFFIX + Duration::from_millis(150));
+        // Found out when the text is sent.
+        let (result, _) = two_phase(
+            &mut worker,
+            PLAIN,
+            |_| {
+                late();
+                text("look")
+            },
+            || Ok(()),
+        );
+        assert_eq!(code(result), ErrorCode::TimedOut);
+        assert_eq!(worker.process_id(), Some(first));
+        assert_eq!(answered(&mut worker), first);
+        // Found out when lines are counted, whatever is composed afterwards.
+        for give_up in [false, true] {
+            let (result, _) = two_phase(
+                &mut worker,
+                PLAIN,
+                |count| {
+                    late();
+                    assert_eq!(count("a\n").unwrap_err().code, ErrorCode::TimedOut);
+                    assert_eq!(count("b\n").unwrap_err().code, ErrorCode::TimedOut);
+                    if give_up {
+                        Err(stopped())
+                    } else {
+                        text("look")
+                    }
+                },
+                || Ok(()),
+            );
+            let expected = if give_up {
+                ErrorCode::Cancelled
+            } else {
+                ErrorCode::TimedOut
+            };
+            assert_eq!(code(result), expected);
+            assert_eq!(worker.process_id(), Some(first), "{give_up}");
+            assert_eq!(answered(&mut worker), first);
+        }
+        // The caller fails after it.
+        let (result, _) = two_phase(
+            &mut worker,
+            PLAIN,
+            |_| {
+                late();
+                Err(stopped())
+            },
+            || Ok(()),
+        );
+        assert_eq!(result.unwrap_err().message, "stopped");
+        assert_eq!(answered(&mut worker), first);
+    }
+
+    /// A check that stops the job once `after` has passed.
+    fn stops_after(after: Duration) -> impl FnMut() -> Result<()> {
+        let started = Instant::now();
+        move || {
+            (started.elapsed() < after)
+                .then_some(())
+                .ok_or_else(stopped)
+        }
+    }
+
+    fn cancellation_while_the_picture_is_taken_in() {
+        let mut worker = worker();
+        // A first phase that ends within the grace keeps the helper.
+        let first = answered(&mut worker);
+        let after = Duration::from_millis(20);
+        let (result, composed) = two_phase(&mut worker, SLOW, |_| text("look"), stops_after(after));
+        assert_eq!(result.unwrap_err().message, "stopped");
+        assert_eq!(composed, 0);
+        assert_eq!(worker.process_id(), Some(first));
+        assert_eq!(answered(&mut worker), first);
+        // One that does not is ended with it.
+        let started = Instant::now();
+        let (result, composed) =
+            two_phase(&mut worker, HANGS, |_| text("look"), stops_after(after));
+        assert_eq!(result.unwrap_err().message, "stopped");
+        assert!(started.elapsed() < Duration::from_millis(700));
+        assert_eq!(composed, 0);
+        assert!(!alive(first));
+        assert_ne!(answered(&mut worker), first);
+    }
+
+    fn cancellation_while_the_text_is_awaited_keeps_the_helper() {
+        let mut worker = worker();
+        let first = answered(&mut worker);
+        let cancelled = std::cell::Cell::new(false);
+        let stop = |cancelled: &std::cell::Cell<bool>| {
+            (!cancelled.get()).then_some(()).ok_or_else(stopped)
+        };
+        // While the caller composes, and just as it returns its text.
+        for returns_text in [false, true] {
+            cancelled.set(false);
+            let (result, composed) = two_phase(
+                &mut worker,
+                PLAIN,
+                |_| {
+                    cancelled.set(true);
+                    if returns_text {
+                        text("look")
+                    } else {
+                        Err(stopped())
+                    }
+                },
+                || stop(&cancelled),
+            );
+            assert_eq!(result.unwrap_err().message, "stopped", "{returns_text}");
+            assert_eq!(composed, 1);
+            assert_eq!(worker.process_id(), Some(first));
+            assert_eq!(answered(&mut worker), first);
+        }
     }
 
     fn a_count_stops_when_cancelled_and_keeps_the_helper() {
@@ -405,11 +658,15 @@ mod linux {
         let first = answered(&mut worker);
         let lines = "slow\n".repeat(200);
         let started = Instant::now();
-        let result = worker.count_line_tokens(&lines, &mut || {
-            (started.elapsed() < Duration::from_millis(100))
-                .then_some(())
-                .ok_or_else(|| InferenceError::new(ErrorCode::Cancelled, "stopped"))
-        });
+        let (result, _) = two_phase(
+            &mut worker,
+            PLAIN,
+            |count| {
+                count(&lines)?;
+                text("look")
+            },
+            stops_after(Duration::from_millis(100)),
+        );
         assert_eq!(result.unwrap_err().message, "stopped");
         assert!(started.elapsed() < Duration::from_millis(700));
         assert_eq!(worker.process_id(), Some(first));
@@ -417,14 +674,28 @@ mod linux {
     }
 
     fn a_count_that_fails_hangs_or_crashes_ends_the_helper() {
-        for (line, code) in [
+        for (line, code_) in [
             ("fail\n", ErrorCode::GenerationFailed),
             ("hang\n", ErrorCode::TimedOut),
             ("crash\n", ErrorCode::WorkerStopped),
         ] {
-            let mut worker = worker();
+            let mut worker = if line == "crash\n" {
+                crashing_worker()
+            } else {
+                worker()
+            };
             let first = answered(&mut worker);
-            assert_eq!(count(&mut worker, line).unwrap_err().code, code, "{line}");
+            let (result, _) = two_phase(
+                &mut worker,
+                PLAIN,
+                |count| {
+                    // A counting failure ends the job even if it is ignored.
+                    let _ = count(line);
+                    text("look")
+                },
+                || Ok(()),
+            );
+            assert_eq!(code(result), code_, "{line}");
             assert!(!alive(first));
             answered(&mut worker);
         }
@@ -432,9 +703,20 @@ mod linux {
 
     fn unusable_requests_are_refused_before_any_process() {
         let mut worker = worker();
-        let long = "x".repeat(MAX_VISION_PROMPT_BYTES + 1);
-        for prompt in ["", long.as_str(), "bell\u{7}"] {
-            assert_eq!(code(ask(&mut worker, prompt).0), ErrorCode::InvalidConfig);
+        let frame = frame_of(PLAIN);
+        for (max_tokens, longest_side) in [(0, 512), (100_000, 512), (16, 1), (16, 100_000)] {
+            let request = VisionRequest {
+                frame: &frame,
+                max_tokens,
+                longest_side,
+            };
+            let result = worker.observe(
+                &request,
+                &mut |_| panic!("composed"),
+                &mut || Ok(()),
+                &mut |_| Ok(()),
+            );
+            assert_eq!(code(result), ErrorCode::InvalidConfig);
         }
         assert_eq!(worker.process_id(), None);
     }
@@ -465,8 +747,9 @@ mod linux {
     fn a_helper_that_retires_as_a_job_arrives_is_replaced() {
         let mut worker = worker();
         let first = answered(&mut worker);
-        let (result, _) = ask(&mut worker, "retire");
+        let (result, composed) = two_phase(&mut worker, RETIRES, |_| text("look"), || Ok(()));
         result.unwrap();
+        assert_eq!(composed, 1);
         assert_ne!(worker.process_id(), Some(first));
     }
 
@@ -539,12 +822,36 @@ mod linux {
                 a_job_stopped_before_it_starts_spawns_nothing,
             ),
             (
-                "lines_are_counted_on_the_helper_that_answers",
-                lines_are_counted_on_the_helper_that_answers,
+                "lines_are_counted_between_the_phases",
+                lines_are_counted_between_the_phases,
             ),
             (
-                "unusable_counts_are_refused_before_any_process",
-                unusable_counts_are_refused_before_any_process,
+                "the_text_is_asked_for_only_after_the_picture_is_taken_in",
+                the_text_is_asked_for_only_after_the_picture_is_taken_in,
+            ),
+            (
+                "a_picture_the_model_cannot_take_in_never_asks_for_text",
+                a_picture_the_model_cannot_take_in_never_asks_for_text,
+            ),
+            (
+                "unusable_counts_and_text_are_refused_and_the_helper_is_kept",
+                unusable_counts_and_text_are_refused_and_the_helper_is_kept,
+            ),
+            (
+                "a_second_phase_that_fails_ends_the_job_and_keeps_the_helper",
+                a_second_phase_that_fails_ends_the_job_and_keeps_the_helper,
+            ),
+            (
+                "text_that_comes_too_late_is_a_typed_error_and_the_helper_is_kept",
+                text_that_comes_too_late_is_a_typed_error_and_the_helper_is_kept,
+            ),
+            (
+                "cancellation_while_the_picture_is_taken_in",
+                cancellation_while_the_picture_is_taken_in,
+            ),
+            (
+                "cancellation_while_the_text_is_awaited_keeps_the_helper",
+                cancellation_while_the_text_is_awaited_keeps_the_helper,
             ),
             (
                 "a_count_stops_when_cancelled_and_keeps_the_helper",

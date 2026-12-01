@@ -1,6 +1,9 @@
 //! Version 1 local vision contracts: one question about one frame, answered
 //! by an isolated helper process, and the messages that cross its private
-//! socket. Nothing here keeps a pixel or a word after it is dropped.
+//! socket. A question has two phases: the helper takes the picture in first
+//! and gets the text that follows it afterwards, so that the host can prepare
+//! that text meanwhile. Nothing here keeps a pixel or a word after it is
+//! dropped.
 
 use std::io::{self, Read, Write};
 
@@ -160,36 +163,42 @@ pub struct VisionReport {
     pub truncated: bool,
     /// Zero when the model was already loaded.
     pub load_ms: u64,
-    /// Filling the chat template and tokenizing the text around the picture.
+    /// Filling the chat template.
     pub template_ms: u64,
-    /// Preparing and encoding the picture, up to where the text begins.
+    /// Preparing and encoding the picture, up to where the text after it
+    /// begins.
     pub image_ms: u64,
-    /// Evaluating the text after the picture.
+    /// Waiting for the text after the picture, once the picture was taken in.
+    pub wait_ms: u64,
+    /// Tokenizing that text.
+    pub suffix_ms: u64,
+    /// Evaluating it.
     pub prompt_ms: u64,
     /// Both from the moment the helper holds the frame.
     pub first_token_ms: u64,
     pub total_ms: u64,
 }
 
+/// The first phase of a question: the picture.
 pub struct VisionRequest<'a> {
     pub frame: &'a VisionFrame,
-    pub prompt: &'a str,
     pub max_tokens: u32,
     /// Longest side of the image given to the model.
     pub longest_side: u32,
 }
 
-/// Token counts of one [`VisionRuntime::count_line_tokens`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LineTokens {
-    /// One count for each line, in order.
-    pub counts: Vec<u32>,
-    /// Zero when the model was already loaded.
-    pub load_ms: u64,
-}
+/// The model's own token count of each line of a text, in order, every line
+/// with its line break. The text is read as data: it cannot become a special
+/// token.
+pub type CountLines<'a> = dyn FnMut(&str) -> Result<Vec<u32>> + 'a;
 
-/// A host-supplied local text recogniser for one screen frame.
-pub trait ScreenReader {
+/// Writes the second phase of a question, the text that follows the picture,
+/// counting lines with the model's tokenizer as it needs to.
+pub type Compose<'a> = dyn FnMut(&mut CountLines<'_>) -> Result<Zeroizing<String>> + 'a;
+
+/// A host-supplied local text recogniser for one screen frame. It runs on a
+/// thread of its own while the model takes the picture in.
+pub trait ScreenReader: Send {
     /// Identity of the recogniser, recorded in receipts.
     fn engine(&self) -> &str;
 
@@ -208,21 +217,17 @@ pub trait VisionRuntime {
     /// Identity of the model files this runtime holds.
     fn model_id(&self) -> &str;
 
-    /// The model's own token count of each line of `lines`, every line with
-    /// its line break. The text is read as data: it cannot become a special
-    /// token. `check` stops the count as it stops a job.
-    fn count_line_tokens(
-        &mut self,
-        lines: &str,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<LineTokens>;
-
-    /// Answer one prompt about one frame, passing text on as it is produced.
-    /// `check` is polled while waiting; its error stops the job promptly and
-    /// is returned, as is an error from `on_text`.
+    /// Answer one question about one frame, passing text on as it is
+    /// produced. The model is given the picture first. `compose` is then
+    /// called once, on this thread, for the text that follows it, which is
+    /// read as data; the model keeps working on the picture while the caller
+    /// prepares that text on other threads. `check` is polled while waiting;
+    /// its error stops the job promptly and is returned, as are errors from
+    /// `compose` and `on_text`.
     fn observe(
         &mut self,
         request: &VisionRequest<'_>,
+        compose: &mut Compose<'_>,
         check: &mut dyn FnMut() -> Result<()>,
         on_text: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<VisionReport>;
@@ -303,20 +308,25 @@ pub mod wire {
             projector: String,
             threads: u32,
         },
-        /// The body is the UTF-8 lines to count, each ending in a line break.
-        Count {
-            job: u64,
-        },
-        /// The body is the frame.
+        /// Opens a job: the first phase. The body is the frame.
         Observe {
             job: u64,
             width: u32,
             height: u32,
             stride: u32,
             format: VisionPixels,
-            prompt: String,
             max_tokens: u32,
             longest_side: u32,
+        },
+        /// Within the open job. The body is the UTF-8 lines to count, each
+        /// ending in a line break.
+        Count {
+            job: u64,
+        },
+        /// The second phase of the open job: the text after the picture.
+        Ask {
+            job: u64,
+            prompt: String,
         },
         Cancel {
             job: u64,
@@ -333,12 +343,19 @@ pub mod wire {
         Cancelled,
         ContextLimit,
         Inference,
+        /// The text after the picture did not arrive in time. The job is over
+        /// and the helper is ready for the next one.
+        Abandoned,
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum Reply {
         Loaded,
+        /// The picture of this job is taken in.
+        Prepared {
+            job: u64,
+        },
         /// The body is one little-endian `u32` for each line.
         Counted {
             job: u64,
@@ -543,15 +560,9 @@ mod tests {
     fn the_longest_usable_prompt_fits_one_message() {
         // Quotes, backslashes and line breaks take two bytes each as JSON.
         for worst in ["\"", "\\", "\n"] {
-            let request = Request::Observe {
+            let request = Request::Ask {
                 job: u64::MAX,
-                width: u32::MAX,
-                height: u32::MAX,
-                stride: u32::MAX,
-                format: VisionPixels::Bgrx,
                 prompt: worst.repeat(MAX_VISION_PROMPT_BYTES),
-                max_tokens: u32::MAX,
-                longest_side: u32::MAX,
             };
             assert!(wire::head(&request, 0).is_ok(), "{worst:?}");
         }
@@ -603,18 +614,28 @@ mod tests {
                 height: 1,
                 stride: 3,
                 format: VisionPixels::Rgb,
-                prompt: "what".into(),
                 max_tokens: 8,
                 longest_side: 512,
             },
             &[1, 2, 3],
         )
         .unwrap();
+        wire::write(
+            &mut bytes,
+            &Request::Ask {
+                job: 4,
+                prompt: "what".into(),
+            },
+            &[],
+        )
+        .unwrap();
         wire::write(&mut bytes, &Request::Unload, &[]).unwrap();
         let mut input = bytes.as_slice();
         let (first, body) = wire::read::<Request>(&mut input, 3).unwrap().unwrap();
-        assert!(matches!(first, Request::Observe { job: 4, ref prompt, .. } if prompt == "what"));
+        assert!(matches!(first, Request::Observe { job: 4, .. }));
         assert_eq!(body.as_slice(), [1, 2, 3]);
+        let (asked, _) = wire::read::<Request>(&mut input, 3).unwrap().unwrap();
+        assert!(matches!(asked, Request::Ask { job: 4, ref prompt } if prompt == "what"));
         let (second, body) = wire::read::<Request>(&mut input, 3).unwrap().unwrap();
         assert!(matches!(second, Request::Unload) && body.is_empty());
         assert!(wire::read::<Request>(&mut input, 3).unwrap().is_none());

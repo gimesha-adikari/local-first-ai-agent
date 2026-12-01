@@ -15,3 +15,6 @@ use std::time::Duration;
 pub const THREADS: u32 = 4;
 /// A helper with nothing to do for this long exits, releasing the model.
 pub const IDLE_UNLOAD: Duration = Duration::from_secs(120);
+/// Longest wait, once a picture is taken in, for the text that follows it.
+/// Above the time reading a screen's text may take.
+pub const SUFFIX_WAIT: Duration = Duration::from_secs(60);

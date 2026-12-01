@@ -26,7 +26,10 @@ fn main() {
         model::LlamaLoader::default(),
         std::io::stdin(),
         replies,
-        agent_vision_worker::IDLE_UNLOAD,
+        agent_vision_worker::serve::Waits {
+            idle: agent_vision_worker::IDLE_UNLOAD,
+            suffix: agent_vision_worker::SUFFIX_WAIT,
+        },
     );
     if served.is_err() {
         std::process::exit(1);

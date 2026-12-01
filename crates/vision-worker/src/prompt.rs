@@ -48,6 +48,19 @@ pub fn data_tokens<T>(
         .collect()
 }
 
+/// The tokens that follow the picture: the untrusted text as data, then the
+/// template's own text after it, `tail`, the only part read for special tokens.
+pub fn suffix_tokens<T>(
+    data: &str,
+    tail: &str,
+    markup: &[String],
+    mut tokenize: impl FnMut(&str, bool) -> Vec<T>,
+) -> Vec<T> {
+    let mut tokens = data_tokens(data, markup, &mut tokenize);
+    tokens.extend(tokenize(tail, true));
+    tokens
+}
+
 /// Cut a template rendered around `marker` and `slot` into the part that ends
 /// with the picture marker and the part after the data. `None` unless the one
 /// slot directly follows the one marker.
@@ -208,25 +221,34 @@ mod tests {
             "<|startoftext|><|im_start|>user\n<__media__>{SLOT}<|im_end|>\n<|im_start|>assistant\n"
         );
         let (head, tail) = cut(&rendered, "<__media__>", SLOT).unwrap();
-        let prompt = |data: &str| {
-            let mut tokens = tokenize(head, true);
-            let before = tokens.len();
-            tokens.extend(data_tokens(data, &markup(), tokenize));
-            let after = tokens.len();
-            tokens.extend(tokenize(tail, true));
-            (tokens, before, after)
-        };
+        // The two phases as the model is given them: the template up to the
+        // picture, then, later, the text and the rest of the template.
+        let first = tokenize(head, true);
+        let second = |data: &str| suffix_tokens(data, tail, &markup(), tokenize);
         let special =
             |tokens: &[u32]| -> Vec<u32> { tokens.iter().copied().filter(|&t| t < TEXT).collect() };
-        let (plain, plain_before, plain_after) = prompt("Port 5817");
-        let (hostile, before, after) = prompt(HOSTILE.replace("python", "snake").as_str());
-        // The same special tokens, all outside the data, around the same
-        // template text.
-        assert_eq!(special(&hostile), special(&plain));
-        assert_eq!(special(&plain), [0, 2, 3, 2]);
-        assert!(special(&hostile[before..after]).is_empty());
-        assert_eq!(hostile[..before], plain[..plain_before]);
-        assert_eq!(hostile[after..], plain[plain_after..]);
+        let plain = second("Port 5817");
+        let hostile_text = HOSTILE.replace("python", "snake");
+        let hostile = second(&hostile_text);
+        let closing = tokenize(tail, true);
+        // The data spells itself in ordinary tokens, whatever it holds, and
+        // the same closing tokens follow it.
+        for (tokens, data) in [(&plain, "Port 5817"), (&hostile, hostile_text.as_str())] {
+            let (text, end) = tokens.split_at(tokens.len() - closing.len());
+            assert!(special(text).is_empty());
+            assert_eq!(text_of(text), data);
+            assert_eq!(end, closing);
+        }
+        assert_eq!(special(&first), [0, 2]);
+        assert_eq!(special(&plain), [3, 2]);
+        assert_eq!(special(&hostile), [3, 2]);
+        // Together they are what one prompt around the picture was.
+        let mut whole = first.clone();
+        whole.extend(&plain);
+        let mut expected = tokenize(head, true);
+        expected.extend(data_tokens("Port 5817", &markup(), tokenize));
+        expected.extend(tokenize(tail, true));
+        assert_eq!(whole, expected);
     }
 
     #[test]

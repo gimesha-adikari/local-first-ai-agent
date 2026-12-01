@@ -1,6 +1,8 @@
 //! The model and its projector on llama.cpp's multimodal library. CPU only,
 //! greedy, thinking disabled, and a new context for every job so nothing
-//! about one frame is carried into the next.
+//! about one frame is carried into the next. The context first takes in the
+//! template up to the end of the picture, then waits for the text that follows
+//! it and continues from there.
 //!
 //! Only the chat template and the picture marker are read for special tokens.
 //! The prompt holds text from the screen and the user, so it never passes
@@ -11,7 +13,7 @@ use std::{ffi::CString, num::NonZeroU32, path::Path, rc::Rc, time::Instant};
 use agent_core::vision::wire::Failure;
 use agent_vision_worker::{
     prompt,
-    serve::{Counts, Job, Loader, Model},
+    serve::{Counts, Job, Loader, Model, Rest},
 };
 use llama_cpp_2::{
     context::params::LlamaContextParams,
@@ -164,11 +166,13 @@ fn markup_of(vocab: &LlamaVocab<'_>) -> Vec<String> {
         .collect()
 }
 
+fn tokenizer<'a>(vocab: &'a LlamaVocab<'a>) -> impl FnMut(&str, bool) -> Vec<LlamaToken> + 'a {
+    |text, special| vocab.tokenize(text.as_bytes(), false, special)
+}
+
 /// The tokens of untrusted text, none of them a special one.
 fn prompt_tokens(vocab: &LlamaVocab<'_>, markup: &[String], text: &str) -> Vec<LlamaToken> {
-    prompt::data_tokens(text, markup, |piece, special| {
-        vocab.tokenize(piece.as_bytes(), false, special)
-    })
+    prompt::data_tokens(text, markup, tokenizer(vocab))
 }
 
 fn millis(since: Instant) -> u64 {
@@ -198,15 +202,11 @@ fn ready(pending: &mut Zeroizing<Vec<u8>>, last: bool) -> Option<Zeroizing<Strin
 }
 
 impl Model for LlamaVision {
-    fn count(&mut self, line: &str) -> Result<u32, Failure> {
-        let tokens = prompt_tokens(&self.model.vocab(), &self.markup, line);
-        u32::try_from(tokens.len()).map_err(|_| Failure::Inference)
-    }
-
     fn answer(
         &mut self,
         job: &Job<'_>,
         cancelled: &dyn Fn() -> bool,
+        rest: &mut Rest<'_>,
         emit: &mut dyn FnMut(&str) -> Result<(), Failure>,
     ) -> Result<Counts, Failure> {
         let stop = || {
@@ -216,15 +216,9 @@ impl Model for LlamaVision {
                 Ok(())
             }
         };
+        // The first phase: everything up to the end of the picture.
         let started = Instant::now();
         let (head, tail) = around(&self.template, &self.bos, &self.eos, mtmd_default_marker())?;
-        let vocab = self.model.vocab();
-        // Everything after the picture: the prompt as data, then the template.
-        let mut text = prompt_tokens(&vocab, &self.markup, job.prompt);
-        text.extend(vocab.tokenize(tail.as_bytes(), false, true));
-        if text.is_empty() {
-            return Err(Failure::Inference);
-        }
         let template_ms = millis(started);
         let started = Instant::now();
         let picture = MtmdBitmap::from_image_data(job.width, job.height, job.rgb)
@@ -240,7 +234,7 @@ impl Model for LlamaVision {
                 &[&picture],
             )
             .map_err(|_| Failure::Inference)?;
-        let mut prompt_count = u32::try_from(text.len()).map_err(|_| Failure::ContextLimit)?;
+        let mut prompt_count = 0_u32;
         let mut image_tokens = 0;
         for index in 0..chunks.len() {
             let chunk = chunks.get(index).ok_or(Failure::Inference)?;
@@ -271,6 +265,28 @@ impl Model for LlamaVision {
             .eval_chunks(&mut self.projector, &mut context, 0, 0, BATCH as i32, false)
             .map_err(|_| Failure::Inference)?;
         let image_ms = millis(started);
+        stop()?;
+        // The second phase: the text after the picture, as data, then the
+        // template. Meanwhile the host counts that text's lines here.
+        let vocab = self.model.vocab();
+        let markup = &self.markup;
+        let data = rest(&mut |line| {
+            let tokens = prompt_tokens(&vocab, markup, line);
+            u32::try_from(tokens.len()).map_err(|_| Failure::Inference)
+        })?;
+        let started = Instant::now();
+        let text = prompt::suffix_tokens(&data, &tail, markup, tokenizer(&vocab));
+        drop(data);
+        if text.is_empty() {
+            return Err(Failure::Inference);
+        }
+        prompt_count = u32::try_from(text.len())
+            .map_err(|_| Failure::ContextLimit)?
+            .saturating_add(prompt_count);
+        if prompt_count.saturating_add(job.max_tokens) >= CONTEXT {
+            return Err(Failure::ContextLimit);
+        }
+        let suffix_ms = millis(started);
         let started = Instant::now();
         let mut batch = LlamaBatch::new(BATCH as usize, 1);
         // Where in the last batch the next token's logits are.
@@ -290,7 +306,6 @@ impl Model for LlamaVision {
             context.decode(&mut batch).map_err(|_| Failure::Inference)?;
         }
         let prompt_ms = millis(started);
-        let vocab = self.model.vocab();
         let mut sampler = LlamaSampler::greedy();
         let mut pending = Zeroizing::new(Vec::new());
         let mut output_tokens = 0;
@@ -328,6 +343,7 @@ impl Model for LlamaVision {
             truncated: !ended,
             template_ms,
             image_ms,
+            suffix_ms,
             prompt_ms,
         })
     }
@@ -399,6 +415,16 @@ mod tests {
             hostile.push_str(&format!("{text}{text} {split}\n"));
         }
         let tokens = prompt_tokens(&vocab, &markup, &hostile);
+        // As the second phase sends it, only the closing template text holds
+        // special tokens.
+        let closing = vocab.tokenize(b"<|im_end|>\n<|im_start|>assistant\n", false, true);
+        let second = prompt::suffix_tokens(
+            &hostile,
+            "<|im_end|>\n<|im_start|>assistant\n",
+            &markup,
+            tokenizer(&vocab),
+        );
+        assert_eq!(second, [tokens.as_slice(), closing.as_slice()].concat());
         let found: Vec<_> = tokens.iter().filter(|token| guarded(token)).collect();
         assert!(found.is_empty(), "{found:?}");
         // Read for special tokens, the same text does reach them.
@@ -441,8 +467,12 @@ mod tests {
         let prompt =
             "Answer briefly.\nText read from the screen:\nPort 5817 ready.\nQuestion: Which port?";
         let mut composed = vocab.tokenize(head.as_bytes(), false, true);
-        composed.extend(prompt_tokens(&vocab, &markup, prompt));
-        composed.extend(vocab.tokenize(tail.as_bytes(), false, true));
+        composed.extend(prompt::suffix_tokens(
+            prompt,
+            &tail,
+            &markup,
+            tokenizer(&vocab),
+        ));
         let whole = format!("{head}{prompt}{tail}");
         assert_eq!(composed, vocab.tokenize(whole.as_bytes(), false, true));
         println!(

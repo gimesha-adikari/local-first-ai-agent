@@ -7,7 +7,11 @@
 //! a voice turn or another operation, and it holds the session's
 //! vision-inference slot until it returns, even if the session closes first.
 
-use std::time::Instant;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Instant,
+};
 
 use agent_core::{
     capability::{CapabilityId, Invocation, Locality, Retention, SCREEN_VISION},
@@ -15,7 +19,7 @@ use agent_core::{
     inference::{ErrorCode, InferenceError, Result},
     live::{LiveSessionId, LiveSessionKind, LiveSource},
     vision::{
-        LineTokens, MAX_VISION_ANSWER_BYTES, ScreenQuestion, ScreenReader, ScreenText,
+        CountLines, MAX_VISION_ANSWER_BYTES, ScreenQuestion, ScreenReader, ScreenText,
         ScreenVision, VISION_ANSWER_TOKENS, VISION_LONGEST_SIDE, VisionReport, VisionRequest,
         VisionRuntime, screen_answer_labels, screen_input_labels,
     },
@@ -63,12 +67,24 @@ pub struct ScreenTextUse {
     pub matched: bool,
 }
 
-/// Durations of one question, from the moment it was allowed.
+/// Whether the screen's text reached the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenReading {
+    Read(ScreenTextUse),
+    /// Reading failed this way, and the model had the picture alone.
+    Unread(ErrorCode),
+}
+
+/// Durations of one question, from the moment it was allowed. The screen is
+/// read while the model takes the picture in, so the steps overlap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct AskTimings {
-    /// Reading the screen's text.
+    /// Until the screen's text was read, or reading failed.
     pub ocr_ms: u64,
-    /// Cleaning, counting and choosing lines, without loading the model.
+    /// Waiting for that text after the model had taken the picture in.
+    pub waited_ms: u64,
+    /// Cleaning, counting and choosing lines.
     pub selection_ms: u64,
     /// Loading the model, zero when it was already loaded.
     pub load_ms: u64,
@@ -90,7 +106,7 @@ pub struct VisionReceipt {
     /// The longest side requested for the image the model saw.
     pub longest_side: u32,
     pub outcome: VisionOutcome,
-    pub screen_text: ScreenTextUse,
+    pub screen_text: ScreenReading,
     pub timings: AskTimings,
     pub report: VisionReport,
 }
@@ -99,15 +115,20 @@ pub struct ScreenAnswer {
     pub text: ScreenText,
     /// The answer reached its token limit and is incomplete.
     pub cut: bool,
+    /// No screen text reached the model: reading failed or found none. The
+    /// receipt says which. The answer rests on the downscaled picture alone,
+    /// in which small text cannot be read.
+    pub image_only: bool,
     pub receipt: VisionReceipt,
 }
 
 impl Engine {
-    /// Answer one question about one frame: `reader` recognises the frame's
-    /// text, the lines that best match the question are chosen, and the
-    /// host's local vision model sees the picture, those lines and the
-    /// question. The frame, the text and the lines are dropped when this
-    /// returns; nothing is stored. `session` is the screen watching the user allowed; `gesture` is
+    /// Answer one question about one frame: the host's local vision model
+    /// takes the picture in while `reader` recognises the frame's text on
+    /// another thread, and then sees the lines chosen from that text and the
+    /// question. If the text cannot be read the model answers from the picture
+    /// alone and the answer says so. The frame, the text and the lines are
+    /// dropped when this returns; nothing is stored. `session` is the screen watching the user allowed; `gesture` is
     /// the user asking, and no model, provider event or stored permission can
     /// make one. Pieces of the answer are passed on as they arrive, with the
     /// answer's classes. Ending the session or cancelling stops the job and
@@ -185,38 +206,6 @@ impl Engine {
         };
         let began = Instant::now();
         check()?;
-        let recognised = reader.read(&frame, &check)?;
-        // A reader may finish without having noticed the end.
-        check()?;
-        let ocr_ms = millis(began);
-        let choosing = Instant::now();
-        let recognised_bytes = count(recognised.len());
-        let lines = screen_lines(&recognised);
-        drop(recognised);
-        let measured = if lines.is_empty() {
-            LineTokens::default()
-        } else {
-            runtime.count_line_tokens(&lines, &mut || check())?
-        };
-        check()?;
-        let selection = select(&lines, &measured.counts, asked).ok_or_else(|| {
-            InferenceError::new(
-                ErrorCode::GenerationFailed,
-                "The vision model could not measure the screen's text.",
-            )
-        })?;
-        let screen_text = ScreenTextUse {
-            reader: reader.engine().to_owned(),
-            recognised_bytes,
-            lines_read: count(measured.counts.len()),
-            lines_sent: selection.lines,
-            sent_bytes: count(selection.text.len()),
-            sent_tokens: selection.tokens,
-            matched: selection.matched,
-        };
-        let prompt = screen_prompt(&selection.text, asked);
-        drop((lines, selection));
-        let selection_ms = millis(choosing).saturating_sub(measured.load_ms);
         let labels = screen_answer_labels(&inputs);
         let labelled = |text: &str| {
             Classified::derived(
@@ -225,28 +214,78 @@ impl Engine {
                 agent_core::classification::MODEL_OUTPUT,
             )
         };
+        let request = VisionRequest {
+            frame: &frame,
+            max_tokens: VISION_ANSWER_TOKENS,
+            longest_side: VISION_LONGEST_SIDE,
+        };
         let mut answer = Answer::new();
         let mut first_text_ms = None;
-        let report = runtime.observe(
-            &VisionRequest {
-                frame: &frame,
-                prompt: &prompt,
-                max_tokens: VISION_ANSWER_TOKENS,
-                longest_side: VISION_LONGEST_SIDE,
-            },
-            &mut || check(),
-            &mut |piece| {
-                first_text_ms.get_or_insert_with(|| millis(began));
-                // The session may have ended since the last poll.
-                if !control.is_active() || cancellation.is_cancelled() {
-                    return Err(ended());
-                }
-                match answer.push(piece)? {
-                    "" => Ok(()),
-                    ready => on_text(labelled(ready)),
-                }
-            },
-        )?;
+        let mut timings = AskTimings::default();
+        let mut screen_text = None;
+        let name = reader.engine().to_owned();
+        // Set once the job is over, so that a reader still at work stops.
+        let over = AtomicBool::new(false);
+        let report = thread::scope(|scope| {
+            let (frame, check, over) = (&frame, &check, &over);
+            let reading = scope.spawn(move || {
+                let recognised = reader.read(frame, &|| {
+                    if over.load(Ordering::Acquire) {
+                        return Err(ended());
+                    }
+                    check()
+                });
+                (recognised, millis(began))
+            });
+            let mut reading = Some(reading);
+            let report = runtime.observe(
+                &request,
+                &mut |count_lines| {
+                    let waiting = Instant::now();
+                    let (recognised, ocr_ms) = reading
+                        .take()
+                        .ok_or_else(unreadable)?
+                        .join()
+                        .unwrap_or_else(|_| (Err(unreadable()), millis(began)));
+                    timings.ocr_ms = ocr_ms;
+                    timings.waited_ms = millis(waiting);
+                    // A reader that stopped because the question did, or one
+                    // that finished without noticing.
+                    check()?;
+                    let choosing = Instant::now();
+                    let (used, prompt) = match recognised {
+                        Ok(recognised) => {
+                            let (used, prompt) = choose(&name, recognised, asked, count_lines)?;
+                            (ScreenReading::Read(used), prompt)
+                        }
+                        // The picture can still be asked about.
+                        Err(error) => (ScreenReading::Unread(error.code), screen_prompt("", asked)),
+                    };
+                    check()?;
+                    timings.selection_ms = millis(choosing);
+                    screen_text = Some(used);
+                    Ok(prompt)
+                },
+                &mut || check(),
+                &mut |piece| {
+                    first_text_ms.get_or_insert_with(|| millis(began));
+                    // The session may have ended since the last poll.
+                    if !control.is_active() || cancellation.is_cancelled() {
+                        return Err(ended());
+                    }
+                    match answer.push(piece)? {
+                        "" => Ok(()),
+                        ready => on_text(labelled(ready)),
+                    }
+                },
+            );
+            over.store(true, Ordering::Release);
+            // A job that failed early leaves its reader to be collected.
+            if let Some(reading) = reading {
+                let _ = reading.join();
+            }
+            report
+        })?;
         check()?;
         let rest = answer.rest();
         if !rest.is_empty() {
@@ -264,10 +303,23 @@ impl Engine {
         } else {
             VisionOutcome::Answered
         };
-        let total_ms = millis(began);
+        let screen_text = screen_text.ok_or_else(|| {
+            InferenceError::new(
+                ErrorCode::GenerationFailed,
+                "The vision model answered without the question.",
+            )
+        })?;
+        let image_only = match &screen_text {
+            ScreenReading::Read(used) => used.lines_sent == 0,
+            ScreenReading::Unread(_) => true,
+        };
+        timings.load_ms = report.load_ms;
+        timings.total_ms = millis(began);
+        timings.first_text_ms = first_text_ms.unwrap_or(timings.total_ms);
         Ok(ScreenAnswer {
             text: labelled(text),
             cut: report.truncated,
+            image_only,
             receipt: VisionReceipt {
                 session: shared.id,
                 capability: SCREEN_VISION,
@@ -279,17 +331,52 @@ impl Engine {
                 longest_side: VISION_LONGEST_SIDE,
                 outcome,
                 screen_text,
-                timings: AskTimings {
-                    ocr_ms,
-                    selection_ms,
-                    load_ms: measured.load_ms + report.load_ms,
-                    first_text_ms: first_text_ms.unwrap_or(total_ms),
-                    total_ms,
-                },
+                timings,
                 report,
             },
         })
     }
+}
+
+/// The lines of `recognised` chosen for the question, and the text that
+/// follows the picture with them. `count_lines` is the model's tokenizer.
+fn choose(
+    reader: &str,
+    recognised: Zeroizing<String>,
+    asked: &str,
+    count_lines: &mut CountLines<'_>,
+) -> Result<(ScreenTextUse, Zeroizing<String>)> {
+    let recognised_bytes = count(recognised.len());
+    let lines = screen_lines(&recognised);
+    drop(recognised);
+    let counts = if lines.is_empty() {
+        Vec::new()
+    } else {
+        count_lines(&lines)?
+    };
+    let selection = select(&lines, &counts, asked).ok_or_else(|| {
+        InferenceError::new(
+            ErrorCode::GenerationFailed,
+            "The vision model could not measure the screen's text.",
+        )
+    })?;
+    let used = ScreenTextUse {
+        reader: reader.to_owned(),
+        recognised_bytes,
+        lines_read: count(counts.len()),
+        lines_sent: selection.lines,
+        sent_bytes: count(selection.text.len()),
+        sent_tokens: selection.tokens,
+        matched: selection.matched,
+    };
+    Ok((used, screen_prompt(&selection.text, asked)))
+}
+
+fn unreadable() -> InferenceError {
+    InferenceError::new(
+        ErrorCode::GenerationFailed,
+        "The screen's text could not be read.",
+    )
 }
 
 fn millis(since: Instant) -> u64 {
@@ -361,10 +448,10 @@ impl Answer {
 #[cfg(test)]
 mod tests {
     use std::{
-        rc::Rc,
         sync::{
             Arc,
-            atomic::{AtomicU32, Ordering},
+            atomic::{AtomicBool, AtomicU32, Ordering},
+            mpsc,
         },
         time::{Duration, Instant},
     };
@@ -375,7 +462,7 @@ mod tests {
         },
         inference::Cancellation,
         live::{ChannelBounds, LiveSessionOffer},
-        vision::{LineTokens, ScreenReader, VisionFrame, VisionPixels},
+        vision::{Compose, ScreenReader, VisionFrame, VisionPixels},
     };
 
     use agent_tools::{ocr::Tesseract, screen_text::ScreenOcr};
@@ -395,8 +482,8 @@ mod tests {
         dyn FnMut(&mut dyn FnMut() -> Result<()>, &mut dyn FnMut(&str) -> Result<()>) -> Result<()>,
     >;
 
-    type Look = Box<dyn FnMut(&dyn Fn() -> Result<()>) -> Result<()>>;
-    type Measure = Box<dyn FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>>;
+    type Look = Box<dyn FnMut(&dyn Fn() -> Result<()>) -> Result<()> + Send>;
+    type Take = Box<dyn FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>>;
 
     const ON_SCREEN: &str = "Server ready\n\nOpen port 5817 on host\nUnrelated line\n";
     const ASKS: &str = "Answer the question about this screenshot briefly from the image and the \
@@ -427,7 +514,9 @@ mod tests {
         }
 
         /// Runs `step` while the frame is being read.
-        fn during(step: impl FnMut(&dyn Fn() -> Result<()>) -> Result<()> + 'static) -> Self {
+        fn during(
+            step: impl FnMut(&dyn Fn() -> Result<()>) -> Result<()> + Send + 'static,
+        ) -> Self {
             Self {
                 step: Box::new(step),
                 ..Self::default()
@@ -452,16 +541,22 @@ mod tests {
         }
     }
 
-    /// A stand-in runtime that records what it was asked.
+    /// A stand-in runtime that records what it was asked. A question reaches
+    /// it in two phases, as it does the helper.
     struct Fake {
+        /// Pictures given to it, and questions whose text followed.
+        pictures: u32,
         calls: Arc<AtomicU32>,
         prompt: String,
         sizes: (u32, u32, u32, u32),
+        /// While the picture is taken in.
+        take: Take,
+        /// What the answer consists of.
         step: Step,
         /// The texts counted, and how each line is.
         counted: Vec<String>,
         tokens: fn(&str) -> u32,
-        measure: Measure,
+        measure: Take,
         truncated: bool,
     }
 
@@ -474,9 +569,11 @@ mod tests {
             + 'static,
         ) -> Self {
             Self {
+                pictures: 0,
                 calls: Arc::default(),
                 prompt: String::new(),
                 sizes: (0, 0, 0, 0),
+                take: Box::new(|_| Ok(())),
                 step: Box::new(step),
                 counted: Vec::new(),
                 tokens: |_| 1,
@@ -499,27 +596,14 @@ mod tests {
             "stand-in-vision"
         }
 
-        fn count_line_tokens(
-            &mut self,
-            lines: &str,
-            check: &mut dyn FnMut() -> Result<()>,
-        ) -> Result<LineTokens> {
-            self.counted.push(lines.to_owned());
-            (self.measure)(check)?;
-            Ok(LineTokens {
-                counts: lines.lines().map(self.tokens).collect(),
-                load_ms: 7,
-            })
-        }
-
         fn observe(
             &mut self,
             request: &VisionRequest<'_>,
+            compose: &mut Compose<'_>,
             check: &mut dyn FnMut() -> Result<()>,
             on_text: &mut dyn FnMut(&str) -> Result<()>,
         ) -> Result<VisionReport> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.prompt = request.prompt.to_owned();
+            self.pictures += 1;
             self.sizes = (
                 request.frame.width(),
                 request.frame.height(),
@@ -527,11 +611,21 @@ mod tests {
                 request.max_tokens,
             );
             check()?;
+            (self.take)(check)?;
+            let prompt = compose(&mut |lines: &str| {
+                self.counted.push(lines.to_owned());
+                (self.measure)(check)?;
+                Ok(lines.lines().map(self.tokens).collect())
+            })?;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.prompt = prompt.to_string();
+            check()?;
             (self.step)(check, on_text)?;
             Ok(VisionReport {
                 sent_width: 512,
                 sent_height: 288,
                 output_tokens: 3,
+                load_ms: 7,
                 truncated: self.truncated,
                 ..Default::default()
             })
@@ -631,6 +725,14 @@ mod tests {
         )
     }
 
+    /// What the receipt says was read.
+    fn used(receipt: &VisionReceipt) -> &ScreenTextUse {
+        match &receipt.screen_text {
+            ScreenReading::Read(text) => text,
+            unread => panic!("{unread:?}"),
+        }
+    }
+
     fn joined(pieces: &[ScreenText]) -> String {
         pieces.iter().map(|piece| piece.value().as_str()).collect()
     }
@@ -682,9 +784,10 @@ mod tests {
         assert_eq!(receipt.longest_side, VISION_LONGEST_SIDE);
         assert_eq!(receipt.report.output_tokens, 3);
         assert_eq!(receipt.outcome, VisionOutcome::Answered);
+        assert!(!answer.image_only);
         assert_eq!(
             receipt.screen_text,
-            ScreenTextUse {
+            ScreenReading::Read(ScreenTextUse {
                 reader: "stand-in-reader".into(),
                 recognised_bytes: ON_SCREEN.len() as u32,
                 lines_read: 3,
@@ -692,7 +795,7 @@ mod tests {
                 sent_bytes: ON_SCREEN.len() as u32 - 1,
                 sent_tokens: 3,
                 matched: true,
-            }
+            })
         );
         assert_eq!(receipt.timings.load_ms, 7);
         let recorded = serde_json::to_string(receipt).unwrap() + &format!("{receipt:?}");
@@ -745,7 +848,7 @@ mod tests {
                  Question: Which port is open?"
             )
         );
-        let sent = receipt.screen_text;
+        let sent = used(&receipt);
         assert_eq!(
             (sent.lines_read, sent.lines_sent, sent.sent_bytes),
             (4, 2, 21)
@@ -767,18 +870,181 @@ mod tests {
             question(QUESTION),
             Cancellation::default(),
         );
-        let receipt = answer.unwrap().receipt;
+        let answer = answer.unwrap();
+        assert!(answer.image_only);
         assert!(runtime.counted.is_empty());
         assert_eq!(
             runtime.prompt,
             format!("{ASKS}Question: Which port is open?")
         );
-        let sent = receipt.screen_text;
+        let sent = used(&answer.receipt);
         assert_eq!(
             (sent.recognised_bytes, sent.lines_read, sent.lines_sent),
             (3, 0, 0)
         );
         assert!(!sent.matched);
+    }
+
+    #[test]
+    fn a_screen_that_cannot_be_read_is_answered_from_the_picture_and_marked() {
+        let engine = harness().engine;
+        let session = watch(&engine, Duration::from_secs(60));
+        for reason in [
+            ErrorCode::TimedOut,
+            ErrorCode::UnsupportedCapability,
+            ErrorCode::MemoryLimit,
+            // A reader's own cancellation, with nothing here cancelled.
+            ErrorCode::Cancelled,
+        ] {
+            let mut reader =
+                Reader::during(move |_| Err(InferenceError::new(reason, "reading detail 5817")));
+            let mut runtime = Fake::saying(&["A window."]);
+            let (answer, pieces) = ask_reading(
+                &engine,
+                &session,
+                &mut reader,
+                &mut runtime,
+                question(QUESTION),
+                Cancellation::default(),
+            );
+            let answer = answer.unwrap();
+            assert!(answer.image_only, "{reason:?}");
+            assert_eq!(joined(&pieces), "A window.");
+            assert_eq!(answer.receipt.screen_text, ScreenReading::Unread(reason));
+            assert!(runtime.counted.is_empty());
+            assert_eq!(
+                runtime.prompt,
+                format!("{ASKS}Question: Which port is open?")
+            );
+            // The text is still among what was processed.
+            assert!(answer.text.labels().contains(SCREEN_TEXT));
+            assert!(!format!("{:?}", answer.receipt).contains("detail"));
+        }
+        // A reader that panics is a reader that failed.
+        let mut reader = Reader::during(|_| panic!("reader"));
+        let mut runtime = Fake::saying(&["A window."]);
+        let (answer, _) = ask_reading(
+            &engine,
+            &session,
+            &mut reader,
+            &mut runtime,
+            question(QUESTION),
+            Cancellation::default(),
+        );
+        let answer = answer.unwrap();
+        assert!(answer.image_only);
+        assert_eq!(
+            answer.receipt.screen_text,
+            ScreenReading::Unread(ErrorCode::GenerationFailed)
+        );
+        assert!(engine.reserve().is_ok());
+    }
+
+    #[test]
+    fn the_picture_is_taken_in_while_the_screen_is_read() {
+        let engine = harness().engine;
+        let session = watch(&engine, Duration::from_secs(60));
+        let (reading, read_started) = mpsc::channel();
+        let (taking, take_started) = mpsc::channel();
+        let wait = Duration::from_secs(5);
+        // Each side waits until the other has begun.
+        let mut reader = Reader::during(move |_| {
+            reading.send(()).unwrap();
+            take_started
+                .recv_timeout(wait)
+                .map_err(|_| InferenceError::new(ErrorCode::TimedOut, "not together"))
+        });
+        let mut runtime = Fake::saying(&["yes"]);
+        runtime.take = Box::new(move |_| {
+            taking.send(()).unwrap();
+            read_started.recv_timeout(wait).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(())
+        });
+        let (answer, _) = ask_reading(
+            &engine,
+            &session,
+            &mut reader,
+            &mut runtime,
+            question(QUESTION),
+            Cancellation::default(),
+        );
+        let answer = answer.unwrap();
+        assert!(!answer.image_only);
+        let timings = answer.receipt.timings;
+        // The text was ready before the picture, so nothing waited for it.
+        assert!(timings.waited_ms < 30, "{timings:?}");
+        assert!(timings.first_text_ms >= 30, "{timings:?}");
+    }
+
+    #[test]
+    fn a_job_that_fails_stops_a_reader_that_is_still_reading() {
+        let engine = harness().engine;
+        let session = watch(&engine, Duration::from_secs(60));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&stopped);
+        let mut reader = Reader::during(move |check| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until {
+                if check().is_err() {
+                    seen.store(true, Ordering::SeqCst);
+                    return check();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        });
+        let mut runtime = Fake::saying(&["yes"]);
+        runtime.take =
+            Box::new(|_| Err(InferenceError::new(ErrorCode::WorkerStopped, "no picture")));
+        let started = Instant::now();
+        let (answer, _) = ask_reading(
+            &engine,
+            &session,
+            &mut reader,
+            &mut runtime,
+            question(QUESTION),
+            Cancellation::default(),
+        );
+        assert_eq!(answer.err().unwrap().code, ErrorCode::WorkerStopped);
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(runtime.calls(), 0);
+        assert!(engine.reserve().is_ok());
+    }
+
+    #[test]
+    fn ending_while_the_picture_is_taken_in_stops_the_job_and_the_reader() {
+        let engine = harness().engine;
+        for how in ENDINGS {
+            let (session, cancel, end) = ending(&engine, how);
+            let mut reader = Reader::during(|check| {
+                let until = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < until {
+                    check()?;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            });
+            let mut runtime = Fake::saying(&["yes"]);
+            runtime.take = Box::new(move |check| {
+                end();
+                check()
+            });
+            let started = Instant::now();
+            let result = ask_reading(
+                &engine,
+                &session,
+                &mut reader,
+                &mut runtime,
+                question(QUESTION),
+                cancel,
+            );
+            assert_eq!(code(result), ErrorCode::Cancelled, "{how:?}");
+            assert!(started.elapsed() < Duration::from_secs(4), "{how:?}");
+            assert_eq!((runtime.pictures, runtime.calls()), (1, 0), "{how:?}");
+            assert!(engine.reserve().is_ok());
+        }
     }
 
     #[test]
@@ -795,22 +1061,10 @@ mod tests {
     }
 
     #[test]
-    fn reading_and_counting_failures_end_the_job() {
+    fn counting_failures_end_the_job() {
         let engine = harness().engine;
         let session = watch(&engine, Duration::from_secs(60));
         let mut runtime = Fake::saying(&["yes"]);
-        let mut reader =
-            Reader::during(|_| Err(InferenceError::new(ErrorCode::TimedOut, "slow reading")));
-        let (answer, _) = ask_reading(
-            &engine,
-            &session,
-            &mut reader,
-            &mut runtime,
-            question(QUESTION),
-            Cancellation::default(),
-        );
-        assert_eq!(answer.err().unwrap().code, ErrorCode::TimedOut);
-        assert!(runtime.counted.is_empty());
         runtime.measure =
             Box::new(|_| Err(InferenceError::new(ErrorCode::WorkerStopped, "no count")));
         assert_eq!(
@@ -818,7 +1072,6 @@ mod tests {
             ErrorCode::WorkerStopped
         );
         // Counts that do not match the lines choose nothing.
-        runtime.measure = Box::new(|_| Ok(()));
         let answer = engine.answer_screen_question(
             &session,
             UserGesture::confirmed(),
@@ -840,23 +1093,14 @@ mod tests {
             "short"
         }
 
-        fn count_line_tokens(
-            &mut self,
-            lines: &str,
-            _: &mut dyn FnMut() -> Result<()>,
-        ) -> Result<LineTokens> {
-            Ok(LineTokens {
-                counts: lines.lines().skip(1).map(|_| 1).collect(),
-                load_ms: 0,
-            })
-        }
-
         fn observe(
             &mut self,
             _: &VisionRequest<'_>,
+            compose: &mut Compose<'_>,
             _: &mut dyn FnMut() -> Result<()>,
             _: &mut dyn FnMut(&str) -> Result<()>,
         ) -> Result<VisionReport> {
+            compose(&mut |lines: &str| Ok(lines.lines().skip(1).map(|_| 1).collect()))?;
             panic!("asked without a selection")
         }
     }
@@ -877,13 +1121,16 @@ mod tests {
     ];
 
     /// A session, and what ends it or its job in the given way.
-    fn ending(engine: &Engine, how: Ending) -> (Rc<LiveSession>, Cancellation, impl Fn() + use<>) {
+    fn ending(
+        engine: &Engine,
+        how: Ending,
+    ) -> (Arc<LiveSession>, Cancellation, impl Fn() + Send + use<>) {
         let lifetime = match how {
             Ending::Expire => 150,
             _ => 5000,
         };
-        let session = Rc::new(open_when_free(engine, Duration::from_millis(lifetime)));
-        let held = Rc::clone(&session);
+        let session = Arc::new(open_when_free(engine, Duration::from_millis(lifetime)));
+        let held = Arc::clone(&session);
         let cancel = Cancellation::default();
         let user = cancel.clone();
         let end = move || match how {
@@ -912,7 +1159,7 @@ mod tests {
                 cancel,
             );
             assert_eq!(code(result), ErrorCode::Cancelled, "{how:?}");
-            assert_eq!((reader.calls, runtime.calls()), (0, 0), "{how:?}");
+            assert_eq!((reader.calls, runtime.pictures), (0, 0), "{how:?}");
             assert!(runtime.counted.is_empty(), "{how:?}");
             assert!(engine.reserve().is_ok());
         }
@@ -1127,7 +1374,7 @@ mod tests {
                 "{index}"
             );
         }
-        assert_eq!(runtime.calls(), 0);
+        assert_eq!(runtime.pictures, 0);
         assert!(engine.reserve().is_ok());
     }
 
@@ -1450,65 +1697,12 @@ mod tests {
             .unwrap_or_else(|| "VmHWM unavailable".into())
     }
 
-    /// Time reading a frame and encoding it for the model, one after the other
-    /// and at the same time. A measurement only: the product reads the text
-    /// first, because the prompt needs it before the model can be asked.
-    fn overlap(worker: &mut VisionWorker, reader: &mut ScreenOcr, id: &str, frame: &VisionFrame) {
-        let text = reader.read(frame, &|| Ok(())).unwrap();
-        let lines = screen_lines(&text);
-        let counted = worker.count_line_tokens(&lines, &mut || Ok(())).unwrap();
-        let asked = "What is shown?";
-        let selection = select(&lines, &counted.counts, asked).unwrap();
-        let prompt = screen_prompt(&selection.text, asked);
-        let request = VisionRequest {
-            frame,
-            prompt: &prompt,
-            max_tokens: 1,
-            longest_side: VISION_LONGEST_SIDE,
-        };
-        let observe = |worker: &mut VisionWorker| {
-            worker
-                .observe(&request, &mut || Ok(()), &mut |_| Ok(()))
-                .unwrap()
-        };
-        let read = |reader: &mut ScreenOcr| {
-            let began = Instant::now();
-            reader.read(frame, &|| Ok(())).unwrap();
-            millis(began)
-        };
-        observe(worker);
-        for repeat in 0..4 {
-            for step in 0..2 {
-                let parallel = (repeat + step) % 2 == 1;
-                let load = load_average();
-                let began = Instant::now();
-                let (ocr_ms, report) = if parallel {
-                    std::thread::scope(|scope| {
-                        let reading = scope.spawn(|| read(reader));
-                        let report = observe(worker);
-                        (reading.join().unwrap(), report)
-                    })
-                } else {
-                    (read(reader), observe(worker))
-                };
-                println!(
-                    "OVERLAP {}",
-                    serde_json::json!({
-                        "screen": id, "repeat": repeat, "parallel": parallel,
-                        "wall_ms": millis(began), "ocr_ms": ocr_ms,
-                        "image_ms": report.image_ms, "prompt_ms": report.prompt_ms,
-                        "vision_total_ms": report.total_ms, "load": load,
-                    })
-                );
-            }
-        }
-    }
-
     /// The product path on rendered screens. It prints one line for each
     /// question; answers are scored by hand from that output.
     ///
     /// `AGENT_VISION_FRAMES` holds `manifest.json` and `<id>.ppm` frames,
-    /// `AGENT_VISION_PARAPHRASES` a list of `{screen, id, q}`.
+    /// `AGENT_VISION_PARAPHRASES` a list of `{screen, id, q}`, each with an
+    /// optional `set` name.
     #[test]
     #[ignore = "needs the built vision helper, the vision model files, Tesseract and rendered screens"]
     fn the_real_model_answers_questions_about_synthetic_screens() {
@@ -1578,7 +1772,7 @@ mod tests {
                 .find(|screen| screen["id"] == item["screen"])
                 .expect("a known screen");
             ask(
-                "paraphrase",
+                item["set"].as_str().unwrap_or("paraphrase"),
                 screen,
                 item["id"].as_str().unwrap(),
                 item["q"].as_str().unwrap(),
@@ -1586,26 +1780,25 @@ mod tests {
         }
         println!("VISION {}", peak_memory(worker.process_id().unwrap()));
 
-        for screen in screens.iter().filter(|screen| screen["group"] == "dense") {
-            let id = screen["id"].as_str().unwrap();
-            let frame = captured(&frames.join(format!("{id}.ppm")));
-            overlap(&mut worker, &mut reader, id, &frame);
-        }
-
         // Cancellation while the picture is encoded, then while text arrives.
         let first_screen = screens[0]["id"].as_str().unwrap();
         let frame = captured(&frames.join(format!("{first_screen}.ppm")));
         let request = VisionRequest {
             frame: &frame,
-            prompt: "Describe what this screenshot shows.",
             max_tokens: VISION_ANSWER_TOKENS,
             longest_side: VISION_LONGEST_SIDE,
+        };
+        let describe = || {
+            Ok(Zeroizing::new(
+                "Describe what this screenshot shows.".to_owned(),
+            ))
         };
         let stopped = || InferenceError::new(ErrorCode::Cancelled, "stopped");
         let began = Instant::now();
         let after = Duration::from_millis(700);
         let result = worker.observe(
             &request,
+            &mut |_| describe(),
             &mut || (began.elapsed() < after).then_some(()).ok_or_else(stopped),
             &mut |_| Ok(()),
         );
@@ -1616,7 +1809,23 @@ mod tests {
             worker.process_id().is_some()
         );
         let mut cancelled_at = None;
-        let result = worker.observe(&request, &mut || Ok(()), &mut |_| {
+        let result = worker.observe(
+            &request,
+            &mut |_| {
+                cancelled_at = Some(Instant::now());
+                Err(stopped())
+            },
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        println!(
+            "VISION cancel_while_awaiting_text returned_after_ms={} helper_kept={}",
+            cancelled_at.unwrap().elapsed().as_millis(),
+            worker.process_id().is_some()
+        );
+        let mut cancelled_at = None;
+        let result = worker.observe(&request, &mut |_| describe(), &mut || Ok(()), &mut |_| {
             cancelled_at = Some(Instant::now());
             Err(stopped())
         });
