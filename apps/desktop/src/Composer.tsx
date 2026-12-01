@@ -22,8 +22,10 @@ export default function Composer({
   timeout, onTimeoutChange,
   scopes, scopeRemaining, scopeAction, scopeError, onGrant, onRevoke, onManageAccess, grantDisabled,
   lockMenus = false, placeholder, status, knowledgeControl = null, researchControl = null, researchPanel = null,
-  attachmentControl = null, attachmentTray = null, voiceControl = null,
+  attachmentControl = null, attachmentTray = null, voiceControl = null, screenControl = null,
 }: {
+  /** Chat-only Include my screen toggle. */
+  screenControl?: ReactNode;
   /** Chat-only attach button and the attachments of the open thread. */
   attachmentControl?: ReactNode;
   attachmentTray?: ReactNode;
@@ -193,6 +195,8 @@ export default function Composer({
             {mode === "chat" && knowledgeControl}
 
             {mode === "chat" && researchControl}
+
+            {mode === "chat" && screenControl}
 
             {mode === "chat" && thinkingSupported && (
               <button type="button" className="composer-pill" aria-pressed={thinking}

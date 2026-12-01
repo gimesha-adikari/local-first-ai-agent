@@ -564,6 +564,7 @@ button:disabled { cursor: default; }
 .composer-pill:hover, .composer-pill-menu > .menu-trigger:hover:not(:disabled),
 .composer-pill-menu > .menu-trigger[aria-expanded="true"] { background: var(--surface-hover); color: var(--text); }
 .composer-pill[aria-pressed="true"], .composer-pill-menu-active > .menu-trigger { background: var(--accent-soft); color: var(--accent-strong); }
+.composer-pill[aria-disabled="true"] { opacity: 0.55; }
 .pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-icon-menu > .menu-trigger {
   display: grid; place-items: center; width: 32px; height: 30px; border-radius: var(--radius);
@@ -1542,3 +1543,13 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
 .live-voice-turn p, .live-voice details p { margin: 4px 0; }
 .live-voice-turn strong { margin-right: 4px; }
 .live-voice .link-button { justify-self: start; }
+
+.screen-markers { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; }
+.screen-markers li {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.screen-answer { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }

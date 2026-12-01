@@ -58,6 +58,8 @@ import {
   emptyResearch, researchOptions, researchPlan,
   type ResearchDraft, type ResearchStage, type WebResearchView,
 } from "./research";
+import { placeTurns, screenSendBlock, screenToggleBlock } from "./screen";
+import { ScreenToggle, ScreenTurnView, ScreenWatchPanel, useScreenWatch } from "./ScreenWatch";
 
 type Modal = "settings" | "access" | "rename" | "delete" | "instructions";
 type Operation = "opening" | "creating" | "saving" | "generating";
@@ -183,6 +185,7 @@ export default function App() {
     ? modal === "settings" && settingsCategory === "models" ? "preview"
       : !modal && view.kind === "conversation" && operation !== "opening" ? `chat:${view.id}` : null
     : null);
+  const screen = useScreenWatch(platformSpeech);
   const operationRef = useRef<Operation | null>(null);
   const [stopping, setStopping] = useState(false);
   const [modelAction, setModelAction] = useState<ModelAction | null>(null);
@@ -721,6 +724,7 @@ export default function App() {
       setConversation(created);
       setLoadedAt(Date.now());
       setRefresh((tick) => tick + 1);
+      screen.move(voiceScope, `chat:${created.id}`);
       return { conversation: created, created: true };
     } catch (failure) {
       setError(errorMessage(failure));
@@ -729,7 +733,7 @@ export default function App() {
   }
 
   async function generate(kind: "send" | "regenerate" | "continue", regenerate: RegenerateRequest = {}, messageId?: number) {
-    if (!snapshot || knowledge.holdsLease || voiceBusy || speech.busy) return;
+    if (!snapshot || knowledge.holdsLease || voiceBusy || speech.busy || screen.asking) return;
     if (kind === "send" && dictation && (remoteSelected || research.enabled)) return;
     const regenerateAttachments = kind === "regenerate" && previousRecord;
     const wantsResearch = kind !== "continue" && !regenerateAttachments && research.enabled;
@@ -953,8 +957,27 @@ export default function App() {
     focusComposer();
   }
 
+  /** A typed question about the watched screen. Nothing of it is saved. */
+  async function askScreen() {
+    if (!canSend) return;
+    const question = draft.trim();
+    setError(null);
+    setChatNotice(null);
+    follow.current = true;
+    replaceDraft("");
+    const setback = await screen.ask({
+      question, dictation, scope: voiceScope,
+      after: view.kind === "conversation" ? conversation?.turns.length ?? 0 : 0,
+    });
+    if (setback) {
+      setPlainDraft((current) => current || question);
+      setChatNotice({ tone: "warning", ...setback });
+    }
+  }
+
   function submit() {
     if (mode === "agent") void startAgentTurn();
+    else if (screenIncluded) void askScreen();
     else void generate("send");
   }
 
@@ -1309,13 +1332,23 @@ export default function App() {
   }, [knowledge.sourceRevision, knowledge.documents, liveCoverage, researchStages, attachments]);
 
   const dictateBlocked = dictation && (mode === "agent" || remoteSelected || research.enabled);
-  const canSend = !busy && !voiceBusy && !speech.busy && !dictateBlocked && !!draft.trim() && (mode === "agent"
-    ? agentAvailable && validTimeout(Number(taskTimeout))
-    : !!snapshot && !reviewRegeneration && !Number.isNaN(parsedOverride) && !attachmentProblem && (research.enabled
-      ? researchReady
-      : chatReady && !knowledgeBlocked));
+  const screenIncluded = platformSpeech && mode === "chat" && screen.included;
+  const screenUnavailable = screenToggleBlock({ status: screen.status, dictated: !!dictation });
+  const screenBlocked = screenSendBlock({
+    status: screen.status, dictated: !!dictation, research: research.enabled,
+    attachments: composerAttachments.length, documents: selection.enabled,
+  });
+  const canSend = !busy && !voiceBusy && !speech.busy && !screen.asking && !!draft.trim() && (screenIncluded
+    ? !screenBlocked && (view.kind === "empty" || view.kind === "conversation")
+    : !dictateBlocked && (mode === "agent"
+      ? agentAvailable && validTimeout(Number(taskTimeout))
+      : !!snapshot && !reviewRegeneration && !Number.isNaN(parsedOverride) && !attachmentProblem && (research.enabled
+        ? researchReady
+        : chatReady && !knowledgeBlocked)));
 
-  const composerStatus = dictateBlocked ? "To send this dictation, use local Chat with Search off."
+  const composerStatus = screen.asking ? (screen.stopping ? "Stopping…" : "Answering a screen question. Stop ends only this question.")
+    : screenIncluded && !busy ? screenBlocked ?? "Your question and the current screen go to the local screen model. Nothing is saved."
+    : dictateBlocked ? "To send this dictation, use local Chat with Search off."
     : !snapshot ? (startupError ? "The app couldn't start." : "Starting…")
     : generating ? (stopping ? "Stopping…" : pendingChat ? pendingChat.label
       : researching ? "Web research in progress. Stop ends all searching and page reading."
@@ -1350,6 +1383,13 @@ export default function App() {
   const chatGuidance = modelInfo && activeReference && referenceProfile(activeReference)?.builtIn && !supportsAgent
     ? `You're using ${builtInModelName}, the built-in lightweight assistant, for Chat. For Agent tasks and Thinking, select or import ${advancedModelName}.`
     : null;
+
+  const screenSlots = placeTurns(screen.turns, voiceScope,
+    view.kind === "conversation" ? conversation?.turns.length ?? 0 : 0);
+  const screenSlot = (after: number) => screenSlots[after]?.map((turn) => (
+    <ScreenTurnView key={`screen-${turn.key}`} turn={turn} loading={screen.status?.screen?.model.state === "loading"} />
+  ));
+  const hasScreenTurns = screenSlots.some((slot) => slot.length > 0);
 
   const emptyState = (
     <section className="empty-workspace" aria-label="New thread">
@@ -1466,6 +1506,11 @@ export default function App() {
             <button type="button" className="ghost-button small" aria-expanded={liveVoiceOpen}
               onClick={() => setLiveVoiceOpen((open) => !open)}>Voice conversation</button>
           )}
+          {platformSpeech && (screen.visible || mode === "chat" && (view.kind === "empty" || view.kind === "conversation")) && (
+            <button type="button" className="ghost-button small" aria-expanded={screen.visible}
+              title={screen.active ? "The panel stays open while watching" : undefined}
+              onClick={() => screen.setOpen(!screen.visible)}>Screen watching</button>
+          )}
           {view.kind === "conversation" && conversation && (
             <Menu label="Conversation options" align="end" trigger={<MoreIcon size={18} />} className="topbar-menu" disabled={busy}>
               {(close) => (
@@ -1493,6 +1538,7 @@ export default function App() {
             }
           }}
         />}
+        {screen.visible && <ScreenWatchPanel screen={screen} unavailable={screenUnavailable} />}
         {view.kind === "knowledge" ? (
           <div className="thread-scroll"><KnowledgeView knowledge={knowledge} lockReason={lockReason} /></div>
         ) : view.kind === "memory" ? (
@@ -1501,14 +1547,15 @@ export default function App() {
         <div className="thread-scroll" ref={scroll} onScroll={onScroll} tabIndex={-1}>
           <div className="thread" aria-live={view.kind === "empty" ? undefined : "polite"} aria-busy={generating || agent.running}>
             {operation === "opening" ? <p className="empty-line" role="status">Opening conversation…</p>
-              : view.kind === "empty" ? emptyState
+              : view.kind === "empty" ? (hasScreenTurns ? screenSlot(0) : emptyState)
                 : view.kind === "record" ? (
                   <LegacyRecord summary={agent.tasks.find((task) => task.id === view.taskId) ?? null}
                     detail={agent.details[view.taskId] ?? null} onDetails={() => setDrawerOpen(true)} />
-                ) : conversation && conversation.turns.length === 0 && !pendingAgent && pendingChat?.conversationId !== conversation.id ? emptyState
+                ) : conversation && conversation.turns.length === 0 && !hasScreenTurns && !pendingAgent && pendingChat?.conversationId !== conversation.id ? emptyState
                   : conversation && (
                     <ConversationView conversation={conversation} loadedAt={loadedAt} agent={agent}
-                      busy={busy || speech.busy || !modelReady} generating={generating} contextLength={contextLength}
+                      busy={busy || speech.busy || screen.asking || !modelReady} generating={generating} contextLength={contextLength}
+                      screenSlot={screenSlot}
                       pendingAgentPrompt={pendingAgent?.conversationId === conversation.id ? pendingAgent.prompt : null}
                       chatActions={{
                         onRegenerate: (regenerate) => void generate("regenerate", regenerate),
@@ -1592,14 +1639,15 @@ export default function App() {
           <Composer inputRef={composer} mode={mode} onModeChange={setMode}
             agentAvailable={agentAvailable} agentUnavailable={agentUnavailable}
             draft={draft} onDraftChange={setDraft} onSubmit={submit}
-            onStop={() => (agent.running ? void agent.cancel() : void stopChat())}
+            onStop={() => (agent.running ? void agent.cancel() : screen.asking ? void screen.cancel() : void stopChat())}
             canSend={canSend} inputDisabled={!snapshot}
-            showStop={generating || agent.running}
-            stopLabel={agent.running ? "Cancel Agent turn" : "Stop generating"}
+            showStop={generating || agent.running || screen.asking}
+            stopLabel={agent.running ? "Cancel Agent turn" : screen.asking ? "Stop screen question" : "Stop generating"}
             canStop={agent.running ? !agent.cancelling
+              : screen.asking ? !screen.stopping
               : generating && !stopping && (pendingChat !== null
                 || conversation?.turns.at(-1)?.assistants.at(-1)?.message.state === "streaming")}
-            stopping={agent.running ? agent.cancelling : stopping}
+            stopping={agent.running ? agent.cancelling : screen.asking ? screen.stopping : stopping}
             enterToSend={snapshot?.preferences.enterToSend ?? true}
             models={(snapshot?.models ?? []).filter((model) => model.available !== false)} activeModelId={modelReady || phase === "generating" ? snapshot?.activeModelId ?? null : null}
             modelBusy={modelAction === "load" || modelAction === "switch" ? "Loading…" : modelAction === "unload" ? "Unloading…" : null}
@@ -1613,7 +1661,8 @@ export default function App() {
             scopes={agent.scopes} scopeRemaining={agent.scopeRemaining} scopeAction={agent.scopeAction}
             scopeError={agent.scopeError} onGrant={(kind) => void agent.grant(kind)}
             onRevoke={(scope) => void revokeScope(scope)} onManageAccess={() => openModal("access")}
-            grantDisabled={busy} lockMenus={!!agent.activeApproval} placeholder={placeholder} status={composerStatus}
+            grantDisabled={busy} lockMenus={!!agent.activeApproval} status={composerStatus}
+            placeholder={screenIncluded ? "Ask about your screen…" : placeholder}
             voiceControl={<VoiceInput
               conversationId={view.kind === "conversation" ? view.id : null}
               scope={voiceScope} revision={() => draftRevision.current}
@@ -1635,6 +1684,7 @@ ${speech.text}` : speech.text;
                 focusComposer();
               }}
             />}
+            screenControl={platformSpeech && <ScreenToggle screen={screen} unavailable={screenUnavailable} />}
             knowledgeControl={(
               <KnowledgeControl selection={selection} onChange={(next) => { setSelection(next); setChatNotice(null); }}
                 documents={knowledge.documents} loaded={knowledge.loaded} indexStates={knowledge.indexStates}
