@@ -30,6 +30,7 @@ mod platform;
 mod portal_bus;
 mod providers;
 mod research;
+mod screen_watch;
 mod semantic;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod speech_output;
@@ -187,6 +188,8 @@ fn run_desktop_instance(
             live::live_session_close,
             live::live_session_renew_screen,
             live::live_session_status,
+            live::screen_ask,
+            live::screen_ask_cancel,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             live_voice::voice_conversation_setup,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

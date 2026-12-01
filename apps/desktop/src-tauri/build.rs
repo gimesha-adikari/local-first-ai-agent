@@ -25,6 +25,8 @@ fn main() {
         "live_session_close",
         "live_session_renew_screen",
         "live_session_status",
+        "screen_ask",
+        "screen_ask_cancel",
         "voice_conversation_setup",
         "voice_conversation_start",
         "voice_conversation_update",

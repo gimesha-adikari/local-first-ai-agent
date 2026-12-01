@@ -13,6 +13,8 @@ tauri-build = { version = "=2.7.6", features = [] }
 agent-core = { path = "../../../crates/agent-core" }
 engine = { path = "../../../crates/engine" }
 agent-tools = { path = "../../../crates/tools" }
+# Supervises the vision helper; the model runtime stays in the helper itself.
+agent-vision-worker = { path = "../../../crates/vision-worker", default-features = false }
 tauri = { version = "=2.12.7", features = [] }
 inference = { path = "../../../crates/inference", features = ["llama"] }
 rfd = { version = "=0.15.4", default-features = false, features = ["gtk3"] }

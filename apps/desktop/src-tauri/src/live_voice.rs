@@ -554,6 +554,13 @@ impl VoiceDesk {
         self.current.lock().expect("voice desktop owner")
     }
 
+    /// Whether a voice conversation has not yet finished.
+    pub(crate) fn is_active(&self) -> bool {
+        self.current()
+            .as_ref()
+            .is_some_and(|run| run.state().closed.is_none())
+    }
+
     fn find(&self, id: LiveSessionId) -> Option<Arc<Run>> {
         self.current()
             .as_ref()
@@ -645,11 +652,7 @@ pub(crate) async fn voice_conversation_start(
             "Keep this window visible to use the microphone.",
         ));
     }
-    if desk
-        .current()
-        .as_ref()
-        .is_some_and(|run| run.state().closed.is_none())
-    {
+    if desk.is_active() {
         return Err(InferenceError::new(
             ErrorCode::Busy,
             "Wait for the current voice session to stop.",

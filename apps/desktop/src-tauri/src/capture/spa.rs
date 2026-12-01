@@ -29,6 +29,7 @@ const FORMAT_VIDEO_FORMAT: u32 = 0x20001;
 const FORMAT_VIDEO_MODIFIER: u32 = 0x20002;
 const FORMAT_VIDEO_SIZE: u32 = 0x20003;
 const FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
+const FORMAT_VIDEO_MAX_FRAMERATE: u32 = 0x20005;
 const MEDIA_TYPE_VIDEO: u32 = 2;
 const MEDIA_SUBTYPE_RAW: u32 = 1;
 const BUFFERS_DATA_TYPE: u32 = 6;
@@ -120,6 +121,17 @@ impl Builder {
 /// the default) and any size, preferring `size`. No DMA-BUF modifier is
 /// offered, so producers send memory the CPU can read.
 pub(super) fn enum_format(formats: &[PixelFormat], size: (u32, u32)) -> Vec<u8> {
+    video_format(formats, size, None)
+}
+
+/// [`enum_format`] for a stream that is kept open: the producer is asked for
+/// at most `fps` pictures a second, as a rate and as a variable rate's limit.
+pub(super) fn paced_format(formats: &[PixelFormat], size: (u32, u32), fps: u32) -> Vec<u8> {
+    video_format(formats, size, Some(fps))
+}
+
+fn video_format(formats: &[PixelFormat], size: (u32, u32), most: Option<u32>) -> Vec<u8> {
+    let (preferred, highest) = most.map_or((30, 1000), |fps| (fps, fps));
     let mut builder = Builder::default();
     builder.pod(OBJECT, |b| {
         b.u32(OBJECT_FORMAT);
@@ -141,8 +153,18 @@ pub(super) fn enum_format(formats: &[PixelFormat], size: (u32, u32)) -> Vec<u8> 
             );
         });
         b.property(FORMAT_VIDEO_FRAMERATE, |b| {
-            b.choice(CHOICE_RANGE, FRACTION, 8, &[&[30, 1], &[0, 1], &[1000, 1]]);
+            b.choice(
+                CHOICE_RANGE,
+                FRACTION,
+                8,
+                &[&[preferred, 1], &[0, 1], &[highest, 1]],
+            );
         });
+        if let Some(fps) = most {
+            b.property(FORMAT_VIDEO_MAX_FRAMERATE, |b| {
+                b.choice(CHOICE_RANGE, FRACTION, 8, &[&[fps, 1], &[1, 1], &[fps, 1]]);
+            });
+        }
     });
     builder.0
 }
@@ -351,6 +373,25 @@ mod tests {
         let buffers = buffers();
         assert_eq!(word(&buffers, 8), Some(OBJECT_PARAM_BUFFERS));
         assert_eq!(buffers.len() % 8, 0);
+    }
+
+    #[test]
+    fn a_kept_stream_asks_for_a_bounded_rate() {
+        let paced = paced_format(&SCREEN_FORMATS, (1920, 1080), 5);
+        let words: Vec<u32> = (0..paced.len() / 4)
+            .map(|at| word(&paced, at * 4).unwrap())
+            .collect();
+        // Each rate property: key, flags, a range choice of three fractions.
+        let rate = |key: u32| {
+            let at = words.iter().position(|&word| word == key).unwrap();
+            words[at + 8..at + 14].to_vec()
+        };
+        assert_eq!(rate(FORMAT_VIDEO_FRAMERATE), [5, 1, 0, 1, 5, 1]);
+        assert_eq!(rate(FORMAT_VIDEO_MAX_FRAMERATE), [5, 1, 1, 1, 5, 1]);
+        // Single captures keep their offer.
+        let single = enum_format(&SCREEN_FORMATS, (1920, 1080));
+        assert!(single.len() < paced.len());
+        assert_eq!(parse_format(&paced).unwrap().width, 1920);
     }
 
     #[test]

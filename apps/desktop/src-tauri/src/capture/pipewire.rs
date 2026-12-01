@@ -15,13 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agent_core::vision::{VisionFrame, VisionPixels};
 use agent_core::{
     inference::Cancellation,
     screen::{Frame, FrameError, PixelFormat, SettlePolicy, Settled},
 };
-use engine::live::LiveControl;
+use engine::live::{LiveControl, watch::ScreenFrames};
 use libloading::Library;
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use super::spa;
 
@@ -609,6 +611,21 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     if buffer.is_null() {
         return;
     }
+    if let Some(watch) = &shared.screen_watch {
+        // SAFETY: as below.
+        let frame = unsafe { read_watched(&*buffer, shared) };
+        unsafe { (shared.api.stream_queue)(shared.stream.load(Ordering::Acquire), buffer) };
+        match frame {
+            Ok(Some(frame)) => watch.frames.push(frame),
+            Ok(None) => {}
+            Err(()) => {
+                if let Ok(mut guard) = shared.state.lock() {
+                    guard.rejected += 1;
+                }
+            }
+        }
+        return;
+    }
     // SAFETY: a dequeued pw_buffer and its spa_buffer stay valid until queued
     // again. Every length below is bounded by the buffer's own maxsize.
     let frame = unsafe { read(&*buffer, shared) };
@@ -629,9 +646,17 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     unsafe { (shared.api.loop_signal)(shared.thread_loop, false) };
 }
 
-/// Read one buffer. `Ok(None)` skips an empty or corrupted chunk; `Err`
-/// rejects an unreadable buffer type or layout.
-unsafe fn read(buffer: &PwBuffer, shared: &Shared) -> Result<Option<Frame>, ()> {
+/// The pixel bytes of one buffer as the producer left them.
+struct Filled<'a> {
+    bytes: &'a [u8],
+    format: spa::VideoFormat,
+    stride: usize,
+}
+
+/// Find the pixels of one buffer. `Ok(None)` skips an empty or corrupted
+/// chunk; `Err` rejects an unreadable buffer type or layout. The bytes are
+/// only valid until the buffer is queued again.
+unsafe fn filled<'a>(buffer: &'a PwBuffer, shared: &Shared) -> Result<Option<Filled<'a>>, ()> {
     let format = shared.state.lock().map_err(|_| ())?.format.ok_or(())?;
     let spa = unsafe { buffer.buffer.as_ref() }.ok_or(())?;
     if spa.n_datas < 1 || spa.datas.is_null() {
@@ -659,12 +684,77 @@ unsafe fn read(buffer: &PwBuffer, shared: &Shared) -> Result<Option<Frame>, ()> 
     let Some(stride) = stride(chunk.stride, format.width, format.format.bytes_per_pixel()) else {
         return Err(());
     };
-    match Frame::from_raw(valid, format.width, format.height, stride, 0, format.format) {
+    Ok(Some(Filled {
+        bytes: valid,
+        format,
+        stride,
+    }))
+}
+
+/// Read one buffer into an owned frame.
+unsafe fn read(buffer: &PwBuffer, shared: &Shared) -> Result<Option<Frame>, ()> {
+    let Some(Filled {
+        bytes,
+        format,
+        stride,
+    }) = unsafe { filled(buffer, shared) }?
+    else {
+        return Ok(None);
+    };
+    match Frame::from_raw(bytes, format.width, format.height, stride, 0, format.format) {
         Ok(frame) => Ok(Some(frame)),
         Err(FrameError::Size | FrameError::Layout | FrameError::Format | FrameError::Region) => {
             Err(())
         }
     }
+}
+
+/// Read one buffer of a watched screen.
+unsafe fn read_watched(buffer: &PwBuffer, shared: &Shared) -> Result<Option<VisionFrame>, ()> {
+    let Some(Filled {
+        bytes,
+        format,
+        stride,
+    }) = unsafe { filled(buffer, shared) }?
+    else {
+        return Ok(None);
+    };
+    vision_frame(bytes, format.width, format.height, stride, format.format).map(Some)
+}
+
+/// A wiped, tightly packed BGRx copy of one picture, which is what the screen
+/// model's path takes. The common formats are copied row by row.
+fn vision_frame(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    format: PixelFormat,
+) -> Result<VisionFrame, ()> {
+    let row = (width as usize).checked_mul(4).ok_or(())?;
+    let size = row.checked_mul(height as usize).ok_or(())?;
+    if size == 0 || size > agent_core::screen::MAX_FRAME_BYTES {
+        return Err(());
+    }
+    let pixels = if matches!(format, PixelFormat::Bgrx | PixelFormat::Bgra) {
+        let whole = stride
+            .checked_mul(height as usize - 1)
+            .and_then(|start| start.checked_add(row))
+            .ok_or(())?;
+        if stride < row || bytes.len() < whole {
+            return Err(());
+        }
+        // Sized once, so no unwiped copy is left behind.
+        let mut pixels = Zeroizing::new(Vec::with_capacity(size));
+        for line in bytes[..whole].chunks(stride) {
+            pixels.extend_from_slice(&line[..row]);
+        }
+        pixels
+    } else {
+        let frame = Frame::from_raw(bytes, width, height, stride, 0, format).map_err(drop)?;
+        Zeroizing::new(frame.bgra().to_vec())
+    };
+    VisionFrame::new(width, height, row as u32, VisionPixels::Bgrx, pixels).map_err(drop)
 }
 
 /// The bytes the producer filled: `size` bytes at `offset` of the mapped
@@ -788,11 +878,18 @@ pub(crate) fn capture(
     })
 }
 
-/// A registry-only listener for the exact node from ScreenCast.Start.
+/// The exact node from ScreenCast.Start, the lease that lets it be watched
+/// and where its latest picture goes.
 pub(crate) struct ScreenNodeWatch {
     pub node: u32,
     pub control: LiveControl,
+    pub frames: ScreenFrames,
 }
+
+/// The most pictures a second a watched screen is asked for.
+const WATCH_FPS: u32 = 5;
+/// How long a failed stream waits for its node's removal to be announced.
+const REMOVAL: Duration = Duration::from_millis(300);
 
 impl ScreenNodeWatch {
     pub(crate) fn removed(&self, id: u32) {
@@ -802,14 +899,15 @@ impl ScreenNodeWatch {
     }
 }
 
-/// Wait for the initial node listing and keep watching it until the lease
-/// ends. This never attaches a stream client or dequeues pixel buffers.
+/// Wait for the initial node listing, then hold a stream to the node, keeping
+/// only its latest picture, until the lease ends.
 pub(super) fn monitor_screen(
     remote: OwnedFd,
     watch: ScreenNodeWatch,
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> Result<(), StreamError> {
     let control = watch.control.clone();
+    let node = watch.node;
     with_remote(
         api()?,
         remote,
@@ -824,14 +922,27 @@ pub(super) fn monitor_screen(
                     (state.error, state.listed, state.screen_seen)
                 };
                 if let Some(error) = error {
-                    return Err(error);
+                    // The stream may have failed because its node went away,
+                    // which revokes the lease; the registry says so shortly.
+                    let failed = Instant::now();
+                    while control.is_active() && failed.elapsed() < REMOVAL {
+                        sleep(shared);
+                    }
+                    return if control.is_active() {
+                        Err(error)
+                    } else {
+                        Ok(())
+                    };
                 }
                 if listed && !seen {
                     control.revoke();
                     return Err(StreamError::Disconnected);
                 }
-                if listed && let Some(ready) = ready.take() {
-                    let _ = ready.send(());
+                if listed && ready.is_some() {
+                    attach(shared, core, node, &mut hooks.stream, data)?;
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
                 }
                 if ready.is_some() && started.elapsed() >= LISTING {
                     return Err(StreamError::Timeout);
@@ -914,6 +1025,22 @@ fn with_remote<T>(
         (api.loop_destroy)(thread_loop);
         drop(hooks);
         Ok((result?, shared.state.into_inner().unwrap_or_default()))
+    }
+}
+
+/// Connect a paced stream to a watched node. The loop lock is held. The
+/// stream is left in `shared` for teardown.
+unsafe fn attach(
+    shared: &Shared,
+    core: *mut c_void,
+    node: u32,
+    hook: &mut Hook,
+    data: *mut c_void,
+) -> Result<(), StreamError> {
+    unsafe {
+        let screen = Profile::screen(SettlePolicy::default());
+        let format = spa::paced_format(screen.formats, screen.size, WATCH_FPS);
+        connect(shared, core, &screen, node, &format, hook, data)
     }
 }
 
@@ -1018,6 +1145,24 @@ unsafe fn stream(
     started: Instant,
 ) -> Result<(Settled, u64), StreamError> {
     unsafe {
+        let format = spa::enum_format(profile.formats, profile.size);
+        connect(shared, core, profile, node, &format, hook, data)?;
+        wait(shared, profile, cancellation, started)
+    }
+}
+
+/// Create a stream to `node` offering `format`. The loop lock is held. The
+/// stream is left in `shared` for teardown.
+unsafe fn connect(
+    shared: &Shared,
+    core: *mut c_void,
+    profile: &Profile,
+    node: u32,
+    format: &[u8],
+    hook: &mut Hook,
+    data: *mut c_void,
+) -> Result<(), StreamError> {
+    unsafe {
         let api = shared.api;
         let properties = (api.properties_new)(
             c"media.type".as_ptr(),
@@ -1034,13 +1179,12 @@ unsafe fn stream(
         }
         shared.stream.store(stream, Ordering::Release);
         (api.stream_add_listener)(stream, hook, &EVENTS, data);
-        let format = spa::enum_format(profile.formats, profile.size);
         let mut params = [format.as_ptr()];
         let flags = FLAG_AUTOCONNECT | FLAG_MAP_BUFFERS | FLAG_DONT_RECONNECT;
         if (api.stream_connect)(stream, DIRECTION_INPUT, node, flags, params.as_mut_ptr(), 1) < 0 {
             return Err(StreamError::Failed);
         }
-        wait(shared, profile, cancellation, started)
+        Ok(())
     }
 }
 
@@ -1124,6 +1268,35 @@ mod tests {
         assert_eq!(stride(48, 10, 4), Some(48));
         assert_eq!(stride(-40, 10, 4), None);
         assert_eq!(stride(i32::MIN, 10, 4), None);
+    }
+
+    #[test]
+    fn watched_pictures_are_tightly_packed_bgrx_whatever_arrives() {
+        use PixelFormat::{Bgrx, Rgb};
+        // Two rows of two pixels, each row followed by padding.
+        let padded: Vec<u8> = (0..24).collect();
+        let frame = vision_frame(&padded, 2, 2, 12, Bgrx).unwrap();
+        assert_eq!((frame.width(), frame.height(), frame.stride()), (2, 2, 8));
+        assert_eq!(frame.format(), VisionPixels::Bgrx);
+        assert_eq!(
+            frame.pixels(),
+            [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
+        // The last row's padding need not be there.
+        assert!(vision_frame(&padded[..20], 2, 2, 12, Bgrx).is_ok());
+        for (bytes, width, height, stride) in [
+            (&padded[..19], 2, 2, 12),
+            (&padded[..], 4, 2, 12),
+            (&padded[..], 0, 2, 12),
+            (&padded[..], 2, 0, 12),
+            (&padded[..], u32::MAX, u32::MAX, 12),
+        ] {
+            assert!(vision_frame(bytes, width, height, stride, Bgrx).is_err());
+        }
+        // Other formats are converted, keeping their colours.
+        let rgb = vision_frame(&[10, 20, 30, 40, 50, 60], 2, 1, 6, Rgb).unwrap();
+        assert_eq!(&rgb.pixels()[..3], [30, 20, 10]);
+        assert_eq!(&rgb.pixels()[4..7], [60, 50, 40]);
     }
 
     #[test]

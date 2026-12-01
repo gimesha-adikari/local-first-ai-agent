@@ -10,23 +10,32 @@ use std::{
     time::Duration,
 };
 
+use agent_core::inference::{Cancellation, InferenceError};
 use agent_core::live::{
     ChannelBounds, LivePhase, LiveSessionId, LiveSessionKind, LiveSessionOffer, LiveSource,
     LiveStatus,
 };
-use engine::live::{LiveOpenError, LiveRequest, LiveSession, MAX_SCREEN_LEASE, UserGesture};
+use engine::live::{
+    LiveOpenError, LiveRequest, LiveSession, MAX_SCREEN_LEASE, UserGesture,
+    watch::{AskOrigin, ScreenAsk, ScreenAskReceipt, ScreenWatch, WatchStatus},
+};
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
 use serde::Serialize;
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, State, WebviewWindow, ipc::Channel};
+use zeroize::Zeroizing;
 
-use crate::{capture, commands::Desktop};
+use crate::{capture, commands::Desktop, screen_watch};
 
 const SYNTHETIC_LIFETIME: Duration = Duration::from_secs(60);
+/// How long a closing window waits for the screen model to be released.
+const RELEASE: Duration = Duration::from_secs(2);
 
 struct Active {
     session: LiveSession,
     source_ready: AtomicBool,
     source_released: AtomicBool,
+    /// The screen model of a screen share, for exactly as long as the lease.
+    watch: Option<ScreenWatch>,
 }
 
 impl Active {
@@ -37,12 +46,18 @@ impl Active {
                 && matches!(status.phase, LivePhase::Running),
             source_released: self.source_released.load(Ordering::Acquire),
             status,
+            screen: self.watch.as_ref().map(ScreenWatch::status),
+            voice_active: false,
         }
     }
 
     fn replaceable(&self) -> bool {
         self.source_released.load(Ordering::Acquire)
             && matches!(self.session.status().phase, LivePhase::Closed { .. })
+            && self
+                .watch
+                .as_ref()
+                .is_none_or(|watch| watch.wait_stopped(Duration::ZERO))
     }
 }
 
@@ -56,6 +71,8 @@ struct Owner {
 pub(crate) struct LiveDesk {
     owner: Mutex<Owner>,
     prompt: tokio::sync::Mutex<()>,
+    /// What stops the screen question being answered.
+    asking: Mutex<Option<Cancellation>>,
 }
 
 impl LiveDesk {
@@ -63,11 +80,31 @@ impl LiveDesk {
         self.owner.lock().expect("live desktop owner")
     }
 
+    /// The window is gone: end its session and wait briefly for the screen
+    /// model to be released.
     pub(crate) fn cancel_owner(&self) {
-        let mut owner = self.owner();
-        owner.gone = true;
-        if let Some(active) = &owner.session {
+        let active = {
+            let mut owner = self.owner();
+            owner.gone = true;
+            owner.session.clone()
+        };
+        self.stop_asking();
+        if let Some(active) = active {
             active.session.control().cancel();
+            if let Some(watch) = &active.watch {
+                watch.stop();
+                watch.wait_stopped(RELEASE);
+            }
+        }
+    }
+
+    fn asking(&self) -> MutexGuard<'_, Option<Cancellation>> {
+        self.asking.lock().expect("screen question")
+    }
+
+    fn stop_asking(&self) {
+        if let Some(cancellation) = &*self.asking() {
+            cancellation.cancel();
         }
     }
 
@@ -87,6 +124,11 @@ pub(crate) struct DesktopLiveStatus {
     status: LiveStatus,
     source_ready: bool,
     source_released: bool,
+    /// The screen model, for a screen share.
+    screen: Option<WatchStatus>,
+    /// A voice conversation or turn is going on, during which the screen
+    /// cannot be asked about.
+    voice_active: bool,
 }
 
 fn main_window(window: &WebviewWindow) -> Result<(), &'static str> {
@@ -125,6 +167,7 @@ fn open_error(error: LiveOpenError) -> &'static str {
 
 #[tauri::command]
 pub(crate) async fn live_session_open(
+    app: AppHandle,
     window: WebviewWindow,
     desktop: State<'_, Desktop>,
     desk: State<'_, LiveDesk>,
@@ -150,8 +193,8 @@ pub(crate) async fn live_session_open(
     let gesture = if screen {
         confirm(
             &window,
-            "Open live screen session?",
-            "GNOME will ask you to choose a screen to share for up to 10 minutes. Its sharing indicator may be hidden in fullscreen. This test holds the share without reading screen pixels.",
+            "Watch your screen?",
+            "GNOME will ask you to choose a screen to share for up to 10 minutes. While you share it, the latest picture of it is held in memory and the screen model on this computer is loaded. The picture is read only when you send a question with Include my screen. Nothing of it is saved or sent to another computer. Fullscreen apps can hide GNOME's sharing indicator. The microphone and camera are not used.",
         ).await?
     } else {
         confirm(
@@ -195,10 +238,21 @@ pub(crate) async fn live_session_open(
                 move || sleep.awake(),
             )
             .map_err(open_error)?;
+        // Watching is the lease: the model starts loading with it, and a
+        // session that cannot have one is dropped, which ends it.
+        let watch = screen
+            .then(|| {
+                desktop
+                    .engine
+                    .watch_screen(&session, screen_watch::loader(Arc::clone(&desktop.engine)))
+            })
+            .transpose()
+            .map_err(|_| "Screen watching could not start.")?;
         let active = Arc::new(Active {
             session,
             source_ready: AtomicBool::new(!screen),
             source_released: AtomicBool::new(!screen),
+            watch,
         });
         owner.session = Some(Arc::clone(&active));
         active
@@ -206,7 +260,12 @@ pub(crate) async fn live_session_open(
 
     if let Some(permit) = permit {
         let control = active.session.control();
-        let held = match capture::live::hold(control.clone(), permit) {
+        let frames = active
+            .watch
+            .as_ref()
+            .map(ScreenWatch::frames)
+            .unwrap_or_default();
+        let held = match capture::live::hold(control.clone(), frames, permit) {
             Ok(held) => held,
             Err(error) => {
                 control.source_ended();
@@ -226,7 +285,7 @@ pub(crate) async fn live_session_open(
             .map_err(capture::CaptureError::message)?;
         active.source_ready.store(true, Ordering::Release);
     }
-    Ok(active.status())
+    Ok(with_voice(&app, &desktop, active.status()))
 }
 
 #[tauri::command]
@@ -259,8 +318,8 @@ pub(crate) async fn live_session_renew_screen(
     }
     let gesture = confirm(
         &window,
-        "Renew live screen session?",
-        "Allow this screen share to stay open for up to 10 more minutes. GNOME may hide its sharing indicator in fullscreen.",
+        "Allow 10 more minutes of screen watching?",
+        "The screen you are sharing can be watched for up to 10 more minutes from now. Fullscreen apps can hide GNOME's sharing indicator.",
     ).await?;
     active
         .session
@@ -271,11 +330,143 @@ pub(crate) async fn live_session_renew_screen(
 
 #[tauri::command]
 pub(crate) fn live_session_status(
+    app: AppHandle,
     window: WebviewWindow,
+    desktop: State<'_, Desktop>,
     desk: State<'_, LiveDesk>,
 ) -> Result<Option<DesktopLiveStatus>, &'static str> {
     main_window(&window)?;
-    Ok(desk.owner().session.as_ref().map(|active| active.status()))
+    let status = desk.owner().session.as_ref().map(|active| active.status());
+    Ok(status.map(|status| with_voice(&app, &desktop, status)))
+}
+
+fn with_voice(app: &AppHandle, desktop: &Desktop, status: DesktopLiveStatus) -> DesktopLiveStatus {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let conversing = {
+        use tauri::Manager;
+        app.state::<crate::live_voice::VoiceDesk>().is_active()
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let conversing = {
+        let _ = app;
+        false
+    };
+    DesktopLiveStatus {
+        voice_active: conversing || desktop.engine.voice_turn_active(),
+        ..status
+    }
+}
+
+/// A piece of the answer to a screen question, as it arrives.
+#[derive(Clone, Serialize)]
+pub(crate) struct ScreenPiece {
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScreenAnswerView {
+    text: String,
+    cut: bool,
+    image_only: bool,
+}
+
+/// What became of one screen question. Nothing of it is saved.
+#[derive(Serialize)]
+pub(crate) struct ScreenAskView {
+    receipt: ScreenAskReceipt,
+    answer: Option<ScreenAnswerView>,
+    error: Option<InferenceError>,
+}
+
+/// Ask about the watched screen. The question is the user's typed Chat
+/// message; one that holds dictation is refused. Neither it nor the answer is
+/// stored.
+#[tauri::command]
+pub(crate) async fn screen_ask(
+    window: WebviewWindow,
+    desktop: State<'_, Desktop>,
+    desk: State<'_, LiveDesk>,
+    question: String,
+    dictation: Option<String>,
+    events: Channel<ScreenPiece>,
+) -> Result<ScreenAskView, &'static str> {
+    main_window(&window)?;
+    let question = Zeroizing::new(question);
+    let active = desk.owner().session.clone();
+    let cancellation = Cancellation::default();
+    // Only the first question can be stopped; another is refused by the
+    // engine and must not take its place.
+    let first = {
+        let mut asking = desk.asking();
+        let first = asking.is_none();
+        if first {
+            *asking = Some(cancellation.clone());
+        }
+        first
+    };
+    let engine = Arc::clone(&desktop.engine);
+    let ask = ScreenAsk {
+        question,
+        origin: if dictation.is_some() {
+            AskOrigin::Dictated
+        } else {
+            AskOrigin::Typed
+        },
+        cancellation,
+    };
+    let reply = tauri::async_runtime::spawn_blocking(move || {
+        engine.ask_screen(
+            active.as_ref().and_then(|active| active.watch.as_ref()),
+            // Sending the question is the user's gesture.
+            UserGesture::confirmed(),
+            ask,
+            &mut |piece| {
+                events
+                    .send(ScreenPiece {
+                        text: piece.value().to_string(),
+                    })
+                    .map_err(|_| {
+                        InferenceError::new(
+                            agent_core::inference::ErrorCode::StreamClosed,
+                            "The window stopped listening.",
+                        )
+                    })
+            },
+        )
+    })
+    .await;
+    if first {
+        *desk.asking() = None;
+    }
+    let reply = reply.map_err(|_| "The screen question could not be run.")?;
+    let (answer, error) = match reply.answer {
+        Ok(answer) => (
+            Some(ScreenAnswerView {
+                text: answer.text.value().to_string(),
+                cut: answer.cut,
+                image_only: answer.image_only,
+            }),
+            None,
+        ),
+        Err(error) => (None, Some(error)),
+    };
+    Ok(ScreenAskView {
+        receipt: reply.receipt,
+        answer,
+        error,
+    })
+}
+
+/// Stop the screen question being answered. Watching goes on.
+#[tauri::command]
+pub(crate) fn screen_ask_cancel(
+    window: WebviewWindow,
+    desk: State<'_, LiveDesk>,
+) -> Result<(), &'static str> {
+    main_window(&window)?;
+    desk.stop_asking();
+    Ok(())
 }
 
 pub(crate) fn gnome_wayland() -> bool {

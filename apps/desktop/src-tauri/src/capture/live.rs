@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use engine::live::LiveControl;
+use engine::live::{LiveControl, watch::ScreenFrames};
 use gtk::glib;
 use tokio::sync::oneshot;
 
@@ -14,15 +14,21 @@ pub(crate) struct HeldScreen {
     pub released: oneshot::Receiver<()>,
 }
 
-pub(crate) fn hold(control: LiveControl, permit: Permit) -> Result<HeldScreen, CaptureError> {
+/// Hold the screen share the user approves for as long as the lease lasts,
+/// putting its latest picture in `frames`.
+pub(crate) fn hold(
+    control: LiveControl,
+    frames: ScreenFrames,
+    permit: Permit,
+) -> Result<HeldScreen, CaptureError> {
     let (notify_ready, ready) = oneshot::channel();
     let (notify_released, released) = oneshot::channel();
     std::thread::Builder::new()
         .name("agent-live-portal".into())
         .spawn(move || {
             let context = glib::MainContext::new();
-            let result =
-                context.with_thread_default(|| context.block_on(watch(&control, notify_ready)));
+            let result = context
+                .with_thread_default(|| context.block_on(watch(&control, frames, notify_ready)));
             if result.is_err() {
                 control.source_ended();
             }
@@ -33,7 +39,11 @@ pub(crate) fn hold(control: LiveControl, permit: Permit) -> Result<HeldScreen, C
     Ok(HeldScreen { ready, released })
 }
 
-async fn watch(control: &LiveControl, ready: oneshot::Sender<Result<(), CaptureError>>) {
+async fn watch(
+    control: &LiveControl,
+    frames: ScreenFrames,
+    ready: oneshot::Sender<Result<(), CaptureError>>,
+) {
     let opened = match portal::open_live(control).await {
         Ok(opened) => opened,
         Err(error) => {
@@ -62,6 +72,7 @@ async fn watch(control: &LiveControl, ready: oneshot::Sender<Result<(), CaptureE
             let watch = pipewire::ScreenNodeWatch {
                 node,
                 control: monitoring.clone(),
+                frames,
             };
             if pipewire::monitor_screen(remote, watch, notify_listed).is_err() {
                 monitoring.source_ended();
@@ -179,6 +190,7 @@ mod tests {
         let watch = pipewire::ScreenNodeWatch {
             node: 17,
             control: live.control(),
+            frames: ScreenFrames::default(),
         };
         watch.removed(18);
         assert!(live.control().is_active());
@@ -198,8 +210,12 @@ mod tests {
         let engine = engine();
         let suspend = crate::live::SuspendGuard::new().expect("suspend clock");
         let live = open(&engine, Duration::from_secs(120), move || suspend.awake());
-        let held =
-            hold(live.control(), Permit::acquire().expect("capture slot")).expect("start monitor");
+        let held = hold(
+            live.control(),
+            ScreenFrames::default(),
+            Permit::acquire().expect("capture slot"),
+        )
+        .expect("start monitor");
         tauri::async_runtime::block_on(async {
             held.ready
                 .await
