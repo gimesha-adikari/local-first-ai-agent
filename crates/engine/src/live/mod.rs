@@ -1,8 +1,9 @@
 //! Live leases own only native queues, a local loopback future and a resource
 //! slot. They perform no inference, storage mutation or egress, so holding a
-//! lease never reserves the engine's exclusive operation gate. Any future
-//! work that uses those services must enter through their normal gated and
-//! policy-checked entry points. Continuity remains in the local store.
+//! lease never reserves the engine's exclusive operation gate. Work that uses
+//! those services, such as a voice turn or a screen question, enters through
+//! its own gated and policy-checked entry point. Continuity remains in the
+//! local store.
 //!
 //! One mutex orders lease changes and queue crossings. A dedicated executor
 //! races the deadline and cancellation against the provider future. Provider
@@ -13,7 +14,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -321,6 +322,9 @@ struct Shared {
     negotiation: LiveNegotiation,
     session: Session,
     policy: Arc<Policy>,
+    /// The session's vision-inference slot, which a running job shares so
+    /// that the slot outlives a session that ends under it.
+    vision: Weak<Claim>,
     host_is_awake: Box<dyn Fn() -> bool + Send + Sync>,
     state: Mutex<State>,
     lease_changed: Notify,
@@ -657,8 +661,12 @@ impl Engine {
         let claim = if request.source == LiveSource::Microphone {
             None
         } else {
-            Some(self.live_slots.claim(slot)?)
+            Some(Arc::new(self.live_slots.claim(slot)?))
         };
+        let vision = claim
+            .as_ref()
+            .filter(|_| slot == ResourceSlot::VisionInference)
+            .map_or_else(Weak::new, Arc::downgrade);
         let shared = Arc::new(Shared {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             started,
@@ -666,6 +674,7 @@ impl Engine {
             negotiation,
             session: Session::new(Cancellation::default()),
             policy: Arc::clone(&self.policy),
+            vision,
             host_is_awake: Box::new(host_is_awake),
             state: Mutex::new(State {
                 lease: Lease::new(deadline),
@@ -722,6 +731,7 @@ impl Engine {
     }
 }
 
+pub mod vision;
 pub mod voice;
 
 #[cfg(test)]

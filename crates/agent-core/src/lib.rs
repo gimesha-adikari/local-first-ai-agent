@@ -31,5 +31,7 @@ pub mod research;
 pub mod screen;
 
 pub mod semantic;
+/// One question about one frame, answered by an isolated local helper.
+pub mod vision;
 /// Shared visual input settings: OCR languages and translation target.
 pub mod visual;

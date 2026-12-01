@@ -14,7 +14,7 @@ use agent_core::{
     capability::{
         AGENT_DECISION, AUDIO_CAPTURE, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
         DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, LIVE_SCREEN_OBSERVE, Locality, RETRIEVE,
-        Retention, SYNTHESIZE, TRANSCRIBE, TRANSLATE, WEB_PAGE, WEB_SEARCH,
+        Retention, SCREEN_VISION, SYNTHESIZE, TRANSCRIBE, TRANSLATE, WEB_PAGE, WEB_SEARCH,
     },
     classification::{
         AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, AUDIO_MIC, AUDIO_OTHERS,
@@ -244,6 +244,7 @@ impl Default for Policy {
                 SYNTHESIZE,
                 TRANSCRIBE,
                 TRANSLATE,
+                SCREEN_VISION,
             ]),
             DataClasses::default(),
             crate::network::artifact::destinations(),
@@ -564,6 +565,16 @@ impl Policy {
             return Ok("builtin.audio-translation/1");
         }
         self.check_builtin_classes(&operation.labels)?;
+        // One typed question about one frame, never saved.
+        if permission == Permission::Process
+            && operation.capability == SCREEN_VISION
+            && operation.purpose == crate::live::vision::PURPOSE
+            && operation.retention == Retention::Session
+            && operation.labels
+                == agent_core::vision::screen_input_labels(&Labels::from_source(USER_INPUT))
+        {
+            return Ok("builtin.screen-question/1");
+        }
         if operation.capability == TRANSCRIBE
             && permission == Permission::Process
             && matches!(

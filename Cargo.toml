@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/desktop/src-tauri", "crates/agent-core", "crates/engine", "crates/inference", "crates/speech-worker", "crates/storage", "crates/tools"]
+members = ["apps/desktop/src-tauri", "crates/agent-core", "crates/engine", "crates/inference", "crates/speech-worker", "crates/storage", "crates/tools", "crates/vision-worker"]
 resolver = "3"
 
 [workspace.package]

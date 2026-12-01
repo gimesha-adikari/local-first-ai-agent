@@ -264,6 +264,48 @@ impl Frame {
     pub fn crop(&self, region: Region) -> Result<Frame, FrameError> {
         crop_pixels(self.bgra(), self.width, self.height, region)
     }
+
+    /// A packed RGB copy whose longest side is at most `longest` pixels, each
+    /// output pixel the average of the source area it covers. The aspect
+    /// ratio is kept and a frame is never enlarged. The copy is wiped when
+    /// dropped.
+    pub fn downscaled_rgb(&self, longest: u32) -> (u32, u32, Pixels) {
+        let (source_w, source_h) = (u64::from(self.width), u64::from(self.height));
+        let side = source_w.max(source_h);
+        let limit = u64::from(longest.max(1)).min(side);
+        // Rounded to the nearest pixel, and never zero.
+        let scaled = |length: u64| ((length * limit + side / 2) / side).max(1);
+        let (width, height) = (scaled(source_w), scaled(source_h));
+        // In units where a source pixel is `width` wide and an output pixel
+        // `source_w` wide, every overlap is a whole number (and likewise down).
+        let covered = |index: u64, from: u64, to: u64| {
+            let (start, end) = (index * from, (index + 1) * from);
+            (start / to..end.div_ceil(to)).map(move |source| {
+                let overlap = end.min((source + 1) * to) - start.max(source * to);
+                (source as usize, overlap)
+            })
+        };
+        let total = source_w * source_h;
+        let bgra = self.bgra();
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = [0u64; 3];
+                for (row, tall) in covered(y, source_h, height) {
+                    let row = row * self.width as usize;
+                    for (column, wide) in covered(x, source_w, width) {
+                        let pixel = &bgra[(row + column) * 4..][..3];
+                        let weight = tall * wide;
+                        sum[0] += u64::from(pixel[2]) * weight;
+                        sum[1] += u64::from(pixel[1]) * weight;
+                        sum[2] += u64::from(pixel[0]) * weight;
+                    }
+                }
+                rgb.extend(sum.map(|value| ((value + total / 2) / total) as u8));
+            }
+        }
+        (width as u32, height as u32, Pixels(rgb))
+    }
 }
 
 /// Copy `region` out of a tightly packed BGRA buffer.
@@ -591,5 +633,66 @@ mod tests {
         assert_eq!(policy.decide(ms(600), ms(30)), Settled::Waiting);
         assert_eq!(policy.decide(ms(600), ms(250)), Settled::Quiescent);
         assert_eq!(policy.decide(ms(1500), ms(0)), Settled::Deadline);
+    }
+
+    fn rgb_of(pixels: &[[u8; 3]], width: u32) -> Frame {
+        let raw: Vec<u8> = pixels.iter().flatten().copied().collect();
+        let height = pixels.len() as u32 / width;
+        Frame::from_raw(&raw, width, height, width as usize * 3, 0, PixelFormat::Rgb).unwrap()
+    }
+
+    #[test]
+    fn downscaling_averages_each_covered_area_and_returns_rgb() {
+        // Two 2x2 blocks side by side; each becomes one output pixel.
+        let frame = rgb_of(
+            &[
+                [10, 0, 200],
+                [30, 0, 200],
+                [0, 100, 0],
+                [0, 100, 0],
+                [50, 0, 200],
+                [70, 0, 200],
+                [0, 100, 0],
+                [0, 104, 0],
+            ],
+            4,
+        );
+        let (width, height, rgb) = frame.downscaled_rgb(2);
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgb.as_slice(), [40, 0, 200, 0, 101, 0]);
+    }
+
+    #[test]
+    fn downscaling_weights_partly_covered_pixels() {
+        // Three pixels into two: the middle one is split evenly.
+        let frame = rgb_of(&[[0, 0, 0], [90, 90, 90], [240, 240, 240]], 3);
+        let (width, height, rgb) = frame.downscaled_rgb(2);
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgb.as_slice(), [30, 30, 30, 190, 190, 190]);
+    }
+
+    #[test]
+    fn downscaling_never_enlarges() {
+        let frame = rgb_of(&[[1, 2, 3], [4, 5, 6], [7, 8, 9]], 3);
+        let (width, height, rgb) = frame.downscaled_rgb(512);
+        assert_eq!((width, height), (3, 1));
+        assert_eq!(rgb.as_slice(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn downscaling_keeps_the_aspect_ratio_on_the_longest_side() {
+        let size = |width: u32, height: u32| {
+            let raw = vec![0; width as usize * height as usize * 3];
+            let frame =
+                Frame::from_raw(&raw, width, height, width as usize * 3, 0, PixelFormat::Rgb)
+                    .unwrap();
+            let (width, height, rgb) = frame.downscaled_rgb(512);
+            assert_eq!(rgb.len(), width as usize * height as usize * 3);
+            (width, height)
+        };
+        assert_eq!(size(1920, 1080), (512, 288));
+        assert_eq!(size(1080, 1920), (288, 512));
+        assert_eq!(size(1366, 768), (512, 288));
+        assert_eq!(size(4000, 2), (512, 1));
     }
 }

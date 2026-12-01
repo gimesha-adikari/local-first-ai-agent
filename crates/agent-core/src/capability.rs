@@ -52,6 +52,8 @@ pub const SYNTHESIZE: CapabilityId = CapabilityId::new("core.synthesize/1");
 pub const TRANSCRIBE: CapabilityId = CapabilityId::new("core.transcribe/1");
 /// Faithful transformation of classified text between languages.
 pub const TRANSLATE: CapabilityId = CapabilityId::new("core.translate/1");
+/// A local model's answer to one question about one screen frame.
+pub const SCREEN_VISION: CapabilityId = CapabilityId::new("core.screen-vision/1");
 
 #[derive(Debug, Clone)]
 pub struct CapabilityRegistry(BTreeSet<CapabilityId>);
