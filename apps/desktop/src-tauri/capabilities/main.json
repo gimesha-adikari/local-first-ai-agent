@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "Access saved conversations, the local inference worker, explicitly authorized local agent tools, the local knowledge library, provider configuration and status, explicitly authorized web research, and files the user attaches to a conversation through the native picker. Credentials are entered natively and never pass through this window.",
+  "description": "Access saved conversations, the local inference worker, explicitly authorized local agent tools, the local knowledge library, provider configuration and status, explicitly authorized web research, and files the user attaches to a conversation through the native picker. Credentials are entered natively and never pass through this window. Cloud voice sessions start and renew only after a native question.",
   "windows": [
     "main"
   ],
@@ -20,6 +20,19 @@
     "allow-voice-conversation-start",
     "allow-voice-conversation-update",
     "allow-voice-conversation-control",
+    "allow-cloud-voice-settings",
+    "allow-cloud-voice-settings-save",
+    "allow-cloud-voice-key-status",
+    "allow-cloud-voice-key-enter",
+    "allow-cloud-voice-key-delete",
+    "allow-cloud-voice-propose",
+    "allow-cloud-voice-discard",
+    "allow-cloud-voice-approve",
+    "allow-cloud-voice-start",
+    "allow-cloud-voice-update",
+    "allow-cloud-voice-control",
+    "allow-cloud-voice-renew",
+    "allow-cloud-voice-receipts",
     "allow-bootstrap",
     "allow-database-recovery-key",
     "allow-list-conversations",

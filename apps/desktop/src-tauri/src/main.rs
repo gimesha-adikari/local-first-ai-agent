@@ -116,6 +116,8 @@ fn run_desktop_instance(
             app.manage(live::LiveDesk::default());
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             app.manage(live_voice::VoiceDesk::default());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.manage(cloud_voice::commands::CloudDesk::default());
             app.manage(camera::CameraDesk::default());
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             app.manage(captions::linux::CaptionsDesk::default());
@@ -136,6 +138,8 @@ fn run_desktop_instance(
             let _main = tauri::WebviewWindowBuilder::from_config(app, main_config)?.build()?;
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             live_voice::observe_window(&_main)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::observe_window(&_main)?;
             panel::prewarm(app.handle());
             summon::install(app.handle(), instance);
             Ok(())
@@ -153,6 +157,13 @@ fn run_desktop_instance(
                 && let Some(desk) = window.try_state::<live_voice::VoiceDesk>()
             {
                 desk.lose_indicator(source);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if window.label() == "main"
+                && let Some(source) = live_voice::window_event_loss(event)
+                && let Some(desk) = window.try_state::<cloud_voice::commands::CloudDesk>()
+            {
+                desk.window_lost(source);
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if window.label() == "interpreter"
@@ -202,6 +213,32 @@ fn run_desktop_instance(
             live_voice::voice_conversation_update,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             live_voice::voice_conversation_control,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_settings,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_settings_save,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_key_status,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_key_enter,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_key_delete,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_propose,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_discard,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_approve,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_start,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_update,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_control,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_renew,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cloud_voice::commands::cloud_voice_receipts,
             captions::captions_open,
             captions::interpreter_open,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

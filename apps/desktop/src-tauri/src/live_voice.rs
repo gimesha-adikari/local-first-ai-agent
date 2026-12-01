@@ -42,7 +42,7 @@ use crate::{
 };
 
 const UNREAD_NOTICE: &str = "Part of this reply could not be read aloud.";
-const INDICATOR_LOST: &str =
+pub(crate) const INDICATOR_LOST: &str =
     "The microphone indicator is no longer visible. Press Start to begin again.";
 const LEASE: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
@@ -505,13 +505,13 @@ fn check_window(window: &WebviewWindow) -> Result<()> {
     Ok(())
 }
 
-fn focused(window: &WebviewWindow) -> bool {
+pub(crate) fn focused(window: &WebviewWindow) -> bool {
     indicator_window_visible(window) && window.is_focused().unwrap_or(false)
 }
 
 /// Why the window can't show the indicator, or `None` when it can. Later
 /// checks run only after the earlier ones pass.
-fn window_loss(
+pub(crate) fn window_loss(
     visible: bool,
     focused: impl FnOnce() -> bool,
     uncovered: impl FnOnce() -> bool,

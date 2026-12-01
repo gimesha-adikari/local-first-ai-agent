@@ -2,8 +2,7 @@
 //! capture feeding the engine, and the local voice speaker output playing the
 //! reply. The engine owns the grant, the connection and the turns.
 
-// The commands that call this belong to 06-B1b.
-#![allow(dead_code)]
+pub(crate) mod commands;
 
 use std::{
     sync::{
@@ -75,19 +74,22 @@ pub(crate) fn open(engine: &Engine, grant: CloudVoiceGrant) -> Result<CloudVoice
 }
 
 /// Carry the session's audio until it ends, on a thread that may block.
-/// `capture` keeps every other microphone use out meanwhile. Returns the
-/// failure of a local audio device, if that is why it ended.
+/// `capture` keeps every other microphone use out meanwhile, and no sample is
+/// read while `paused`. Returns the failure of a local audio device, if that is
+/// why it ended.
 pub(crate) fn run(
     session: &CloudVoiceSession,
     microphone: Microphone,
     capture: AudioCaptureGuard,
     indicator: &IndicatorHeartbeat,
+    paused: &(dyn Fn() -> bool + Sync),
     observe: impl FnMut(CloudVoiceEvent),
 ) -> Option<InferenceError> {
     let Microphone { graph, serial } = microphone;
     let failure = drive(
         session,
         &|| indicator.marked(),
+        paused,
         move |live, copy, receive| {
             audio::capture_voice(graph, serial, live, copy, |_, samples| receive(samples))
         },
@@ -320,6 +322,7 @@ impl<P: Speaker> Player<P> {
 fn drive<P: Speaker>(
     session: &impl Session,
     indicator: &(dyn Fn() -> bool + Sync),
+    paused: &(dyn Fn() -> bool + Sync),
     capture: impl FnOnce(
         &dyn Fn() -> bool,
         Arc<AtomicBool>,
@@ -347,22 +350,26 @@ fn drive<P: Speaker>(
         }
         true
     };
+    let listening = || session.wants_audio() && !paused();
     let copy = Arc::new(AtomicBool::new(false));
     let failure = std::thread::scope(|scope| {
         let source = scope.spawn(|| {
             // The microphone is not opened until the server has accepted the
             // session, so a connection that fails never touches it.
             while watch() {
-                if !shown.load(Ordering::Acquire) || !session.wants_audio() {
+                if !shown.load(Ordering::Acquire) || !listening() {
                     std::thread::sleep(POLL);
                     continue;
                 }
                 let live = || {
                     let running = watch();
-                    copy.store(running && session.wants_audio(), Ordering::Release);
+                    copy.store(running && listening(), Ordering::Release);
                     running
                 };
                 let result = capture(&live, copy.clone(), &mut |samples| {
+                    if paused() {
+                        return;
+                    }
                     for chunk in samples.chunks(MAX_INPUT) {
                         // Refused only once the session has ended.
                         if session.send_audio(chunk).is_err() {
@@ -582,6 +589,7 @@ mod tests {
         output: Arc<Mutex<Output>>,
         mic: Arc<Mutex<Mic>>,
         shown: Arc<AtomicBool>,
+        paused: Arc<AtomicBool>,
         observed: Arc<Mutex<Vec<&'static str>>>,
         run: JoinHandle<Option<InferenceError>>,
     }
@@ -591,14 +599,17 @@ mod tests {
         let output = Arc::new(Mutex::new(Output::default()));
         let mic = Arc::new(Mutex::new(Mic::default()));
         let shown = Arc::new(AtomicBool::new(shown));
+        let paused = Arc::new(AtomicBool::new(false));
         let observed = Arc::new(Mutex::new(Vec::new()));
         let run = {
             let (session, output, mic) = (session.clone(), output.clone(), mic.clone());
             let (shown, observed) = (shown.clone(), observed.clone());
+            let paused = paused.clone();
             thread::spawn(move || {
                 drive(
                     &session,
                     &|| shown.load(Ordering::Acquire),
+                    &|| paused.load(Ordering::Acquire),
                     |live, copy, receive| {
                         mic.lock().unwrap().opened = true;
                         let result = loop {
@@ -646,6 +657,7 @@ mod tests {
             output,
             mic,
             shown,
+            paused,
             observed,
             run,
         }
@@ -727,6 +739,28 @@ mod tests {
         rig.session.state().wants = false;
         until(|| !rig.mic().gate);
         assert!(!rig.mic().closed);
+        rig.finish();
+    }
+
+    #[test]
+    fn while_paused_the_microphone_is_neither_opened_nor_read() {
+        let rig = start(true);
+        rig.paused.store(true, Ordering::Release);
+        rig.session.state().wants = true;
+        settle();
+        assert!(!rig.mic().opened);
+        rig.paused.store(false, Ordering::Release);
+        until(|| rig.mic().gate);
+        rig.paused.store(true, Ordering::Release);
+        until(|| !rig.mic().gate);
+        rig.mic().feed.push_back(480);
+        settle();
+        assert!(rig.session.state().sent.is_empty());
+        // The stream and the session stay, so a renewal can continue them.
+        assert!(!rig.mic().closed);
+        assert_eq!(rig.session.state().ended, None);
+        rig.paused.store(false, Ordering::Release);
+        until(|| rig.session.state().sent == [480]);
         rig.finish();
     }
 
