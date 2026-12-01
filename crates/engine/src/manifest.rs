@@ -203,7 +203,7 @@ pub const LFM25_VL: Artifact = Artifact {
     name: "LFM2.5-VL 1.6B (Q4_K_M)",
     file_name: "LFM2.5-VL-1.6B-Q4_K_M.gguf",
     purpose: Purpose::Vision,
-    description: "A local model for questions about your screen. This build can install it but can't use it yet. In tests it often misread small text.",
+    description: "A local model for questions about your screen while screen watching is on. Exact on-screen text is reliable; highlights, counts and layout on dense screens are best-effort.",
     runtime: "llama.cpp (CPU)",
     format: "gguf",
     bytes: 730_896_256,

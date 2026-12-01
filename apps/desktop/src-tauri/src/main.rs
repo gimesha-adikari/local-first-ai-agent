@@ -39,6 +39,8 @@ mod speech_process;
 mod summon;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod translation;
+#[cfg(all(test, target_os = "linux"))]
+mod vision_download_acceptance;
 #[cfg(target_os = "linux")]
 mod voice;
 
