@@ -7,13 +7,14 @@ import {
   Advanced, Capabilities, ModelLicense, ModelsPanel, OutputLimitExplanation, VisionModelLicense, type ModelAction,
 } from "./Dialogs";
 import {
-  BookIcon, ChatIcon, ChevronRightIcon, CloudIcon, CpuIcon, CubeIcon, GearIcon, GlobeIcon, InfoIcon, MemoryIcon, MonitorIcon, MoonIcon,
+  BookIcon, ChatIcon, ChevronRightIcon, CloudIcon, CpuIcon, CubeIcon, GearIcon, GlobeIcon, InfoIcon, MemoryIcon, MicIcon, MonitorIcon, MoonIcon,
   PowerIcon, ShieldIcon, Spinner, SunIcon,
 } from "./icons";
 import { errorMessage } from "./inference";
 import { embeddingCopy } from "./knowledge";
 import { builtInModelName, capabilityGuidance, modelLabel, modelOrigin, referenceProfile } from "./models";
 import { Callout, Dialog, Segmented, Switch } from "./ui";
+import { CloudVoiceSettings } from "./CloudVoice";
 import { ModelManager } from "./ModelManager";
 import { ProvidersPanel } from "./ProvidersPanel";
 import type { IntelligenceSettings, ProviderView } from "./providers";
@@ -22,13 +23,14 @@ import { WebSearchPanel } from "./WebSearchPanel";
 import type { KnowledgeController } from "./useKnowledge";
 import type { SpeechPlayback } from "./useSpeechPlayback";
 
-export type SettingsCategory = "general" | "chat" | "models" | "providers" | "web" | "knowledge" | "privacy" | "about";
+export type SettingsCategory = "general" | "chat" | "models" | "providers" | "cloud-voice" | "web" | "knowledge" | "privacy" | "about";
 
 const categories: { key: SettingsCategory; label: string; description: string; icon: ReactNode }[] = [
   { key: "general", label: "General", description: "Appearance, typing and the desktop shortcut.", icon: <GearIcon size={15} /> },
   { key: "chat", label: "Chat & Agent", description: "The loaded model's abilities, replies and file access.", icon: <ChatIcon size={15} /> },
   { key: "models", label: "Models", description: "Find local models, manage downloads and choose what runs on this computer.", icon: <CubeIcon size={15} /> },
   { key: "providers", label: "Providers", description: "Optional cloud and self-hosted intelligence, with what may be shared and monthly limits.", icon: <CloudIcon size={15} /> },
+  { key: "cloud-voice", label: "Cloud voice", description: "Optional voice sessions on a server you choose. They send microphone audio to it.", icon: <MicIcon size={15} /> },
   { key: "web", label: "Web search", description: "Search providers for web research in Chat, and what is sent and saved.", icon: <GlobeIcon size={15} /> },
   { key: "knowledge", label: "Knowledge & Memory", description: "Semantic search, document context and saved memories.", icon: <BookIcon size={15} /> },
   { key: "privacy", label: "Privacy & Storage", description: "What is stored on this computer, and where.", icon: <ShieldIcon size={15} /> },
@@ -103,7 +105,8 @@ export function SettingsDialog({
     <Dialog title="Settings" size="xl" onClose={onClose} busy={saving || modelBusy}>
       <div className="settings-layout">
         <nav className="settings-nav" aria-label="Settings categories">
-          {categories.map(({ key, label, icon }) => (
+          {/* Cloud voice runs where voice does. */}
+          {categories.filter(({ key }) => speech !== null || key !== "cloud-voice").map(({ key, label, icon }) => (
             <button key={key} type="button" className="settings-nav-item" aria-current={key === category ? "page" : undefined}
               aria-controls={panelId} onClick={() => onCategory(key)}>
               {icon}<span>{label}</span>
@@ -137,6 +140,7 @@ export function SettingsDialog({
             <ProvidersPanel providers={providers.list} intelligence={providers.intelligence} busy={providers.busy}
               onChanged={providers.onChanged} />
           )}
+          {category === "cloud-voice" && <CloudVoiceSettings />}
           {category === "web" && (
             <WebSearchPanel view={webResearch.view} busy={webResearch.busy} onChanged={webResearch.onChanged} />
           )}

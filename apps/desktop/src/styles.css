@@ -1544,6 +1544,28 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
 .live-voice-turn strong { margin-right: 4px; }
 .live-voice .link-button { justify-self: start; }
 
+/* Cloud voice sends audio off this computer, so its indicator looks nothing
+   like the local microphone dot. */
+.cloud-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border: 1.5px solid var(--warning);
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 12px;
+  font-weight: 700;
+}
+.cloud-voice .callout { margin: 0; }
+.cloud-disclosure { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 0; font-size: 13px; }
+.cloud-disclosure dt { font-weight: 600; }
+.cloud-disclosure dd { margin: 0; overflow-wrap: anywhere; }
+.cloud-receipts ul { max-height: 160px; overflow: auto; margin: 4px 0; padding-left: 18px; }
+.cloud-receipts li { margin-bottom: 6px; }
+.cloud-receipts p { margin: 2px 0; overflow-wrap: anywhere; }
+
 .screen-markers { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; }
 .screen-markers li {
   padding: 1px 8px;

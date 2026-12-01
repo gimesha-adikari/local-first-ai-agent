@@ -18,7 +18,7 @@ import {
 } from "./Dialogs";
 import { SettingsDialog, type SettingsCategory } from "./Settings";
 import {
-  AgentIcon, ArrowDownIcon, ChatIcon, EditIcon, MoreIcon, NoteIcon, PanelRightIcon, Spinner, TrashIcon,
+  AgentIcon, ArrowDownIcon, ChatIcon, CloudIcon, EditIcon, MoreIcon, NoteIcon, PanelRightIcon, Spinner, TrashIcon,
 } from "./icons";
 import { errorMessage, type ModelInfo, type Status } from "./inference";
 import {
@@ -47,6 +47,8 @@ import { ResearchBar, SearchControl } from "./ResearchControl";
 import { AttachButton, AttachmentTray, type VisualActions } from "./AttachmentControl";
 import { useChatCamera } from "./ChatCamera";
 import LiveVoice from "./LiveVoice";
+import CloudVoice from "./CloudVoice";
+import type { CloudConfig, CloudSettings } from "./cloud-voice";
 import { VoiceInput } from "./VoiceInput";
 import { useSpeechPlayback } from "./useSpeechPlayback";
 import { suggestQuery } from "./visual";
@@ -166,6 +168,10 @@ export default function App() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
+  /** The saved cloud voice settings, only while it is turned on. */
+  const [cloudSettings, setCloudSettings] = useState<CloudSettings | null>(null);
+  const [cloudVoiceOpen, setCloudVoiceOpen] = useState(false);
+  const [cloudVoiceActive, setCloudVoiceActive] = useState(false);
   const [modal, setModal] = useState<Modal | null>(null);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>("general");
   const [initialSpeechSettings, setInitialSpeechSettings] = useState(false);
@@ -185,6 +191,15 @@ export default function App() {
     ? modal === "settings" && settingsCategory === "models" ? "preview"
       : !modal && view.kind === "conversation" && operation !== "opening" ? `chat:${view.id}` : null
     : null);
+  // Read again whenever Settings, where it is turned on, has closed.
+  useEffect(() => {
+    if (!platformSpeech || modal === "settings") return;
+    let mounted = true;
+    invoke<CloudConfig>("cloud_voice_settings")
+      .then((config) => { if (mounted) setCloudSettings(config?.enabled ? config.settings : null); })
+      .catch(() => { if (mounted) setCloudSettings(null); });
+    return () => { mounted = false; };
+  }, [platformSpeech, modal]);
   const screen = useScreenWatch(platformSpeech);
   const operationRef = useRef<Operation | null>(null);
   const [stopping, setStopping] = useState(false);
@@ -1333,9 +1348,9 @@ export default function App() {
 
   const dictateBlocked = dictation && (mode === "agent" || remoteSelected || research.enabled);
   const screenIncluded = platformSpeech && mode === "chat" && screen.included;
-  const screenUnavailable = screenToggleBlock({ status: screen.status, dictated: !!dictation });
+  const screenUnavailable = screenToggleBlock({ status: screen.status, dictated: !!dictation, cloud: cloudVoiceActive });
   const screenBlocked = screenSendBlock({
-    status: screen.status, dictated: !!dictation, research: research.enabled,
+    status: screen.status, dictated: !!dictation, cloud: cloudVoiceActive, research: research.enabled,
     attachments: composerAttachments.length, documents: selection.enabled,
   });
   const idle = !busy && !voiceBusy && !speech.busy && !screen.asking;
@@ -1509,6 +1524,11 @@ export default function App() {
             <button type="button" className="ghost-button small" aria-expanded={liveVoiceOpen}
               onClick={() => setLiveVoiceOpen((open) => !open)}>Voice conversation</button>
           )}
+          {cloudSettings && (cloudVoiceOpen || mode === "chat" && (view.kind === "empty" || view.kind === "conversation")) && (
+            <button type="button" className="ghost-button small" aria-expanded={cloudVoiceOpen}
+              title={cloudVoiceActive ? "Closing the panel stops the session" : undefined}
+              onClick={() => setCloudVoiceOpen((open) => !open)}><CloudIcon size={14} />Cloud voice</button>
+          )}
           {platformSpeech && (screen.visible || mode === "chat" && (view.kind === "empty" || view.kind === "conversation")) && (
             <button type="button" className="ghost-button small" aria-expanded={screen.visible}
               title={screen.active ? "The panel stays open while watching" : undefined}
@@ -1531,7 +1551,10 @@ export default function App() {
           )}
         </header>
 
+        {cloudSettings && cloudVoiceOpen
+          && <CloudVoice settings={cloudSettings} onActive={setCloudVoiceActive} />}
         {liveVoiceOpen && <LiveVoice
+          blocked={cloudVoiceActive ? "A cloud voice session is using the microphone. Stop it first." : null}
           conversationId={view.kind === "conversation" ? view.id : null}
           onOpen={(id) => void openConversation(id)}
           onSettled={(id) => {

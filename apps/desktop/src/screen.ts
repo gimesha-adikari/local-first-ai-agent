@@ -80,14 +80,20 @@ export function watchLease(live: ScreenLiveStatus | null) {
   return view.kind === "watching" ? view.id : null;
 }
 
-type Availability = { status: ScreenLiveStatus | null; dictated: boolean };
+type Availability = {
+  status: ScreenLiveStatus | null; dictated: boolean;
+  /** A cloud voice session is what holds screen questions back. */
+  cloud?: boolean;
+};
 
 /** Why Include my screen can't be used now, or `null` when it can. */
-export function screenToggleBlock({ status, dictated }: Availability): string | null {
+export function screenToggleBlock({ status, dictated, cloud }: Availability): string | null {
   const view = watchView(status);
   if (view.kind === "choosing") return "Choose a screen to share first.";
   if (view.kind !== "watching") return "Start screen watching to use this.";
-  if (status!.voiceActive) return "Not available during a voice conversation or reply.";
+  if (status!.voiceActive) {
+    return cloud ? "Not available during a cloud voice session." : "Not available during a voice conversation or reply.";
+  }
   const model = status!.screen?.model;
   if (model?.state === "failed") return `The screen model couldn't load. ${model.message}`;
   if (!model || model.state === "ended") return "Start screen watching to use this.";

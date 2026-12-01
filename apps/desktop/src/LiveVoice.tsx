@@ -21,7 +21,9 @@ const phaseLabel: Record<Phase, string> = {
   interrupting: "Interrupting", finishing: "Saving turn", stopped: "Stopped",
 };
 
-export default function LiveVoice({ conversationId, onSettled, onOpen }: {
+export default function LiveVoice({ conversationId, onSettled, onOpen, blocked = null }: {
+  /** Why a conversation can't start now, such as another use of the microphone. */
+  blocked?: string | null;
   conversationId: number | null;
   onSettled: (id: number) => void;
   onOpen: (id: number) => void;
@@ -184,11 +186,12 @@ export default function LiveVoice({ conversationId, onSettled, onOpen }: {
                 <option value="headphones">Headphones</option>
               </select>
             </label>
-            <button type="button" className="primary-button small" disabled={loading || !device || !!pending}
-              onClick={() => void start()}>{pending === "start" ? "Starting…" : "Start"}</button>
+            <button type="button" className="primary-button small" disabled={loading || !device || !!pending || !!blocked}
+              title={blocked ?? undefined} onClick={() => void start()}>{pending === "start" ? "Starting…" : "Start"}</button>
           </>
         )}
       </div>
+      {!active && blocked && <p className="hint" role="status">{blocked}</p>}
       {!active && !view?.receipt && <p className="hint">
         {mode === "speakers" ? "Interrupt with the button or Alt+Shift+I." : "Speak to interrupt. Use this mode only with headphones."}
         {" "}Voice output uses an English voice. Keep this window focused.
