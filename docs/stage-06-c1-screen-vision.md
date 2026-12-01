@@ -4,6 +4,11 @@ A local engine for answering one question about one screen frame, and the
 optional download of its model. Screen capture, the watching lease UI and Chat
 integration belong to 06-C2, so nothing in the app starts a vision job yet.
 
+[06-C2a](stage-06-c2a-screen-ask.md) changed how a question is answered: screen
+text is read and sent with the picture, the answer limit is 64 tokens and the
+helper counts tokens and tokenizes the prompt differently. The measurements
+below describe 06-C1.
+
 ## Design
 
 | Part | Role |
@@ -23,7 +28,7 @@ returns even if the session closes first.
 
 The policy rule `builtin.screen-question/1` allows processing only, retention
 for the session only, and exactly screen image, typed user input and system
-text. Answers carry those classes plus screen text and model output. Ending the
+text (06-C2a added screen text). Answers carry those classes plus model output. Ending the
 session, lease expiry or cancellation stops the job and returns no answer.
 Empty answers, answers over 8 KiB and answers containing thinking tags are
 refused. Pieces are passed on as they arrive, so a caller must drop them when
@@ -53,7 +58,7 @@ threads, and every job gets a new 4096-token context.
 | One job | 90 s |
 | Wait for a cancelled job before killing the helper | 500 ms |
 | Longest side, accepted range | 64 to 1024 px |
-| Answer tokens asked for by the engine | 128 |
+| Answer tokens asked for by the engine | 64 (128 before 06-C2a) |
 
 A crash, hang or load failure returns a typed error and the next job starts a
 new helper. A reused helper that exits cleanly before replying, as at the idle
@@ -152,14 +157,9 @@ in total; 39 of 45 were correct. Loading took 0.70 s. One cancellation during
 image encoding returned 595 ms after it was requested and ended the helper; one
 during the answer returned after 230 ms and kept it.
 
-```bash
-AGENT_VISION_WORKER=target/release/agent-vision-worker AGENT_VISION_MODEL=… AGENT_VISION_MMPROJ=… AGENT_VISION_FRAMES=… cargo test --release -p engine --lib --locked -- --ignored --exact live::vision::tests::the_real_model_answers_questions_about_synthetic_screens --nocapture
-```
-
-`AGENT_VISION_FRAMES` is a folder with `manifest.json` (`id` and `questions`
-with `q` and `accept`) and one `<id>.ppm` for each screen. The test expects at
-least 80% correct. The screens and measurement scripts are in
-`agent-measure-evidence-06c1/` beside the repository.
+The screens and measurement scripts are in `agent-measure-evidence-06c1/`
+beside the repository. The test has since been replaced by the one described in
+06-C2a.
 
 ## Known limits
 
