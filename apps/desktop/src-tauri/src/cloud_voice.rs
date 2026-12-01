@@ -434,6 +434,8 @@ mod tests {
 
     use super::*;
 
+    mod pipewire_graph;
+
     #[derive(Default)]
     struct FakeState {
         events: VecDeque<CloudVoiceEvent>,
@@ -443,6 +445,8 @@ mod tests {
         ended: Option<&'static str>,
         confirmed: u32,
         sent: Vec<usize>,
+        /// Samples sent that were clearly not silence.
+        loud: usize,
         drained: Vec<u64>,
         discarded: u64,
     }
@@ -485,7 +489,9 @@ mod tests {
             self.state().confirmed += 1;
         }
         fn send_audio(&self, samples: &[i16]) -> std::result::Result<CloudAudio, InputError> {
-            self.state().sent.push(samples.len());
+            let mut state = self.state();
+            state.sent.push(samples.len());
+            state.loud += samples.iter().filter(|s| s.unsigned_abs() > 1000).count();
             Ok(CloudAudio::default())
         }
         fn try_event(&self) -> Option<CloudVoiceEvent> {

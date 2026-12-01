@@ -2153,6 +2153,119 @@ fn caption_fixture_drive(main: tauri::WebviewWindow, mode: String, script: &str)
 mod translation_acceptance;
 
 #[cfg(target_arch = "x86_64")]
+/// Asks every cloud voice command from windows that must not reach one, and
+/// hands the answers to the main window's script.
+fn probe_other_windows(app: tauri::AppHandle) {
+    const PROBE: &str = r#"void (async () => {
+      const ipc = window.__TAURI_INTERNALS__;
+      const result = {};
+      for (const command of ["cloud_voice_settings", "cloud_voice_settings_save", "cloud_voice_key_status",
+        "cloud_voice_key_enter", "cloud_voice_key_delete", "cloud_voice_propose", "cloud_voice_discard",
+        "cloud_voice_approve", "cloud_voice_start", "cloud_voice_update", "cloud_voice_control",
+        "cloud_voice_renew", "cloud_voice_receipts"]) {
+        result[command] = await ipc.invoke(command, {}).then(() => "ALLOWED", (error) => String(error?.message ?? error));
+      }
+      document.documentElement.dataset.cloudProbe = JSON.stringify(result);
+    })();"#;
+    thread::spawn(move || {
+        let mut seen = serde_json::Map::new();
+        for label in ["panel", "captions", "interpreter", "unlisted"] {
+            let window = app.get_webview_window(label).unwrap_or_else(|| {
+                tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::default())
+                    .visible(false)
+                    .build()
+                    .unwrap()
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut result = None;
+            while result.is_none() && Instant::now() < deadline {
+                // Asked again until the page that can answer has loaded.
+                let _ = window.eval(format!(
+                    "if (window.__TAURI_INTERNALS__ && !window.cloudProbed) {{ window.cloudProbed = true; {PROBE} }}"
+                ));
+                thread::sleep(Duration::from_millis(300));
+                result = eval_json(&window, "document.documentElement.dataset.cloudProbe || ''");
+            }
+            seen.insert(label.into(), result.unwrap_or(Value::Null));
+        }
+        let answers = Value::Object(seen).to_string();
+        app.get_webview_window("main")
+            .unwrap()
+            .eval(format!(
+                "document.documentElement.dataset.cloudProbeResult = {answers:?};"
+            ))
+            .unwrap();
+    });
+}
+
+#[test]
+#[ignore = "launches the packaged WebView inside docs/stage-06-b1b-measure/session.sh, which has no network"]
+fn cloud_voice_ipc_desktop_fixture() {
+    use gtk::prelude::*;
+
+    run_webview_fixture_with_worker(
+        isolated_profile(),
+        include_str!("cloud_voice_ipc_acceptance.js"),
+        "document.documentElement.dataset.cloudVoiceIpcResult || ''",
+        move |webview| {
+            probe_other_windows(webview.app_handle().clone());
+            let main = webview.app_handle().get_webview_window("main").unwrap();
+            let answer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let wanted = answer.clone();
+            thread::spawn(move || {
+                loop {
+                    let next = eval_json(
+                        &main,
+                        "JSON.stringify(document.documentElement.dataset.cloudVoiceNative || '')",
+                    );
+                    if let Some(Value::String(next)) = next {
+                        *wanted.lock().unwrap() = next;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            });
+            // Answers the system question two seconds after it appears.
+            let mut shown: Option<Instant> = None;
+            gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+                let question = gtk::Window::list_toplevels()
+                    .into_iter()
+                    .find_map(|window| {
+                        window
+                            .downcast::<gtk::MessageDialog>()
+                            .ok()
+                            .filter(|dialog| {
+                                dialog.is_visible()
+                                    && dialog.title().as_deref()
+                                        == Some("Start cloud voice session?")
+                            })
+                    });
+                match question {
+                    None => shown = None,
+                    Some(dialog) => {
+                        let since = *shown.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(2) {
+                            let start = *answer.lock().unwrap() == "start";
+                            eprintln!(
+                                "native question answered: {}",
+                                if start { "Start" } else { "Cancel" }
+                            );
+                            dialog.response(if start {
+                                gtk::ResponseType::Ok
+                            } else {
+                                gtk::ResponseType::Cancel
+                            });
+                            shown = None;
+                        }
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        },
+        || InferenceWorker::spawn(|| Fixture),
+        Duration::from_secs(120),
+    );
+}
+
 #[test]
 #[ignore = "requires a focused Wayland desktop, virtual PipeWire routes and explicitly supplied local models"]
 fn live_voice_desktop_fixture() {
