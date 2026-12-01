@@ -99,6 +99,10 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
+    pub(crate) fn voice_held(&self) -> bool {
+        self.voice.load(Ordering::Acquire)
+    }
+
     fn claim(&self, slot: ResourceSlot) -> Result<Claim, LiveOpenError> {
         let held = match slot {
             ResourceSlot::VoiceInference => &self.voice,

@@ -10,6 +10,7 @@
 use std::{cmp::Reverse, collections::HashSet};
 
 use agent_core::vision::{MAX_VISION_COUNT_BYTES, MAX_VISION_COUNT_LINES, MAX_VISION_PROMPT_BYTES};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 /// The budget: vision-model tokens of screen text, counted line by line with
@@ -29,6 +30,10 @@ const BLOCK_LINES: usize = 4;
 /// Introduces the screen's text in the prompt.
 const HEADING: &str = "Text read from the screen:\n";
 const ASKED: &str = "Question: ";
+/// The app's own note that the picture was taken while the screen was moving.
+/// It stands with the instruction, ahead of everything read from the screen.
+const CHANGING: &str = "The screen was still changing when this picture was taken, so it may \
+                        show a moment between two views.";
 
 /// Words that say nothing about which line answers a question.
 const STOPWORDS: [&str; 33] = [
@@ -108,12 +113,28 @@ pub(crate) struct Selection {
     pub matched: bool,
     /// Every line was chosen.
     pub whole: bool,
+    pub mode: SelectionMode,
+}
+
+/// How the lines sent with a question were chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    /// Every line read was sent.
+    Whole,
+    /// Lines sharing words with the question, then the screen from the top.
+    QuestionThenTop,
+    /// Lines sharing words with the question, then lines spread over the
+    /// whole screen.
+    QuestionThenSpread,
 }
 
 /// Most bytes of screen text for this question: [`MAX_SELECTION_BYTES`], or
-/// what the instruction and the question leave of the largest prompt.
-pub(crate) fn byte_cap(question: &str) -> usize {
-    let around = INSTRUCTION.len() + 1 + HEADING.len() + ASKED.len() + question.len();
+/// what the instruction, any note and the question leave of the largest
+/// prompt.
+pub(crate) fn byte_cap(question: &str, changing: bool) -> usize {
+    let note = if changing { CHANGING.len() + 1 } else { 0 };
+    let around = INSTRUCTION.len() + 1 + note + HEADING.len() + ASKED.len() + question.len();
     MAX_SELECTION_BYTES.min(MAX_VISION_PROMPT_BYTES.saturating_sub(around))
 }
 
@@ -182,7 +203,12 @@ impl Budget<'_> {
 /// at least two, the rest of the budget is filled from the top, as measured in
 /// 06-C1b; when none does, it is spread over the whole screen. A line that
 /// does not fit is skipped. `None` unless there is one count for each line.
-pub(crate) fn select(lines: &str, counts: &[u32], question: &str) -> Option<Selection> {
+pub(crate) fn select(
+    lines: &str,
+    counts: &[u32],
+    question: &str,
+    changing: bool,
+) -> Option<Selection> {
     let lines: Vec<&str> = lines.lines().collect();
     if lines.len() != counts.len() {
         return None;
@@ -210,8 +236,9 @@ pub(crate) fn select(lines: &str, counts: &[u32], question: &str) -> Option<Sele
         tokens: 0,
         bytes: 0,
         most_tokens: SELECTION_TOKENS + 1,
-        most_bytes: byte_cap(question),
+        most_bytes: byte_cap(question, changing),
     };
+    let mut mode = SelectionMode::Whole;
     let all_tokens = counts.iter().fold(0_u32, |sum, &n| sum.saturating_add(n));
     let all_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
     if all_tokens <= budget.most_tokens && all_bytes <= budget.most_bytes {
@@ -221,8 +248,10 @@ pub(crate) fn select(lines: &str, counts: &[u32], question: &str) -> Option<Sele
         matching.sort_by_key(|&at| (Reverse(scores[at]), at));
         matching.into_iter().for_each(|at| budget.take(at));
         if scores.iter().all(|&score| score < GOOD_MATCH) {
+            mode = SelectionMode::QuestionThenSpread;
             budget.spread();
         } else {
+            mode = SelectionMode::QuestionThenTop;
             (0..lines.len()).for_each(|at| budget.take(at));
         }
     }
@@ -243,16 +272,21 @@ pub(crate) fn select(lines: &str, counts: &[u32], question: &str) -> Option<Sele
         tokens: budget.tokens,
         matched: scores.iter().any(|&score| score > 0),
         whole: kept as usize == lines.len(),
+        mode,
     })
 }
 
-/// The prompt that follows the picture: the instruction, the screen's text
-/// marked as data when there is any, and the question on one line. `text` is
-/// a selection's.
-pub(crate) fn screen_prompt(text: &str, question: &str) -> Zeroizing<String> {
+/// The prompt that follows the picture: the instruction, the app's note when
+/// the screen was changing, the screen's text marked as data when there is
+/// any, and the question on one line. `text` is a selection's.
+pub(crate) fn screen_prompt(text: &str, question: &str, changing: bool) -> Zeroizing<String> {
     let mut prompt = Zeroizing::new(String::with_capacity(MAX_VISION_PROMPT_BYTES));
     prompt.push_str(INSTRUCTION);
     prompt.push('\n');
+    if changing {
+        prompt.push_str(CHANGING);
+        prompt.push('\n');
+    }
     if !text.is_empty() {
         prompt.push_str(HEADING);
         prompt.push_str(text);
@@ -273,7 +307,7 @@ mod tests {
     fn chosen(lines: &[&str], cost: impl Fn(&str) -> u32, question: &str) -> Selection {
         let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let counts: Vec<u32> = lines.iter().map(|line| cost(line)).collect();
-        select(&text, &counts, question).expect("one count for each line")
+        select(&text, &counts, question, false).expect("one count for each line")
     }
 
     #[test]
@@ -450,47 +484,51 @@ mod tests {
         let lines = vec![line.as_str(); 80];
         for question in ["q".to_owned(), "?".repeat(MAX_SCREEN_QUESTION_BYTES)] {
             let chosen = chosen(&lines, |_| 1, &question);
-            let cap = byte_cap(&question);
+            let cap = byte_cap(&question, false);
             assert!(cap <= MAX_SELECTION_BYTES);
             assert_eq!(chosen.lines as usize, cap / 301);
             assert!(chosen.text.len() <= cap);
             assert!(chosen.text.chars().count() < cap / 2);
             // Bytes alone stop it, so it is not the whole text.
             assert!(!chosen.whole);
-            assert!(prompt_usable(&screen_prompt(&chosen.text, &question)));
+            assert!(prompt_usable(&screen_prompt(
+                &chosen.text,
+                &question,
+                false
+            )));
         }
         // Exactly at the cap fits; a short line still fills what is left.
-        let big = "x".repeat(byte_cap("q") - 3);
+        let big = "x".repeat(byte_cap("q", false) - 3);
         let chosen = self::chosen(&[&big, "too long now", "y"], |_| 1, "q");
-        assert_eq!(chosen.text.len(), byte_cap("q"));
+        assert_eq!(chosen.text.len(), byte_cap("q", false));
         assert_eq!((chosen.lines, chosen.whole), (2, false));
     }
 
     #[test]
     fn a_text_at_the_byte_cap_is_still_whole() {
-        let fits = "x".repeat(byte_cap("q") - 1);
+        let fits = "x".repeat(byte_cap("q", false) - 1);
         let all = chosen(&[&fits], |_| 1, "q");
         assert!(all.whole);
-        assert_eq!(all.text.len(), byte_cap("q"));
+        assert_eq!(all.text.len(), byte_cap("q", false));
     }
 
     #[test]
     fn every_line_needs_its_count() {
-        assert!(select("a\nb\n", &[1], "q").is_none());
-        assert!(select("a\n", &[1, 2], "q").is_none());
-        assert!(select("", &[], "q").is_some());
+        assert!(select("a\nb\n", &[1], "q", false).is_none());
+        assert!(select("a\n", &[1, 2], "q", false).is_none());
+        assert!(select("", &[], "q", false).is_some());
     }
 
     #[test]
     fn the_prompt_presents_the_screen_text_as_data() {
         assert_eq!(
-            screen_prompt("Port 5817\nready\n", "Which port?").as_str(),
+            screen_prompt("Port 5817\nready\n", "Which port?", false).as_str(),
             "Answer the question about this screenshot briefly from the image and the screen \
              text, and if you are unsure, say you cannot tell instead of guessing.\n\
              Text read from the screen:\nPort 5817\nready\nQuestion: Which port?"
         );
         assert_eq!(
-            screen_prompt("", "Which\tport\nis\u{0}it?").as_str(),
+            screen_prompt("", "Which\tport\nis\u{0}it?", false).as_str(),
             "Answer the question about this screenshot briefly from the image and the screen \
              text, and if you are unsure, say you cannot tell instead of guessing.\n\
              Question: Which port is it?"
@@ -501,9 +539,55 @@ mod tests {
     fn the_largest_prompt_is_one_the_helper_accepts() {
         // The longest question leaves the least room for the screen's text.
         let question = "?".repeat(MAX_SCREEN_QUESTION_BYTES);
-        let line = "x".repeat(byte_cap(&question) - 1);
+        let line = "x".repeat(byte_cap(&question, false) - 1);
         let text = chosen(&[&line], |_| 1, &question);
         assert_eq!(text.lines, 1);
-        assert!(prompt_usable(&screen_prompt(&text.text, &question)));
+        assert!(prompt_usable(&screen_prompt(&text.text, &question, false)));
+    }
+
+    #[test]
+    fn a_changing_screen_is_noted_by_the_app_ahead_of_what_was_read() {
+        // Text on screen cannot move or fake the note: it comes before the
+        // heading, and a settled prompt never carries it.
+        let on_screen = "Port 5817\n";
+        let settled = screen_prompt(on_screen, "Which port?", false);
+        let moving = screen_prompt(on_screen, "Which port?", true);
+        assert!(!settled.contains(CHANGING));
+        assert_eq!(
+            moving.as_str(),
+            settled.replacen(HEADING, &format!("{CHANGING}\n{HEADING}"), 1)
+        );
+        let (before, read) = moving.split_once(HEADING).unwrap();
+        assert!(before.ends_with(&format!("{CHANGING}\n")));
+        assert_eq!(read, "Port 5817\nQuestion: Which port?");
+        // Without readable text it still precedes the question.
+        assert_eq!(
+            screen_prompt("", "Which port?", true).as_str(),
+            format!("{INSTRUCTION}\n{CHANGING}\nQuestion: Which port?")
+        );
+        // The note is paid for out of the screen text's bytes.
+        let question = "?".repeat(MAX_SCREEN_QUESTION_BYTES);
+        assert!(byte_cap(&question, true) < byte_cap(&question, false));
+        let line = "x".repeat(byte_cap(&question, true) - 1);
+        let text = select(&format!("{line}\n"), &[1], &question, true).unwrap();
+        assert_eq!(text.lines, 1);
+        assert!(prompt_usable(&screen_prompt(&text.text, &question, true)));
+    }
+
+    #[test]
+    fn a_selection_says_how_its_lines_were_chosen() {
+        let mode =
+            |lines: &[&str], cost: u32, question: &str| chosen(lines, |_| cost, question).mode;
+        assert_eq!(mode(&["a", "b"], 1, "q"), SelectionMode::Whole);
+        let lines = ["port open", "b", "c"];
+        let much = SELECTION_TOKENS / 2;
+        assert_eq!(
+            mode(&lines, much, "Which port is open?"),
+            SelectionMode::QuestionThenTop
+        );
+        assert_eq!(
+            mode(&lines, much, "Which colour?"),
+            SelectionMode::QuestionThenSpread
+        );
     }
 }

@@ -3,24 +3,44 @@
 //! No lease means no helper process and no frame.
 //!
 //! One thread owns the model for the length of a watch, so the helper is
-//! started, kept and stopped from the same place. Another follows the lease, so
-//! the frame is dropped even while the model's thread is busy.
+//! started, kept, asked and stopped from the same place. Another follows the
+//! lease, so the frame is dropped even while the model's thread is busy.
+//!
+//! The screen is only looked at when the user asks about it: nothing here
+//! reads, keeps or analyses a frame on its own.
 
 use std::{
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use agent_core::{
+    capability::Invocation,
+    classification::{Classified, USER_INPUT},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
     live::{LiveSessionId, LiveSessionKind, LiveSource},
-    vision::{ScreenReader, VisionFrame, WatchedVision},
+    vision::{ScreenQuestion, ScreenReader, ScreenText, VisionFrame, WatchedVision},
 };
 use serde::Serialize;
+use zeroize::Zeroizing;
 
-use super::{LiveControl, LiveSession};
+use super::{
+    LiveControl, LiveSession, UserGesture,
+    vision::{AskTrace, MAX_SCREEN_QUESTION_BYTES, ScreenAnswer},
+};
 use crate::Engine;
+
+/// A screen that has not changed for this long is still.
+pub const SETTLE_QUIET: Duration = Duration::from_millis(400);
+/// The longest a question waits for a still screen.
+pub const SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// The longest a question waits for the model to be loaded.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy)]
 struct Pace {
@@ -28,12 +48,18 @@ struct Pace {
     keep_every: Duration,
     /// How often the lease is looked at.
     poll: Duration,
+    quiet: Duration,
+    settle: Duration,
+    ready: Duration,
 }
 
 const PACE: Pace = Pace {
     // Well inside the helper's two idle minutes.
     keep_every: Duration::from_secs(30),
     poll: Duration::from_millis(10),
+    quiet: SETTLE_QUIET,
+    settle: SETTLE_TIMEOUT,
+    ready: READY_TIMEOUT,
 };
 
 /// The latest frame of a watched screen. Only one is held, in wiped native
@@ -50,6 +76,8 @@ struct Frames {
 #[derive(Default)]
 struct Held {
     latest: Option<VisionFrame>,
+    /// When the latest picture first differed from the one before it.
+    changed: Option<Instant>,
     closed: bool,
     delivered: u64,
 }
@@ -70,6 +98,13 @@ impl ScreenFrames {
             return;
         }
         held.delivered += 1;
+        if !held
+            .latest
+            .as_ref()
+            .is_some_and(|latest| latest.same_picture(&frame))
+        {
+            held.changed = Some(Instant::now());
+        }
         held.latest = Some(frame);
         self.0.changed.notify_all();
     }
@@ -89,6 +124,44 @@ impl ScreenFrames {
 
     pub fn holds_frame(&self) -> bool {
         self.held().latest.is_some()
+    }
+
+    /// A copy of the latest frame once the screen has held still for `quiet`,
+    /// or of whatever is latest after `timeout`, with whether it held still.
+    fn settled(
+        &self,
+        quiet: Duration,
+        timeout: Duration,
+        poll: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(VisionFrame, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            check()?;
+            let held = self.held();
+            if held.closed {
+                return Err(ended());
+            }
+            let still = held.changed.is_some_and(|at| at.elapsed() >= quiet);
+            let late = Instant::now() >= deadline;
+            match &held.latest {
+                Some(latest) if still || late => return Ok((latest.duplicate(), still)),
+                None if late => {
+                    return Err(InferenceError::new(
+                        ErrorCode::TimedOut,
+                        "No picture of your screen has arrived yet. Try again.",
+                    ));
+                }
+                _ => {}
+            }
+            // Woken early by a new frame or by the end of watching.
+            drop(
+                self.0
+                    .changed
+                    .wait_timeout(held, poll)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
     }
 }
 
@@ -144,6 +217,9 @@ struct Watch {
     ending: Cancellation,
     state: Mutex<(ModelState, Option<Preload>)>,
     stopped: Condvar,
+    /// A question is being taken up or answered.
+    asking: AtomicBool,
+    pace: Pace,
 }
 
 impl Watch {
@@ -167,42 +243,108 @@ impl Watch {
     }
 }
 
+/// How a question reached the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskOrigin {
+    Typed,
+    /// Any part of it was spoken.
+    Dictated,
+}
+
+/// One question about the watched screen.
+pub struct ScreenAsk {
+    pub question: Zeroizing<String>,
+    pub origin: AskOrigin,
+    /// Cancelling it stops this question and leaves watching on.
+    pub cancellation: Cancellation,
+}
+
+/// Why a question was not taken up. Nothing of it is queued or kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskRefusal {
+    NotTyped,
+    InvalidQuestion,
+    NotWatching,
+    VoiceActive,
+    /// Something else holds the engine.
+    Busy,
+    AskInProgress,
+    ModelUnavailable,
+}
+
+/// What became of one question.
+pub struct ScreenReply {
+    pub refused: Option<AskRefusal>,
+    /// Whether the screen was still changing when its picture was taken.
+    /// `None` when none was.
+    pub changing: Option<bool>,
+    pub answer: Result<ScreenAnswer>,
+}
+
+/// A question on its way to the model's thread.
+struct Job {
+    question: Zeroizing<String>,
+    frame: VisionFrame,
+    changing: bool,
+    cancellation: Cancellation,
+    reply: Sender<Answering>,
+}
+
+enum Answering {
+    Started,
+    Text(ScreenText),
+    Done(Box<Result<ScreenAnswer>>),
+}
+
+/// The one question being taken up. Dropping it admits the next.
+struct Asking<'a>(&'a AtomicBool);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// The model of one screen watch. Dropping it ends watching.
-pub struct ScreenWatch(Arc<Watch>);
+pub struct ScreenWatch {
+    shared: Arc<Watch>,
+    jobs: Sender<Job>,
+}
 
 impl ScreenWatch {
     /// Where the host puts the screen's frames.
     pub fn frames(&self) -> ScreenFrames {
-        self.0.frames.clone()
+        self.shared.frames.clone()
     }
 
     pub fn lease(&self) -> LiveSessionId {
-        self.0.lease
+        self.shared.lease
     }
 
     pub fn status(&self) -> WatchStatus {
-        let (model, preload) = self.0.state().clone();
+        let (model, preload) = self.shared.state().clone();
         WatchStatus {
-            lease: self.0.lease,
+            lease: self.shared.lease,
             model,
             preload,
-            frames: self.0.frames.delivered(),
+            frames: self.shared.frames.delivered(),
         }
     }
 
     /// End watching: cancel the lease, drop the frame and have the model
     /// released. Does not wait for that release.
     pub fn stop(&self) {
-        self.0.control.cancel();
-        self.0.ending.cancel();
-        self.0.frames.close();
+        self.shared.control.cancel();
+        self.shared.ending.cancel();
+        self.shared.frames.close();
     }
 
     /// Wait until the model has been released. False if it still is not.
     pub fn wait_stopped(&self, timeout: Duration) -> bool {
-        let state = self.0.state();
+        let state = self.shared.state();
         let (state, _) = self
-            .0
+            .shared
             .stopped
             .wait_timeout_while(state, timeout, |state| state.0 != ModelState::Ended)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -254,15 +396,223 @@ impl Engine {
             ending: Cancellation::default(),
             state: Mutex::new((ModelState::Loading, None)),
             stopped: Condvar::new(),
+            asking: AtomicBool::new(false),
+            pace,
         });
         let follower = Arc::clone(&watch);
-        spawn("agent-screen-lease", move || follow(&follower, pace))?;
-        let held = Arc::clone(&watch);
-        if let Err(error) = spawn("agent-screen-watch", move || keep(&held, loader, pace)) {
+        spawn("agent-screen-lease", move || follow(&follower))?;
+        let (jobs, queued) = mpsc::channel();
+        let (engine, held) = (Arc::clone(self), Arc::clone(&watch));
+        let keeping = move || keep(&engine, &held, loader, &queued);
+        if let Err(error) = spawn("agent-screen-watch", keeping) {
             watch.ending.cancel();
             return Err(error);
         }
-        Ok(ScreenWatch(watch))
+        Ok(ScreenWatch {
+            shared: watch,
+            jobs,
+        })
+    }
+
+    /// Whether a voice turn is being transcribed, answered or spoken.
+    pub fn voice_turn_active(&self) -> bool {
+        self.live_slots.voice_held()
+    }
+
+    /// Answer a question the user typed about the screen they are letting the
+    /// app watch. It waits for the model to be loaded and for the screen to
+    /// hold still, then asks about the latest frame as
+    /// [`Engine::answer_screen_question`] does. A question that cannot be
+    /// taken up is refused with its reason; nothing is queued for later.
+    pub fn ask_screen(
+        &self,
+        watch: Option<&ScreenWatch>,
+        gesture: UserGesture,
+        ask: ScreenAsk,
+        on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
+    ) -> ScreenReply {
+        // The gesture is spent on this one question.
+        let UserGesture(_) = gesture;
+        let mut changing = None;
+        let answer = self.take_up(watch, ask, &mut changing, on_text);
+        let (refused, answer) = match answer {
+            Ok(answer) => (None, Ok(answer)),
+            Err(Unanswered::Refused(why, error)) => (Some(why), Err(error)),
+            Err(Unanswered::Failed(error)) => (None, Err(error)),
+        };
+        ScreenReply {
+            refused,
+            changing,
+            answer,
+        }
+    }
+
+    fn take_up(
+        &self,
+        watch: Option<&ScreenWatch>,
+        ask: ScreenAsk,
+        changing: &mut Option<bool>,
+        on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
+    ) -> std::result::Result<ScreenAnswer, Unanswered> {
+        use AskRefusal as Why;
+        let ScreenAsk {
+            question,
+            origin,
+            cancellation,
+        } = ask;
+        if origin != AskOrigin::Typed {
+            return Err(refused(
+                Why::NotTyped,
+                "Questions about your screen can only be typed.",
+            ));
+        }
+        let length = question.trim().len();
+        if length == 0 || length > MAX_SCREEN_QUESTION_BYTES {
+            return Err(refused(
+                Why::InvalidQuestion,
+                if length == 0 {
+                    "Type a question about your screen."
+                } else {
+                    "Ask a shorter question about the screen."
+                },
+            ));
+        }
+        let Some(watch) = watch.filter(|watch| watch.shared.live()) else {
+            return Err(refused(
+                Why::NotWatching,
+                "Your screen isn't being watched. Start watching, then ask.",
+            ));
+        };
+        let shared = &*watch.shared;
+        self.free_to_look()?;
+        if shared.asking.swap(true, Ordering::AcqRel) {
+            return Err(refused(
+                Why::AskInProgress,
+                "A question about your screen is already being answered.",
+            ));
+        }
+        let _asking = Asking(&shared.asking);
+        if self.operations.load(Ordering::Acquire) {
+            return Err(refused(
+                Why::Busy,
+                "Wait for the current operation to finish, then ask again.",
+            ));
+        }
+        let check = || {
+            if cancellation.is_cancelled() {
+                return Err(stopped());
+            }
+            shared.check()
+        };
+        shared.ready(&check)?;
+        // One may have begun while the model was loading.
+        self.free_to_look()?;
+        let pace = shared.pace;
+        let (frame, still) = shared
+            .frames
+            .settled(pace.quiet, pace.settle, pace.poll, &check)?;
+        *changing = Some(!still);
+        let (reply, replies) = mpsc::channel();
+        watch
+            .jobs
+            .send(Job {
+                question,
+                frame,
+                changing: !still,
+                cancellation: cancellation.clone(),
+                reply,
+            })
+            .map_err(|_| ended())?;
+        let mut started = false;
+        // The host could not take a piece of the answer.
+        let mut undelivered = None;
+        loop {
+            match replies.recv_timeout(pace.poll) {
+                Ok(Answering::Started) => started = true,
+                Ok(Answering::Text(piece)) => {
+                    if undelivered.is_none()
+                        && let Err(error) = on_text(piece)
+                    {
+                        undelivered = Some(error);
+                        cancellation.cancel();
+                    }
+                }
+                Ok(Answering::Done(answer)) => {
+                    return match undelivered {
+                        Some(error) => Err(error.into()),
+                        None => Ok((*answer)?),
+                    };
+                }
+                // A question the model's thread has not reached can be left
+                // at once; it checks for itself when it gets there.
+                Err(RecvTimeoutError::Timeout) if !started => check()?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(ended().into()),
+            }
+        }
+    }
+
+    fn free_to_look(&self) -> std::result::Result<(), Unanswered> {
+        if self.voice_turn_active() {
+            return Err(refused(
+                AskRefusal::VoiceActive,
+                "A voice reply is in progress. Ask about your screen after it ends.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A question that gets no answer.
+enum Unanswered {
+    Refused(AskRefusal, InferenceError),
+    Failed(InferenceError),
+}
+
+impl From<InferenceError> for Unanswered {
+    fn from(error: InferenceError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn refused(why: AskRefusal, message: &str) -> Unanswered {
+    let code = match why {
+        AskRefusal::NotTyped | AskRefusal::NotWatching => ErrorCode::PolicyDenied,
+        AskRefusal::InvalidQuestion => ErrorCode::InvalidConfig,
+        AskRefusal::VoiceActive | AskRefusal::Busy | AskRefusal::AskInProgress => ErrorCode::Busy,
+        AskRefusal::ModelUnavailable => ErrorCode::LoadFailed,
+    };
+    Unanswered::Refused(why, InferenceError::new(code, message))
+}
+
+impl Watch {
+    /// Wait until the model is loaded.
+    fn ready(&self, check: &dyn Fn() -> Result<()>) -> std::result::Result<(), Unanswered> {
+        let began = Instant::now();
+        loop {
+            check()?;
+            // Bound first, so the lock is not held while sleeping.
+            let model = self.state().0.clone();
+            match model {
+                ModelState::Ready => return Ok(()),
+                ModelState::Failed { code, message } => {
+                    return Err(Unanswered::Refused(
+                        AskRefusal::ModelUnavailable,
+                        InferenceError::new(code, message),
+                    ));
+                }
+                ModelState::Ended => return Err(ended().into()),
+                ModelState::Loading => {}
+            }
+            if began.elapsed() >= self.pace.ready {
+                return Err(InferenceError::new(
+                    ErrorCode::TimedOut,
+                    "The screen model took too long to load.",
+                )
+                .into());
+            }
+            thread::sleep(self.pace.poll);
+        }
     }
 }
 
@@ -275,28 +625,34 @@ fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<()> {
 }
 
 /// Drop the frame and stop the loading as soon as the lease ends.
-fn follow(watch: &Watch, pace: Pace) {
+fn follow(watch: &Watch) {
     while watch.live() {
-        thread::sleep(pace.poll);
+        thread::sleep(watch.pace.poll);
     }
     watch.ending.cancel();
     watch.frames.close();
 }
 
 /// Own the model from its loading until watching ends.
-fn keep(watch: &Watch, loader: VisionLoader, pace: Pace) {
+fn keep(engine: &Engine, watch: &Watch, loader: VisionLoader, jobs: &Receiver<Job>) {
     // Released in this order: the model, then the end is announced.
     {
         let mut parts = prepare(watch, loader);
         let mut kept = Instant::now();
         while watch.live() {
-            thread::sleep(pace.poll);
-            let Some((runtime, _)) = parts.as_mut() else {
+            // Whether the model should be asked to stay loaded now.
+            let due = match jobs.recv_timeout(watch.pace.poll) {
+                Ok(job) => {
+                    answer(engine, watch, parts.as_mut(), job);
+                    // A stopped question may have taken the model with it.
+                    true
+                }
+                Err(RecvTimeoutError::Timeout) => kept.elapsed() >= watch.pace.keep_every,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let Some((runtime, _)) = parts.as_mut().filter(|_| due && watch.live()) else {
                 continue;
             };
-            if kept.elapsed() < pace.keep_every {
-                continue;
-            }
             kept = Instant::now();
             if !runtime.keep_loaded() && !load(watch, runtime.as_mut()) {
                 parts = None;
@@ -305,6 +661,42 @@ fn keep(watch: &Watch, loader: VisionLoader, pace: Pace) {
     }
     watch.frames.close();
     watch.set(ModelState::Ended);
+}
+
+/// Answer one question on the model's thread. Its frame and text are dropped
+/// when this returns.
+fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: Job) {
+    let Job {
+        question,
+        frame,
+        changing,
+        cancellation,
+        reply,
+    } = job;
+    // A caller that has gone hears nothing, which ends nothing here.
+    let _ = reply.send(Answering::Started);
+    let result = match parts {
+        Some((runtime, reader)) => {
+            let input = ScreenQuestion {
+                frame,
+                question: Classified::from_source(question, USER_INPUT),
+            };
+            engine.screen_question(
+                &watch.control,
+                Invocation::new(input, cancellation),
+                changing,
+                &mut AskTrace::default(),
+                reader.as_mut(),
+                runtime.as_mut(),
+                &mut |piece| reply.send(Answering::Text(piece)).map_err(|_| stopped()),
+            )
+        }
+        None => Err(InferenceError::new(
+            ErrorCode::LoadFailed,
+            "The screen model is not loaded.",
+        )),
+    };
+    let _ = reply.send(Answering::Done(Box::new(result)));
 }
 
 /// The first load of a watch. `None` when it failed or watching ended.
@@ -368,6 +760,10 @@ fn millis(since: Instant) -> u64 {
 
 fn ended() -> InferenceError {
     InferenceError::new(ErrorCode::Cancelled, "Screen watching has ended.")
+}
+
+fn stopped() -> InferenceError {
+    InferenceError::new(ErrorCode::Cancelled, "The question was stopped.")
 }
 
 #[cfg(test)]

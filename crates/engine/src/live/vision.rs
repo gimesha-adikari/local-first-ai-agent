@@ -27,8 +27,9 @@ use agent_core::{
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+pub use super::screen_text::SelectionMode;
 use super::{
-    LiveSession, UserGesture,
+    LiveControl, LiveSession, UserGesture,
     screen_text::{screen_lines, screen_prompt, select},
 };
 use crate::{
@@ -66,6 +67,7 @@ pub struct ScreenTextUse {
     pub matched: bool,
     /// Every line read was sent. Otherwise lines were chosen.
     pub whole: bool,
+    pub mode: SelectionMode,
 }
 
 /// Whether the screen's text reached the model.
@@ -112,6 +114,14 @@ pub struct VisionReceipt {
     pub report: VisionReport,
 }
 
+/// What a question had reached, kept as it goes so that one that fails can
+/// still be accounted for.
+#[derive(Default)]
+pub(crate) struct AskTrace {
+    pub timings: AskTimings,
+    pub screen_text: Option<ScreenReading>,
+}
+
 pub struct ScreenAnswer {
     pub text: ScreenText,
     /// The answer reached its token limit and is incomplete.
@@ -129,7 +139,8 @@ impl Engine {
     /// another thread, and then sees the lines chosen from that text and the
     /// question. If the text cannot be read the model answers from the picture
     /// alone and the answer says so. The frame, the text and the lines are
-    /// dropped when this returns; nothing is stored. `session` is the screen watching the user allowed; `gesture` is
+    /// dropped when this returns; nothing is stored. `session` is the screen
+    /// watching the user allowed; `gesture` is
     /// the user asking, and no model, provider event or stored permission can
     /// make one. Pieces of the answer are passed on as they arrive, with the
     /// answer's classes. Ending the session or cancelling stops the job and
@@ -145,11 +156,36 @@ impl Engine {
     ) -> Result<ScreenAnswer> {
         // The gesture is spent on this one question.
         let UserGesture(_) = gesture;
+        self.screen_question(
+            &session.control(),
+            request,
+            false,
+            &mut AskTrace::default(),
+            reader,
+            runtime,
+            on_text,
+        )
+    }
+
+    /// [`Engine::answer_screen_question`] for a caller that has taken the
+    /// user's gesture. `changing` says the screen had not held still when the
+    /// frame was taken.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn screen_question(
+        &self,
+        control: &LiveControl,
+        request: Invocation<ScreenVision>,
+        changing: bool,
+        trace: &mut AskTrace,
+        reader: &mut dyn ScreenReader,
+        runtime: &mut dyn VisionRuntime,
+        on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
+    ) -> Result<ScreenAnswer> {
         let Invocation {
             input: ScreenQuestion { frame, question },
             cancellation,
         } = request;
-        let shared = &session.0;
+        let shared = &control.0;
         if shared.negotiation.kind != LiveSessionKind::Screen
             || shared.source != LiveSource::PortalScreen
             || !std::sync::Arc::ptr_eq(&self.policy, &shared.policy)
@@ -163,7 +199,6 @@ impl Engine {
                 "Ask a shorter question about the screen.",
             ));
         }
-        let control = session.control();
         if !control.is_active() {
             return Err(ended());
         }
@@ -222,8 +257,10 @@ impl Engine {
         };
         let mut answer = Answer::new();
         let mut first_text_ms = None;
-        let mut timings = AskTimings::default();
-        let mut screen_text = None;
+        let AskTrace {
+            timings,
+            screen_text,
+        } = trace;
         let name = reader.engine().to_owned();
         // Set once the job is over, so that a reader still at work stops.
         let over = AtomicBool::new(false);
@@ -256,20 +293,25 @@ impl Engine {
                     let choosing = Instant::now();
                     let (used, prompt) = match recognised {
                         Ok(recognised) => {
-                            let (used, prompt) = choose(&name, recognised, asked, count_lines)?;
+                            let (used, prompt) =
+                                choose(&name, recognised, asked, changing, count_lines)?;
                             (ScreenReading::Read(used), prompt)
                         }
                         // The picture can still be asked about.
-                        Err(error) => (ScreenReading::Unread(error.code), screen_prompt("", asked)),
+                        Err(error) => (
+                            ScreenReading::Unread(error.code),
+                            screen_prompt("", asked, changing),
+                        ),
                     };
                     check()?;
                     timings.selection_ms = millis(choosing);
-                    screen_text = Some(used);
+                    *screen_text = Some(used);
                     Ok(prompt)
                 },
                 &mut || check(),
                 &mut |piece| {
-                    first_text_ms.get_or_insert_with(|| millis(began));
+                    let first = *first_text_ms.get_or_insert_with(|| millis(began));
+                    timings.first_text_ms = first;
                     // The session may have ended since the last poll.
                     if !control.is_active() || cancellation.is_cancelled() {
                         return Err(ended());
@@ -304,7 +346,7 @@ impl Engine {
         } else {
             VisionOutcome::Answered
         };
-        let screen_text = screen_text.ok_or_else(|| {
+        let screen_text = screen_text.clone().ok_or_else(|| {
             InferenceError::new(
                 ErrorCode::GenerationFailed,
                 "The vision model answered without the question.",
@@ -317,6 +359,7 @@ impl Engine {
         timings.load_ms = report.load_ms;
         timings.total_ms = millis(began);
         timings.first_text_ms = first_text_ms.unwrap_or(timings.total_ms);
+        let timings = *timings;
         Ok(ScreenAnswer {
             text: labelled(text),
             cut: report.truncated,
@@ -345,6 +388,7 @@ fn choose(
     reader: &str,
     recognised: Zeroizing<String>,
     asked: &str,
+    changing: bool,
     count_lines: &mut CountLines<'_>,
 ) -> Result<(ScreenTextUse, Zeroizing<String>)> {
     let recognised_bytes = count(recognised.len());
@@ -355,7 +399,7 @@ fn choose(
     } else {
         count_lines(&lines)?
     };
-    let selection = select(&lines, &counts, asked).ok_or_else(|| {
+    let selection = select(&lines, &counts, asked, changing).ok_or_else(|| {
         InferenceError::new(
             ErrorCode::GenerationFailed,
             "The vision model could not measure the screen's text.",
@@ -370,8 +414,9 @@ fn choose(
         sent_tokens: selection.tokens,
         matched: selection.matched,
         whole: selection.whole,
+        mode: selection.mode,
     };
-    Ok((used, screen_prompt(&selection.text, asked)))
+    Ok((used, screen_prompt(&selection.text, asked, changing)))
 }
 
 fn unreadable() -> InferenceError {
@@ -798,6 +843,7 @@ mod tests {
                 sent_tokens: 3,
                 matched: true,
                 whole: true,
+                mode: SelectionMode::Whole,
             })
         );
         assert_eq!(receipt.timings.load_ms, 7);

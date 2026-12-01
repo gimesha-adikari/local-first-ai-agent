@@ -9,7 +9,7 @@ use std::{
 };
 
 use agent_core::{
-    inference::{ErrorCode, InferenceError, Result},
+    inference::{Cancellation, ErrorCode, InferenceError, Result},
     live::{
         ChannelBounds, LivePhase, LiveSessionKind, LiveSessionOffer, LiveSource, TerminalReason,
     },
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::{
-    live::{LiveRequest, UserGesture},
+    live::{LiveRequest, UserGesture, vision::MAX_SCREEN_QUESTION_BYTES},
     tests::harness,
 };
 
@@ -36,14 +36,26 @@ struct Seen {
     released: AtomicBool,
     /// The next request to stay loaded finds the model gone.
     lost: AtomicBool,
+    /// Questions taken up, the first byte of the last picture and the last
+    /// text that followed it.
+    asked: AtomicU32,
+    pixel: AtomicU32,
+    prompt: Mutex<String>,
 }
 
 /// While the model loads.
 type Load = Box<dyn FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()> + Send>;
 
+/// While the model answers.
+type Answer = Box<
+    dyn FnMut(&mut dyn FnMut() -> Result<()>, &mut dyn FnMut(&str) -> Result<()>) -> Result<()>
+        + Send,
+>;
+
 struct Model {
     seen: Arc<Seen>,
     load: Load,
+    answer: Answer,
 }
 
 impl VisionRuntime for Model {
@@ -53,12 +65,25 @@ impl VisionRuntime for Model {
 
     fn observe(
         &mut self,
-        _: &VisionRequest<'_>,
-        _: &mut Compose<'_>,
-        _: &mut dyn FnMut() -> Result<()>,
-        _: &mut dyn FnMut(&str) -> Result<()>,
+        request: &VisionRequest<'_>,
+        compose: &mut Compose<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+        on_text: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<VisionReport> {
-        panic!("nothing asks in these tests")
+        self.seen.asked.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .pixel
+            .store(request.frame.pixels()[0].into(), Ordering::SeqCst);
+        check()?;
+        let prompt = compose(&mut |lines: &str| Ok(lines.lines().map(|_| 1).collect()))?;
+        *self.seen.prompt.lock().unwrap() = prompt.to_string();
+        (self.answer)(check, on_text)?;
+        Ok(VisionReport {
+            output_tokens: 3,
+            image_ms: 11,
+            prompt_ms: 12,
+            ..Default::default()
+        })
     }
 }
 
@@ -81,31 +106,46 @@ impl Drop for Model {
     }
 }
 
-struct NoReader;
+const ON_SCREEN: &str = "Open port 5817 on host\n";
 
-impl ScreenReader for NoReader {
+struct Reader;
+
+impl ScreenReader for Reader {
     fn engine(&self) -> &str {
-        "no-reader"
+        "stand-in-reader"
     }
 
     fn read(&mut self, _: &VisionFrame, _: &dyn Fn() -> Result<()>) -> Result<Zeroizing<String>> {
-        panic!("nothing asks in these tests")
+        Ok(Zeroizing::new(ON_SCREEN.into()))
     }
 }
 
-fn loading(load: Load) -> (VisionLoader, Arc<Seen>) {
+fn parts(load: Load, answer: Answer) -> (VisionLoader, Arc<Seen>) {
     let seen = Arc::new(Seen::default());
     let model = Model {
         seen: Arc::clone(&seen),
         load,
+        answer,
     };
     let loader: VisionLoader = Box::new(move |_| {
         Ok((
             Box::new(model) as Box<dyn WatchedVision>,
-            Box::new(NoReader) as Box<dyn ScreenReader>,
+            Box::new(Reader) as Box<dyn ScreenReader>,
         ))
     });
     (loader, seen)
+}
+
+fn says() -> Answer {
+    Box::new(|_, on_text| on_text("Port 5817."))
+}
+
+fn loading(load: Load) -> (VisionLoader, Arc<Seen>) {
+    parts(load, says())
+}
+
+fn answering(answer: Answer) -> (VisionLoader, Arc<Seen>) {
+    parts(Box::new(|_| Ok(())), answer)
 }
 
 fn quick() -> (VisionLoader, Arc<Seen>) {
@@ -136,10 +176,16 @@ fn screen(engine: &Engine, source: LiveSource, lifetime: Duration) -> LiveSessio
     }
 }
 
+const QUIET: Duration = Duration::from_millis(60);
+const SETTLE: Duration = Duration::from_millis(300);
+
 fn pace(keep_every: Duration) -> Pace {
     Pace {
         keep_every,
         poll: Duration::from_millis(2),
+        quiet: QUIET,
+        settle: SETTLE,
+        ready: WAIT,
     }
 }
 
@@ -456,4 +502,494 @@ fn only_the_latest_frame_is_held() {
     assert!(!frames.holds_frame());
     frames.push(frame(3));
     assert_eq!(frames.delivered(), 2);
+}
+
+const QUESTION: &str = "  Which port is open?  ";
+
+fn question(text: &str) -> ScreenAsk {
+    ScreenAsk {
+        question: Zeroizing::new(text.into()),
+        origin: AskOrigin::Typed,
+        cancellation: Cancellation::default(),
+    }
+}
+
+/// The reply and the text passed on while it was made.
+fn send(engine: &Engine, watch: Option<&ScreenWatch>, ask: ScreenAsk) -> (ScreenReply, String) {
+    let mut passed = String::new();
+    let reply = engine.ask_screen(watch, UserGesture::confirmed(), ask, &mut |piece| {
+        passed.push_str(piece.value());
+        Ok(())
+    });
+    (reply, passed)
+}
+
+fn ask(watched: &Watched) -> (ScreenReply, String) {
+    send(&watched.engine, Some(&watched.watch), question(QUESTION))
+}
+
+fn code(reply: &ScreenReply) -> ErrorCode {
+    reply.answer.as_ref().err().expect("no answer").code
+}
+
+/// A ready watch holding one still frame.
+fn ready_with(loader: VisionLoader) -> Watched {
+    let watched = watched(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    until("ready", || model(&watched) == ModelState::Ready);
+    watched
+}
+
+#[test]
+fn a_typed_question_is_answered_from_the_still_screen() {
+    let (loader, seen) = quick();
+    let watched = ready_with(loader);
+    thread::sleep(QUIET);
+    let began = Instant::now();
+    let (reply, passed) = ask(&watched);
+    // A screen that is already still is not waited for.
+    assert!(began.elapsed() < SETTLE, "{:?}", began.elapsed());
+    assert_eq!(reply.refused, None);
+    assert_eq!(reply.changing, Some(false));
+    let answer = reply.answer.unwrap();
+    assert_eq!(answer.text.value().as_str(), "Port 5817.");
+    assert_eq!(passed, "Port 5817.");
+    assert!(!answer.cut && !answer.image_only);
+    assert_eq!(answer.receipt.session, watched.watch.lease());
+    assert_eq!(seen.pixel.load(Ordering::SeqCst), 9);
+    let prompt = seen.prompt.lock().unwrap().clone();
+    assert!(!prompt.contains("changing"), "{prompt}");
+    assert!(prompt.ends_with("Open port 5817 on host\nQuestion: Which port is open?"));
+    // Watching goes on, with the same model and nothing held for the ask.
+    assert!(watched.engine.reserve().is_ok());
+    assert!(ask(&watched).0.answer.is_ok());
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 1);
+}
+
+/// Pushes a frame every few milliseconds, taking its value from `value`.
+struct Pushing(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Pushing {
+    fn start(frames: ScreenFrames, value: impl Fn(u32) -> u8 + Send + 'static) -> Self {
+        let over = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&over);
+        let pushing = thread::spawn(move || {
+            for turn in 0.. {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                frames.push(frame(value(turn)));
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self(over, Some(pushing))
+    }
+}
+
+impl Drop for Pushing {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        self.1.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn a_screen_that_never_holds_still_is_sent_late_and_noted() {
+    let (loader, seen) = quick();
+    let watched = ready_with(loader);
+    let _moving = Pushing::start(watched.watch.frames(), |turn| 20 + (turn % 2) as u8);
+    thread::sleep(Duration::from_millis(20));
+    let began = Instant::now();
+    let (reply, _) = ask(&watched);
+    assert!(began.elapsed() >= SETTLE, "{:?}", began.elapsed());
+    assert_eq!(reply.changing, Some(true));
+    assert!(reply.answer.is_ok());
+    // The latest frame, not the one held when the question came.
+    assert!([20, 21].contains(&seen.pixel.load(Ordering::SeqCst)));
+    let prompt = seen.prompt.lock().unwrap().clone();
+    let note = prompt.find("still changing").expect("the app's note");
+    assert!(note < prompt.find("Text read from the screen").unwrap());
+}
+
+#[test]
+fn a_stream_repeating_the_same_picture_is_still() {
+    let (loader, _) = quick();
+    let watched = ready_with(loader);
+    let _repeating = Pushing::start(watched.watch.frames(), |_| 9);
+    thread::sleep(QUIET);
+    let began = Instant::now();
+    let (reply, _) = ask(&watched);
+    assert!(began.elapsed() < SETTLE, "{:?}", began.elapsed());
+    assert_eq!(reply.changing, Some(false));
+}
+
+#[test]
+fn a_question_waits_for_a_screen_that_has_just_changed() {
+    let (loader, seen) = quick();
+    let watched = ready_with(loader);
+    thread::sleep(QUIET);
+    watched.watch.frames().push(frame(30));
+    let began = Instant::now();
+    let (reply, _) = ask(&watched);
+    assert!(began.elapsed() >= QUIET / 2, "{:?}", began.elapsed());
+    assert_eq!(reply.changing, Some(false));
+    assert_eq!(seen.pixel.load(Ordering::SeqCst), 30);
+}
+
+#[test]
+fn without_any_frame_the_question_times_out() {
+    let (loader, seen) = quick();
+    let watched = watched(loader, LONG, LONG);
+    until("ready", || model(&watched) == ModelState::Ready);
+    let (reply, _) = ask(&watched);
+    assert_eq!(code(&reply), ErrorCode::TimedOut);
+    assert_eq!((reply.changing, reply.refused), (None, None));
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 0);
+    // A first frame arriving while the question waits is used.
+    let frames = watched.watch.frames();
+    let late = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        frames.push(frame(40));
+    });
+    assert!(ask(&watched).0.answer.is_ok());
+    assert_eq!(seen.pixel.load(Ordering::SeqCst), 40);
+    late.join().unwrap();
+}
+
+/// A model that loads when told to, or when watching ends.
+fn held_loading() -> (VisionLoader, Arc<Seen>, mpsc::Sender<()>) {
+    let (release, held) = mpsc::channel::<()>();
+    let (loader, seen) = loading(Box::new(move |check| {
+        let deadline = Instant::now() + WAIT;
+        while held.try_recv().is_err() {
+            check()?;
+            assert!(Instant::now() < deadline, "never released");
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }));
+    (loader, seen, release)
+}
+
+#[test]
+fn a_question_asked_while_the_model_loads_waits_for_it() {
+    let (loader, seen, release) = held_loading();
+    let watched = watched(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    let releasing = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        release.send(()).unwrap();
+    });
+    let began = Instant::now();
+    let (reply, _) = ask(&watched);
+    assert!(began.elapsed() >= Duration::from_millis(80));
+    assert_eq!(reply.answer.unwrap().text.value().as_str(), "Port 5817.");
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 1);
+    releasing.join().unwrap();
+}
+
+#[test]
+fn a_question_waiting_for_the_model_can_be_cancelled_or_ended() {
+    // Cancelled: the question stops and watching goes on.
+    let (loader, seen, release) = held_loading();
+    let watched = watched(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    let waiting = question(QUESTION);
+    let cancellation = waiting.cancellation.clone();
+    let cancelling = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        cancellation.cancel();
+    });
+    let (reply, _) = send(&watched.engine, Some(&watched.watch), waiting);
+    assert_eq!(code(&reply), ErrorCode::Cancelled);
+    assert_eq!(model(&watched), ModelState::Loading);
+    release.send(()).unwrap();
+    assert!(ask(&watched).0.answer.is_ok());
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 1);
+    cancelling.join().unwrap();
+
+    // Ended: the question stops and the loading with it.
+    let (loader, seen, _release) = held_loading();
+    let watched = self::watched(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    let control = watched.session.control();
+    let revoking = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        control.revoke();
+    });
+    assert_eq!(code(&ask(&watched).0), ErrorCode::Cancelled);
+    assert!(watched.watch.wait_stopped(WAIT));
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 0);
+    revoking.join().unwrap();
+}
+
+#[test]
+fn a_question_does_not_wait_for_ever_for_the_model() {
+    let engine = Arc::new(harness().engine);
+    let session = screen(&engine, LiveSource::PortalScreen, LONG);
+    let (loader, _, _release) = held_loading();
+    let watch = engine
+        .watch_paced(
+            &session,
+            loader,
+            Pace {
+                ready: Duration::from_millis(40),
+                ..pace(LONG)
+            },
+        )
+        .unwrap();
+    let (reply, _) = send(&engine, Some(&watch), question(QUESTION));
+    assert_eq!(code(&reply), ErrorCode::TimedOut);
+}
+
+#[test]
+fn what_cannot_be_asked_is_refused_with_its_reason_before_the_model_sees_it() {
+    let (loader, seen) = quick();
+    let watched = ready_with(loader);
+    let engine = &watched.engine;
+    let watch = Some(&watched.watch);
+    let refused = |watch: Option<&ScreenWatch>, ask: ScreenAsk, why: AskRefusal, expected| {
+        let (reply, passed) = send(engine, watch, ask);
+        assert_eq!(reply.refused, Some(why));
+        assert_eq!(reply.changing, None);
+        assert_eq!(code(&reply), expected, "{why:?}");
+        let message = reply.answer.err().unwrap().message;
+        assert!(message.len() > 10, "{why:?}");
+        assert!(passed.is_empty());
+        message
+    };
+    let dictated = ScreenAsk {
+        origin: AskOrigin::Dictated,
+        ..question(QUESTION)
+    };
+    refused(
+        watch,
+        dictated,
+        AskRefusal::NotTyped,
+        ErrorCode::PolicyDenied,
+    );
+    let long = "x".repeat(MAX_SCREEN_QUESTION_BYTES + 1);
+    for text in ["", "  ", long.as_str()] {
+        refused(
+            watch,
+            question(text),
+            AskRefusal::InvalidQuestion,
+            ErrorCode::InvalidConfig,
+        );
+    }
+    refused(
+        None,
+        question(QUESTION),
+        AskRefusal::NotWatching,
+        ErrorCode::PolicyDenied,
+    );
+    let other = engine.reserve().unwrap();
+    refused(watch, question(QUESTION), AskRefusal::Busy, ErrorCode::Busy);
+    drop(other);
+    let voice = engine
+        .open_voice_session(UserGesture::confirmed(), LONG, || true)
+        .unwrap();
+    // A voice session between turns does not stand in the way.
+    assert!(ask(&watched).0.answer.is_ok());
+    let turn = engine.reserve_voice_turn(&voice).unwrap();
+    let message = refused(
+        watch,
+        question(QUESTION),
+        AskRefusal::VoiceActive,
+        ErrorCode::Busy,
+    );
+    assert!(message.contains("voice"), "{message}");
+    drop(turn);
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 1);
+    // Refusals queue nothing: only what is asked afresh runs.
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 1);
+    assert!(watched.session.control().revoke());
+    refused(
+        watch,
+        question(QUESTION),
+        AskRefusal::NotWatching,
+        ErrorCode::PolicyDenied,
+    );
+}
+
+#[test]
+fn a_model_that_failed_to_load_refuses_questions() {
+    let (loader, seen) = loading(Box::new(|_| {
+        Err(InferenceError::new(ErrorCode::LoadFailed, "no model here"))
+    }));
+    let watched = watched(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    // Asked while it is still loading, and again afterwards.
+    for _ in 0..2 {
+        let (reply, _) = ask(&watched);
+        assert_eq!(reply.refused, Some(AskRefusal::ModelUnavailable));
+        assert_eq!(code(&reply), ErrorCode::LoadFailed);
+        assert_eq!(reply.answer.err().unwrap().message, "no model here");
+        until("released", || seen.released.load(Ordering::SeqCst));
+    }
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_voice_turn_that_starts_while_the_question_waits_refuses_it() {
+    let (loader, seen, release) = held_loading();
+    let watched = watched(loader, LONG, LONG);
+    watched.watch.frames().push(frame(9));
+    let voice = watched
+        .engine
+        .open_voice_session(UserGesture::confirmed(), LONG, || true)
+        .unwrap();
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| ask(&watched).0);
+        thread::sleep(Duration::from_millis(40));
+        let turn = watched.engine.reserve_voice_turn(&voice).unwrap();
+        release.send(()).unwrap();
+        let reply = asking.join().unwrap();
+        assert_eq!(reply.refused, Some(AskRefusal::VoiceActive));
+        drop(turn);
+    });
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn one_question_is_answered_at_a_time() {
+    let (inside, answering_now) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let (loader, seen) = answering(Box::new(move |_, on_text| {
+        inside.send(()).unwrap();
+        held.recv_timeout(WAIT).unwrap();
+        on_text("done")
+    }));
+    let watched = ready_with(loader);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| ask(&watched).0);
+        answering_now.recv_timeout(WAIT).unwrap();
+        let (second, _) = ask(&watched);
+        assert_eq!(second.refused, Some(AskRefusal::AskInProgress));
+        release.send(()).unwrap();
+        assert!(first.join().unwrap().answer.is_ok());
+    });
+    assert_eq!(seen.asked.load(Ordering::SeqCst), 1);
+}
+
+/// An answer that goes on until something stops it, after saying it began.
+fn endless() -> (Answer, mpsc::Receiver<()>) {
+    let (inside, answering) = mpsc::channel();
+    let answer: Answer = Box::new(move |check, on_text| {
+        on_text("part ")?;
+        inside.send(()).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            check()?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("never stopped")
+    });
+    (answer, answering)
+}
+
+#[test]
+fn the_end_of_watching_stops_a_question_being_answered() {
+    // The watch is borrowed by the question, so it cannot be dropped under it.
+    for how in [
+        Ending::Close,
+        Ending::Revoke,
+        Ending::SourceEnded,
+        Ending::Expire,
+        Ending::Stop,
+    ] {
+        let (answer, answering_now) = endless();
+        let (loader, seen) = answering(answer);
+        let lifetime = match how {
+            Ending::Expire => Duration::from_millis(400),
+            _ => LONG,
+        };
+        let watched = watched(loader, lifetime, LONG);
+        let frames = watched.watch.frames();
+        frames.push(frame(9));
+        thread::scope(|scope| {
+            let asking = scope.spawn(|| ask(&watched));
+            answering_now.recv_timeout(WAIT).unwrap();
+            match how {
+                Ending::Close => assert!(watched.session.close()),
+                Ending::Revoke => assert!(watched.session.control().revoke()),
+                Ending::SourceEnded => assert!(watched.session.control().source_ended()),
+                Ending::Stop => watched.watch.stop(),
+                _ => {}
+            }
+            let (reply, passed) = asking.join().unwrap();
+            assert_eq!(code(&reply), ErrorCode::Cancelled, "{how:?}");
+            assert_eq!(reply.changing, Some(false));
+            assert_eq!(passed, "part ", "{how:?}");
+        });
+        assert!(watched.watch.wait_stopped(WAIT), "{how:?}");
+        assert!(seen.released.load(Ordering::SeqCst), "{how:?}");
+        assert!(!frames.holds_frame(), "{how:?}");
+        assert!(watched.engine.reserve().is_ok());
+    }
+}
+
+#[test]
+fn dropping_the_session_stops_a_question_being_answered() {
+    let (answer, answering_now) = endless();
+    let (loader, seen) = answering(answer);
+    let Watched {
+        engine,
+        session,
+        watch,
+    } = ready_with(loader);
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| send(&engine, Some(&watch), question(QUESTION)).0);
+        answering_now.recv_timeout(WAIT).unwrap();
+        drop(session);
+        assert_eq!(code(&asking.join().unwrap()), ErrorCode::Cancelled);
+    });
+    assert!(watch.wait_stopped(WAIT));
+    assert!(seen.released.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_cancelled_question_leaves_watching_on_and_a_lost_model_is_loaded_again() {
+    let (mut unending, answering_now) = endless();
+    let mut turn = 0;
+    let (loader, seen) = answering(Box::new(move |check, on_text| {
+        turn += 1;
+        if turn == 1 {
+            unending(check, on_text)
+        } else {
+            on_text("again")
+        }
+    }));
+    let watched = ready_with(loader);
+    let waiting = question(QUESTION);
+    let cancellation = waiting.cancellation.clone();
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| send(&watched.engine, Some(&watched.watch), waiting).0);
+        answering_now.recv_timeout(WAIT).unwrap();
+        // Ending the helper is how a model call is interrupted.
+        seen.lost.store(true, Ordering::SeqCst);
+        cancellation.cancel();
+        assert_eq!(code(&asking.join().unwrap()), ErrorCode::Cancelled);
+    });
+    assert!(watched.session.control().is_active());
+    until("loaded again", || seen.loads.load(Ordering::SeqCst) == 2);
+    let again = ask(&watched).0.answer.unwrap();
+    assert_eq!(again.text.value().as_str(), "again");
+}
+
+#[test]
+fn a_host_that_cannot_take_the_text_stops_the_question() {
+    let (answer, _answering) = endless();
+    let (loader, _) = answering(answer);
+    let watched = ready_with(loader);
+    let reply = watched.engine.ask_screen(
+        Some(&watched.watch),
+        UserGesture::confirmed(),
+        question(QUESTION),
+        &mut |_| Err(InferenceError::new(ErrorCode::StreamClosed, "window gone")),
+    );
+    assert_eq!(code(&reply), ErrorCode::StreamClosed);
+    assert!(watched.session.control().is_active());
+    until("free", || watched.engine.reserve().is_ok());
 }
