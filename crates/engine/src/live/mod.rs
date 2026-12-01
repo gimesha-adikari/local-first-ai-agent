@@ -96,6 +96,8 @@ pub enum ResourceSlot {
 pub(crate) struct Slots {
     voice: Arc<AtomicBool>,
     vision: Arc<AtomicBool>,
+    /// At most one session talks to a cloud voice server.
+    cloud_voice: Arc<AtomicBool>,
     /// Work that gives way to voice.
     yielding: Mutex<Vec<Weak<Yield>>>,
 }
@@ -212,14 +214,16 @@ impl Slots {
         Ok(gate)
     }
 
+    fn claim_cloud_voice(&self) -> Result<Claim, LiveOpenError> {
+        Claim::take(&self.cloud_voice)
+    }
+
     fn claim(&self, slot: ResourceSlot) -> Result<Claim, LiveOpenError> {
         let held = match slot {
             ResourceSlot::VoiceInference => &self.voice,
             ResourceSlot::VisionInference => &self.vision,
         };
-        held.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| LiveOpenError::Busy)?;
-        let claim = Claim(Arc::clone(held));
+        let claim = Claim::take(held)?;
         if matches!(slot, ResourceSlot::VoiceInference) {
             Self::give_way(&self.yielding());
         }
@@ -228,6 +232,14 @@ impl Slots {
 }
 
 struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    fn take(held: &Arc<AtomicBool>) -> Result<Self, LiveOpenError> {
+        held.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| LiveOpenError::Busy)?;
+        Ok(Self(Arc::clone(held)))
+    }
+}
 
 impl Drop for Claim {
     fn drop(&mut self) {
@@ -305,28 +317,13 @@ impl LiveSession {
     }
 
     pub fn renew_screen(&self, gesture: UserGesture, lifetime: Duration) -> Result<(), Denial> {
-        let shared = &self.0;
-        let mut state = shared.lock();
-        let now = Instant::now();
-        if !shared.refresh(&mut state, now) {
-            return Err(state.denial());
-        }
-        if shared.negotiation.kind != LiveSessionKind::Screen || gesture.0 <= state.gesture_at {
-            return Err(Denial::Scope);
-        }
-        let deadline = deadline(gesture.0, lifetime, MAX_SCREEN_LEASE, now)?;
-        // Mint the replacement before touching the old lease. Refresh and
-        // disconnect run under the same lock. Expired leases never renew.
-        let screen = shared.observation_grant(deadline)?;
-        if !shared.refresh(&mut state, Instant::now()) {
-            return Err(state.denial());
-        }
-        state.lease.revoke();
-        state.lease = Lease::new(deadline);
-        state.observation = screen;
-        state.gesture_at = gesture.0;
-        shared.lease_changed.notify_one();
-        Ok(())
+        let screen = self.0.negotiation.kind == LiveSessionKind::Screen;
+        self.0.renew(
+            screen,
+            gesture,
+            |gesture, now| deadline(gesture, lifetime, MAX_SCREEN_LEASE, now),
+            |_| Ok(()),
+        )
     }
 
     /// Stage 06-A admits synthetic inputs only. The portal grant is for
@@ -481,6 +478,46 @@ impl Shared {
         .map(Some)
     }
 
+    /// Replace a running lease after a newer gesture. `until` bounds the new
+    /// deadline and `extend` moves whatever else ends with the lease.
+    fn renew(
+        &self,
+        renewable: bool,
+        gesture: UserGesture,
+        until: impl FnOnce(Instant, Instant) -> Result<Instant, Denial>,
+        extend: impl FnOnce(Instant) -> Result<(), Denial>,
+    ) -> Result<(), Denial> {
+        let mut state = self.lock();
+        let now = Instant::now();
+        if !self.refresh(&mut state, now) {
+            return Err(state.denial());
+        }
+        if !renewable || gesture.0 <= state.gesture_at {
+            return Err(Denial::Scope);
+        }
+        let deadline = until(gesture.0, now)?;
+        // Mint the replacement before touching the old lease. Refresh and
+        // disconnect run under the same lock. Expired leases never renew.
+        let observation = self.observation_grant(deadline)?;
+        if !self.refresh(&mut state, Instant::now()) {
+            return Err(state.denial());
+        }
+        extend(deadline)?;
+        state.lease.revoke();
+        state.lease = Lease::new(deadline);
+        state.observation = observation;
+        state.gesture_at = gesture.0;
+        self.lease_changed.notify_one();
+        Ok(())
+    }
+
+    /// Why the session ended and how long it ran.
+    fn ended(&self) -> Option<(TerminalReason, Duration)> {
+        self.lock()
+            .end
+            .map(|end| (end.reason, end.at.saturating_duration_since(self.started)))
+    }
+
     fn status(&self, state: &State, now: Instant) -> LiveStatus {
         let phase = match (state.end, state.receipt) {
             (_, Some(receipt)) => LivePhase::Closed { receipt },
@@ -624,6 +661,20 @@ fn deadline(
         .ok_or(Denial::Expired)
 }
 
+/// What a trusted adapter changes about how a session runs.
+#[derive(Default)]
+struct Launch {
+    /// Replaces the longest lease of the session's kind.
+    maximum: Option<Duration>,
+    /// The provider future performs network I/O.
+    io: bool,
+    /// Runs after the provider future is dropped and before the session is
+    /// published as closed.
+    closed: Option<Closed>,
+}
+
+type Closed = Box<dyn FnOnce(LiveSessionId, TerminalReason, Duration) + Send>;
+
 // I/O for the sealed, in-process provider. No grant, network or storage
 // handle is available to the provider.
 struct ProviderIo(Arc<Shared>);
@@ -747,6 +798,20 @@ impl Engine {
     where
         F: Future<Output = Result<(), LiveErrorKind>>,
     {
+        self.launch(request, gesture, host_is_awake, Launch::default(), provider)
+    }
+
+    fn launch<F>(
+        &self,
+        request: LiveRequest,
+        gesture: UserGesture,
+        host_is_awake: impl Fn() -> bool + Send + Sync + 'static,
+        launch: Launch,
+        provider: impl FnOnce(ProviderIo) -> F + Send + 'static,
+    ) -> Result<LiveSession, LiveOpenError>
+    where
+        F: Future<Output = Result<(), LiveErrorKind>>,
+    {
         let kind = request.offer.kind;
         if request.source == LiveSource::PortalScreen && kind != LiveSessionKind::Screen {
             return Err(LiveOpenError::InvalidOffer);
@@ -773,6 +838,7 @@ impl Engine {
             ),
         };
         let started = Instant::now();
+        let maximum = launch.maximum.unwrap_or(maximum);
         let deadline = deadline(gesture.0, request.lifetime, maximum, started)
             .map_err(LiveOpenError::Denied)?;
         let claim = if request.source == LiveSource::Microphone {
@@ -813,10 +879,14 @@ impl Engine {
         shared.lock().observation = shared
             .observation_grant(deadline)
             .map_err(LiveOpenError::Denied)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .map_err(|_| LiveOpenError::Unavailable)?;
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_time();
+        if launch.io {
+            // Name resolution is the only blocking work.
+            runtime.enable_io().max_blocking_threads(2);
+        }
+        let runtime = runtime.build().map_err(|_| LiveOpenError::Unavailable)?;
+        let closed = launch.closed;
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("agent-live-session".into())
@@ -839,6 +909,9 @@ impl Engine {
                         None => {}
                     }
                     drop(run);
+                    if let (Some(closed), Some((reason, elapsed))) = (closed, worker.ended()) {
+                        closed(worker.id, reason, elapsed);
+                    }
                     drop(claim);
                     worker.publish_closed();
                 });
@@ -848,6 +921,7 @@ impl Engine {
     }
 }
 
+pub mod cloud;
 mod screen_text;
 pub mod vision;
 pub mod voice;

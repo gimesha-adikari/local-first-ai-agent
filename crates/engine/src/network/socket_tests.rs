@@ -245,6 +245,80 @@ fn no_other_capability_can_share_audio_open_a_socket_or_use_the_destination() {
     }
 }
 
+#[test]
+fn only_live_grants_of_the_same_handoff_can_be_extended() {
+    let policy = registered(&[cloud()]);
+    let session = Session::new(Cancellation::default());
+    let request = || {
+        SocketRequest::new(
+            &session,
+            CLOUD_VOICE,
+            "cloud-voice",
+            microphone_labels(),
+            cloud(),
+            Retention::None,
+            "?model=fixture".to_owned(),
+        )
+    };
+    let first = request();
+    let soon = Instant::now() + Duration::from_millis(80);
+    let process = policy
+        .grant(Permission::Process, first.operation(), soon)
+        .unwrap();
+    let share = policy
+        .grant(Permission::Share, first.operation(), soon)
+        .unwrap();
+    policy.commit(first.operation(), process, share).unwrap();
+    let later = Instant::now() + Duration::from_secs(30);
+    let other = request();
+    assert_eq!(
+        policy.extend(other.operation(), process, share, later),
+        Err(Denial::Scope)
+    );
+    assert_eq!(
+        policy.extend(first.operation(), share, process, later),
+        Err(Denial::Scope)
+    );
+    assert_eq!(
+        policy.extend(first.operation(), process, share, Instant::now()),
+        Err(Denial::Expired)
+    );
+    assert_eq!(
+        policy.extend(first.operation(), process, share, later),
+        Ok(())
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        policy.accept_response(first.operation(), process, share),
+        Ok(())
+    );
+
+    // A revoked grant stays revoked, and its partner is not moved.
+    let second = request();
+    let soon = Instant::now() + Duration::from_millis(80);
+    let process = policy
+        .grant(Permission::Process, second.operation(), soon)
+        .unwrap();
+    let share = policy
+        .grant(Permission::Share, second.operation(), soon)
+        .unwrap();
+    policy.revoke(share).unwrap();
+    assert_eq!(
+        policy.extend(second.operation(), process, share, later),
+        Err(Denial::Revoked)
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        policy.authorize(Permission::Process, second.operation(), process),
+        Err(Denial::Expired)
+    );
+    // An expired grant cannot be brought back.
+    assert_eq!(
+        policy.extend(second.operation(), process, share, later),
+        Err(Denial::Expired)
+    );
+}
+
 #[derive(Default)]
 struct Vault {
     key: Option<&'static str>,

@@ -721,6 +721,42 @@ impl Policy {
         verify_grant(&grants, permission, operation, id, Instant::now())
     }
 
+    /// Move the end of the two grants of one handoff, both still live. Only
+    /// the trusted consent owner calls this, after a new gesture. Neither is
+    /// changed unless both can be.
+    pub(crate) fn extend(
+        &self,
+        operation: &Operation,
+        process: GrantId,
+        share: GrantId,
+        until: Instant,
+    ) -> Result<(), Denial> {
+        let mut grants = self.grants.lock().map_err(|_| Denial::Unavailable)?;
+        self.check(operation)?;
+        let now = Instant::now();
+        if until <= now {
+            return Err(Denial::Expired);
+        }
+        for (id, permission) in [(process, Permission::Process), (share, Permission::Share)] {
+            let grant = grants.entries.get(&id).ok_or(Denial::MissingGrant)?;
+            if grant.permission != permission
+                || !grant.operation.ptr_eq(&Arc::downgrade(&operation.key))
+                || !grant
+                    .session
+                    .ptr_eq(&Arc::downgrade(&operation.session.key))
+            {
+                return Err(Denial::Scope);
+            }
+            check_liveness(grant, now)?;
+        }
+        for id in [process, share] {
+            if let Some(grant) = grants.entries.get_mut(&id) {
+                grant.until = until;
+            }
+        }
+        Ok(())
+    }
+
     fn check_share(&self, operation: &Operation) -> Result<(), Denial> {
         // Audio and what is derived from it stay on the device, except the
         // raw microphone of a cloud voice session, which `check` has bound.
