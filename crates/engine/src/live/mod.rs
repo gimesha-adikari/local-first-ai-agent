@@ -731,6 +731,7 @@ impl Engine {
     }
 }
 
+mod screen_text;
 pub mod vision;
 pub mod voice;
 

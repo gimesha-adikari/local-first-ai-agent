@@ -336,7 +336,10 @@ impl Policy {
         if operation.locality != operation.intended_locality {
             return Err(Denial::Locality);
         }
-        if operation.capability == TRANSLATE && operation.destination.is_some() {
+        // Neither a screen frame, its text nor a caption has a destination.
+        if [TRANSLATE, SCREEN_VISION].contains(&operation.capability)
+            && operation.destination.is_some()
+        {
             return Err(Denial::Locality);
         }
         let artifact_binding = operation

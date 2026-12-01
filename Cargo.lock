@@ -1050,6 +1050,7 @@ name = "engine"
 version = "0.5.0"
 dependencies = [
  "agent-core",
+ "agent-tools",
  "agent-vision-worker",
  "bzip2",
  "encoding_rs",
