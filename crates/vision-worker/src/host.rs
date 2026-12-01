@@ -28,7 +28,7 @@ use agent_core::{
     vision::{
         Compose, MAX_VISION_ANSWER_BYTES, MAX_VISION_ANSWER_TOKENS, MAX_VISION_COUNT_LINES,
         MAX_VISION_LONGEST_SIDE, MIN_VISION_LONGEST_SIDE, VisionReport, VisionRequest,
-        VisionRuntime, count_usable, prompt_usable,
+        VisionRuntime, WatchedVision, count_usable, prompt_usable,
         wire::{self, Decoder, Failure, Reply, Request},
     },
 };
@@ -559,6 +559,38 @@ impl VisionRuntime for VisionWorker {
             worker.job(running, request, replied, compose, check, on_text)
         })?;
         Ok(VisionReport { load_ms, ..report })
+    }
+}
+
+impl WatchedVision for VisionWorker {
+    fn load(&mut self, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        check()?;
+        if self
+            .running
+            .as_mut()
+            .is_some_and(|running| !running.exited())
+        {
+            return Ok(());
+        }
+        self.running = None;
+        self.running = Some(self.start(check).map_err(|stop| stop.reason())?);
+        Ok(())
+    }
+
+    /// A cancellation of job zero, which no job has: the helper answers
+    /// nothing, and its idle wait begins again.
+    fn keep_loaded(&mut self) -> bool {
+        let deadline = Instant::now() + self.limits.cancel_grace;
+        let kept = self.running.as_mut().is_some_and(|running| {
+            !running.exited()
+                && running
+                    .send(&Request::Cancel { job: 0 }, &[], deadline, &mut || Ok(()))
+                    .is_ok()
+        });
+        if !kept {
+            self.running = None;
+        }
+        kept
     }
 }
 

@@ -108,6 +108,26 @@ impl VisionFrame {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+
+    /// A second copy in native memory, wiped like the first.
+    pub fn duplicate(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format: self.format,
+            pixels: self.pixels.clone(),
+        }
+    }
+
+    /// Whether two frames have the same shape and the same bytes.
+    pub fn same_picture(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.stride == other.stride
+            && self.format == other.format
+            && *self.pixels == *other.pixels
+    }
 }
 
 impl std::fmt::Debug for VisionFrame {
@@ -231,6 +251,18 @@ pub trait VisionRuntime {
         check: &mut dyn FnMut() -> Result<()>,
         on_text: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<VisionReport>;
+}
+
+/// A vision model a host keeps ready while the user allows screen watching.
+/// Dropping it releases the model.
+pub trait WatchedVision: VisionRuntime {
+    /// Load the model now rather than on the first question. `check` is
+    /// polled while loading; its error stops the load and is returned.
+    fn load(&mut self, check: &mut dyn FnMut() -> Result<()>) -> Result<()>;
+
+    /// Keep a loaded model from retiring while no question is asked. False
+    /// when it is no longer loaded.
+    fn keep_loaded(&mut self) -> bool;
 }
 
 /// A question the user asked about one frame of their screen.
@@ -500,6 +532,26 @@ mod tests {
             format,
             Zeroizing::new(vec![7; length]),
         )
+    }
+
+    #[test]
+    fn a_duplicate_is_the_same_picture_until_a_byte_or_the_shape_differs() {
+        use VisionPixels::{Bgrx, Rgb};
+        let first = frame(3, 2, 16, Bgrx, 32).unwrap();
+        let copy = first.duplicate();
+        assert!(first.same_picture(&copy));
+        assert_ne!(first.pixels().as_ptr(), copy.pixels().as_ptr());
+        let mut pixels = Zeroizing::new(vec![7; 32]);
+        pixels[5] = 8;
+        let changed = VisionFrame::new(3, 2, 16, Bgrx, pixels).unwrap();
+        assert!(!first.same_picture(&changed));
+        for other in [
+            frame(2, 2, 16, Bgrx, 32),
+            frame(3, 2, 16, Bgrx, 28),
+            frame(3, 2, 12, Rgb, 32 - 8),
+        ] {
+            assert!(!first.same_picture(&other.unwrap()));
+        }
     }
 
     #[test]

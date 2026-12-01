@@ -28,7 +28,7 @@ mod linux {
         inference::{ErrorCode, InferenceError, Result},
         vision::{
             MAX_VISION_COUNT_BYTES, MAX_VISION_COUNT_LINES, MAX_VISION_PROMPT_BYTES, VisionFrame,
-            VisionPixels, VisionReport, VisionRequest, VisionRuntime, wire::Failure,
+            VisionPixels, VisionReport, VisionRequest, VisionRuntime, WatchedVision, wire::Failure,
         },
     };
     use agent_vision_worker::{
@@ -54,6 +54,9 @@ mod linux {
             threads: u32,
         ) -> std::result::Result<FakeModel, Failure> {
             let read = |path: &str| std::fs::read(path).map_err(|_| Failure::Load);
+            if read(model)? == b"slow-model" {
+                thread::sleep(Duration::from_secs(20));
+            }
             if read(model)? != b"model" || read(projector)? != b"projector" || threads != 4 {
                 return Err(Failure::Load);
             }
@@ -775,6 +778,56 @@ mod linux {
         answered(&mut worker);
     }
 
+    fn loading_ahead_starts_the_helper_the_next_job_uses() {
+        let mut worker = worker();
+        assert!(!worker.keep_loaded());
+        worker.load(&mut || Ok(())).unwrap();
+        let loaded = worker.process_id().expect("a loaded helper");
+        // Loading again changes nothing.
+        worker.load(&mut || Ok(())).unwrap();
+        assert_eq!(worker.process_id(), Some(loaded));
+        let (result, _) = ask(&mut worker, "look");
+        assert_eq!(result.unwrap().load_ms, 0);
+        assert_eq!(worker.process_id(), Some(loaded));
+    }
+
+    fn a_load_that_fails_or_is_stopped_leaves_no_helper() {
+        let mut broken = worker_with("something else", Duration::from_secs(30));
+        assert_eq!(
+            broken.load(&mut || Ok(())).unwrap_err().code,
+            ErrorCode::LoadFailed
+        );
+        assert_eq!(broken.process_id(), None);
+        let mut slow = worker_with("slow-model", Duration::from_secs(30));
+        let began = Instant::now();
+        let mut check = stops_after(Duration::from_millis(100));
+        assert_eq!(
+            slow.load(&mut check).unwrap_err().code,
+            ErrorCode::Cancelled
+        );
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(slow.process_id(), None);
+        assert!(!slow.keep_loaded());
+    }
+
+    fn a_helper_asked_to_stay_loaded_outlives_its_idle_limit() {
+        let mut worker = worker_with("model", Duration::from_millis(400));
+        worker.load(&mut || Ok(())).unwrap();
+        let loaded = worker.process_id().expect("a loaded helper");
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(100));
+            assert!(worker.keep_loaded());
+        }
+        assert_eq!(answered(&mut worker), loaded);
+        // Left alone it retires, says so when asked, and can be loaded anew.
+        thread::sleep(Duration::from_millis(900));
+        assert!(!worker.keep_loaded());
+        assert_eq!(worker.process_id(), None);
+        assert!(!alive(loaded));
+        worker.load(&mut || Ok(())).unwrap();
+        assert_ne!(answered(&mut worker), loaded);
+    }
+
     fn the_helper_gets_no_environment_core_dumps_or_paths() {
         let mut worker = worker();
         let (result, text) = ask(&mut worker, "probe");
@@ -878,6 +931,18 @@ mod linux {
                 a_helper_lost_with_its_starting_thread_is_replaced,
             ),
             ("unloading_ends_the_helper", unloading_ends_the_helper),
+            (
+                "loading_ahead_starts_the_helper_the_next_job_uses",
+                loading_ahead_starts_the_helper_the_next_job_uses,
+            ),
+            (
+                "a_load_that_fails_or_is_stopped_leaves_no_helper",
+                a_load_that_fails_or_is_stopped_leaves_no_helper,
+            ),
+            (
+                "a_helper_asked_to_stay_loaded_outlives_its_idle_limit",
+                a_helper_asked_to_stay_loaded_outlives_its_idle_limit,
+            ),
             (
                 "the_helper_gets_no_environment_core_dumps_or_paths",
                 the_helper_gets_no_environment_core_dumps_or_paths,
