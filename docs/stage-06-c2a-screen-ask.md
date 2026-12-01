@@ -7,6 +7,11 @@ part of this stage, so nothing in the app starts a vision job yet. Engine and
 helper facts not listed here are as in
 [06-C1](stage-06-c1-screen-vision.md).
 
+**Since [06-C2a2](stage-06-c2a2-two-phase.md)** the text is read while the
+picture is encoded, in two phases, the budget is 1200 tokens and a text that
+fits is sent whole. The pipeline, selection, latency and limits below describe
+06-C2a.
+
 ## Pipeline
 
 `Engine::answer_screen_question` takes the session, the user gesture, the
