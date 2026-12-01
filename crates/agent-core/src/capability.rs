@@ -54,6 +54,9 @@ pub const TRANSCRIBE: CapabilityId = CapabilityId::new("core.transcribe/1");
 pub const TRANSLATE: CapabilityId = CapabilityId::new("core.translate/1");
 /// A local model's answer to one question about one screen frame.
 pub const SCREEN_VISION: CapabilityId = CapabilityId::new("core.screen-vision/1");
+/// A conversation with a server the person chose, which receives raw
+/// microphone audio. The only way audio leaves the device.
+pub const CLOUD_VOICE: CapabilityId = CapabilityId::new("core.cloud-voice/1");
 
 #[derive(Debug, Clone)]
 pub struct CapabilityRegistry(BTreeSet<CapabilityId>);

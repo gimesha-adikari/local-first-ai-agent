@@ -26,14 +26,14 @@ use tokio::{
 };
 
 use super::{
-    BoundaryConfig, Failed, Failure, Host, Limits, Outbound, Resolver, ResponseAuthorization,
-    Scheme, Streaming,
+    BoundaryConfig, Destination, Failed, Failure, Host, Limits, Outbound, Resolver,
+    ResponseAuthorization, Scheme, Streaming,
     http::{self, Decoder, Framing},
     snapshot,
 };
 use crate::{
     credentials::{CredentialError, CredentialSource},
-    policy::{Denial, GrantId, Policy},
+    policy::{Denial, GrantId, Operation, Policy},
 };
 
 pub(super) struct Config {
@@ -70,6 +70,10 @@ impl Config {
 
     pub fn connections(&self) -> u64 {
         self.connections.load(Ordering::Acquire)
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 }
 
@@ -254,10 +258,24 @@ impl Drop for Worker {
 type Head = (u16, Option<String>, Option<http::Head>);
 
 /// Record socket progress immediately, including when the outer timeout drops a pending write.
-struct Counted {
+pub(super) struct Counted {
     inner: TcpStream,
     uploading: Arc<AtomicBool>,
     record: Arc<Mutex<EgressRecord>>,
+}
+
+impl Counted {
+    pub fn new(
+        inner: TcpStream,
+        uploading: Arc<AtomicBool>,
+        record: Arc<Mutex<EgressRecord>>,
+    ) -> Self {
+        Self {
+            inner,
+            uploading,
+            record,
+        }
+    }
 }
 
 impl AsyncRead for Counted {
@@ -296,11 +314,11 @@ impl AsyncWrite for Counted {
     }
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Wait for `operation`, rechecking `check` every tick.
-async fn guarded<T>(
+pub(super) async fn guarded<T>(
     limits: &Limits,
     deadline: Option<Instant>,
     check: impl Fn() -> Result<(), Failure>,
@@ -323,21 +341,26 @@ async fn guarded<T>(
     }
 }
 
-fn after(duration: std::time::Duration) -> Option<Instant> {
+pub(super) fn after(duration: std::time::Duration) -> Option<Instant> {
     Instant::now().checked_add(duration)
 }
 
-async fn resolve(job: &Job) -> Result<Vec<IpAddr>, Failure> {
-    let limits = &job.limits();
-    let endpoint = job.request.destination().endpoint();
-    let scope = job.request.destination().scope();
+/// Resolve the destination's host and refuse any answer outside its scope.
+pub(super) async fn resolve(
+    config: &Config,
+    limits: &Limits,
+    destination: &Destination,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Vec<IpAddr>, Failure> {
+    let endpoint = destination.endpoint();
+    let scope = destination.scope();
     let addresses = match endpoint.host() {
         Host::Ip(ip) => vec![*ip],
         Host::Domain(name) => guarded(
             limits,
             after(limits.resolve),
-            || job.admitted(),
-            job.config.resolver.resolve(name, endpoint.port()),
+            &check,
+            config.resolver.resolve(name, endpoint.port()),
         )
         .await?
         .map_err(|_| Failure::Resolve)?,
@@ -359,16 +382,22 @@ async fn resolve(job: &Job) -> Result<Vec<IpAddr>, Failure> {
     Ok(unique)
 }
 
-async fn connect(job: &Job, addresses: &[IpAddr]) -> Result<TcpStream, Failure> {
-    let limits = &job.limits();
-    let port = job.request.destination().endpoint().port();
+/// Connect to one of the validated addresses.
+pub(super) async fn connect(
+    config: &Config,
+    limits: &Limits,
+    destination: &Destination,
+    addresses: &[IpAddr],
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<TcpStream, Failure> {
+    let port = destination.endpoint().port();
     for address in addresses {
-        job.admitted()?;
-        job.config.connections.fetch_add(1, Ordering::AcqRel);
+        check()?;
+        config.connections.fetch_add(1, Ordering::AcqRel);
         let attempt = guarded(
             limits,
             after(limits.connect),
-            || job.admitted(),
+            &check,
             TcpStream::connect(SocketAddr::new(*address, port)),
         )
         .await;
@@ -376,7 +405,7 @@ async fn connect(job: &Job, addresses: &[IpAddr]) -> Result<TcpStream, Failure> 
             Ok(Ok(stream)) => {
                 // The connected peer must be the validated address.
                 let peer = stream.peer_addr().map_err(|_| Failure::Connect)?;
-                if peer.ip() != *address || !job.request.destination().scope().permits(peer.ip()) {
+                if peer.ip() != *address || !destination.scope().permits(peer.ip()) {
                     return Err(Failure::Address);
                 }
                 let _ = stream.set_nodelay(true);
@@ -387,6 +416,30 @@ async fn connect(job: &Job, addresses: &[IpAddr]) -> Result<TcpStream, Failure> 
         }
     }
     Err(Failure::Connect)
+}
+
+/// A full TLS handshake that verifies the destination's own host name.
+pub(super) async fn tls(
+    config: &Config,
+    limits: &Limits,
+    host: &Host,
+    stream: Counted,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Box<dyn Io>, Failure> {
+    let name = match host {
+        Host::Domain(name) => ServerName::try_from(name.clone()).map_err(|_| Failure::Tls)?,
+        Host::Ip(ip) => ServerName::IpAddress((*ip).into()),
+    };
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(&config.tls));
+    let tls = guarded(
+        limits,
+        after(limits.handshake),
+        check,
+        connector.connect(name, stream),
+    )
+    .await?
+    .map_err(|_| Failure::Tls)?;
+    Ok(Box::new(tls))
 }
 
 async fn run(
@@ -434,34 +487,21 @@ async fn run(
         None => None,
     };
 
-    let addresses = resolve(job).await?;
+    let addresses = resolve(&job.config, &limits, destination, || job.admitted()).await?;
     job.admitted()?;
-    let tcp = connect(job, &addresses).await?;
+    let tcp = connect(&job.config, &limits, destination, &addresses, || {
+        job.admitted()
+    })
+    .await?;
     let uploading = Arc::new(AtomicBool::new(false));
-    let counted = Counted {
-        inner: tcp,
-        uploading: Arc::clone(&uploading),
-        record: Arc::clone(&job.record),
-    };
+    let counted = Counted::new(tcp, Arc::clone(&uploading), Arc::clone(&job.record));
     let mut stream: Box<dyn Io> = match endpoint.scheme() {
         Scheme::Http => Box::new(counted),
         Scheme::Https => {
-            let name = match endpoint.host() {
-                Host::Domain(name) => {
-                    ServerName::try_from(name.clone()).map_err(|_| Failure::Tls)?
-                }
-                Host::Ip(ip) => ServerName::IpAddress((*ip).into()),
-            };
-            let connector = tokio_rustls::TlsConnector::from(Arc::clone(&job.config.tls));
-            let tls = guarded(
-                &limits,
-                after(limits.handshake),
-                || job.admitted(),
-                connector.connect(name, counted),
-            )
+            tls(&job.config, &limits, endpoint.host(), counted, || {
+                job.admitted()
+            })
             .await?
-            .map_err(|_| Failure::Tls)?;
-            Box::new(tls)
         }
     };
 
@@ -615,25 +655,44 @@ async fn run(
     }
 }
 
-/// A ready socket may wake before the next liveness tick. Order each
-/// non-blocking write/flush poll against the same lock used by grant revocation.
 async fn guarded_write(
     job: &Job,
     write: impl std::future::Future<Output = io::Result<()>>,
 ) -> Result<(), Failure> {
-    let limits = &job.limits();
+    ordered_write(
+        &job.limits(),
+        &job.policy,
+        job.request.operation(),
+        job.process,
+        job.share,
+        write,
+    )
+    .await
+}
+
+/// A ready socket may wake before the next liveness tick. Order each
+/// non-blocking write/flush poll against the same lock used by grant revocation.
+pub(super) async fn ordered_write(
+    limits: &Limits,
+    policy: &Policy,
+    operation: &Operation,
+    process: GrantId,
+    share: GrantId,
+    write: impl std::future::Future<Output = io::Result<()>>,
+) -> Result<(), Failure> {
     let mut write = std::pin::pin!(write);
     let poll = std::future::poll_fn(|cx| {
-        match job
-            .policy
-            .with_live_grants(job.request.operation(), job.process, job.share, || {
-                write.as_mut().poll(cx)
-            }) {
+        match policy.with_live_grants(operation, process, share, || write.as_mut().poll(cx)) {
             Ok(poll) => poll.map(|result| result.map_err(|_| Failure::Io)),
             Err(denial) => Poll::Ready(Err(denied(denial))),
         }
     });
-    guarded(limits, after(limits.idle), || job.live(), poll).await?
+    let live = || {
+        policy
+            .accept_response(operation, process, share)
+            .map_err(denied)
+    };
+    guarded(limits, after(limits.idle), live, poll).await?
 }
 
 async fn read_some(

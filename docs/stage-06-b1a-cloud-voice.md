@@ -65,7 +65,10 @@ tree and still needed a wrapper to order every write against revocation. The onl
 manifest additions are `ring` and `base64`, both already in the lockfile.
 
 The sharing grant is consumed before the upgrade request's first byte. Every
-later frame is written under the same lock as revocation.
+later data, ping and pong frame is written under the same lock as revocation.
+The closing frame carries only the normal status code. It is tried once, without
+waiting, when a session ends normally, after the grants have ended; a revoked
+session is dropped without it.
 
 | Bound | Value |
 | --- | --- |

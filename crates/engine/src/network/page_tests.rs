@@ -450,6 +450,7 @@ fn the_policy_refuses_any_widened_page_operation() {
         page: Some(Binding {
             target_sha256: sha256(path.as_bytes()),
         }),
+        socket: None,
     };
     let operation = |capability, purpose, labels: Labels, destination: Destination, request| {
         Operation::new(

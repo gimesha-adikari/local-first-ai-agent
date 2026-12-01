@@ -8,11 +8,13 @@
 mod address;
 pub(crate) mod artifact;
 pub mod endpoint;
+mod frame;
 mod http;
 /// Stage 04-C2 feasibility probe. Never compiled into the application.
 #[cfg(test)]
 mod managed_probe;
 pub(crate) mod page;
+pub(crate) mod socket;
 mod transport;
 
 use std::{
@@ -189,9 +191,28 @@ pub struct RequestBinding {
     body_len: usize,
     artifact: Option<artifact::Binding>,
     page: Option<page::Binding>,
+    /// Digest of a WebSocket's path and query.
+    socket: Option<[u8; 32]>,
 }
 
 impl RequestBinding {
+    /// A WebSocket upgrade: a bodiless GET of `target`, then a stream.
+    fn socket(target: &str) -> Self {
+        Self {
+            method: Method::Get,
+            route: Route::new("/"),
+            body_sha256: sha256(&[]),
+            body_len: 0,
+            artifact: None,
+            page: None,
+            socket: Some(sha256(target.as_bytes())),
+        }
+    }
+
+    pub(crate) fn has_socket_binding(&self) -> bool {
+        self.socket.is_some()
+    }
+
     pub(crate) fn has_artifact_binding(&self) -> bool {
         self.artifact.is_some()
     }
@@ -255,6 +276,7 @@ impl Outbound {
             body_len: body.len(),
             artifact: None,
             page: None,
+            socket: None,
         };
         Self {
             operation: Arc::new(Operation::new(
@@ -699,6 +721,10 @@ fn snapshot(record: &Mutex<EgressRecord>) -> EgressRecord {
 #[cfg(test)]
 #[path = "policy_tests.rs"]
 mod policy_tests;
+
+#[cfg(test)]
+#[path = "socket_tests.rs"]
+mod socket_tests;
 
 #[cfg(test)]
 #[path = "transport_tests.rs"]

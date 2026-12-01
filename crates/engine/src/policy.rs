@@ -12,9 +12,10 @@ use std::{
 
 use agent_core::{
     capability::{
-        AGENT_DECISION, AUDIO_CAPTURE, CAMERA_SNAPSHOT, CapabilityId, CapabilityRegistry, DISCOVER,
-        DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, LIVE_SCREEN_OBSERVE, Locality, RETRIEVE,
-        Retention, SCREEN_VISION, SYNTHESIZE, TRANSCRIBE, TRANSLATE, WEB_PAGE, WEB_SEARCH,
+        AGENT_DECISION, AUDIO_CAPTURE, CAMERA_SNAPSHOT, CLOUD_VOICE, CapabilityId,
+        CapabilityRegistry, DISCOVER, DOWNLOAD_MODEL, EMBED, GENERATE, IMPORT, LIVE_SCREEN_OBSERVE,
+        Locality, RETRIEVE, Retention, SCREEN_VISION, SYNTHESIZE, TRANSCRIBE, TRANSLATE, WEB_PAGE,
+        WEB_SEARCH,
     },
     classification::{
         AGENT_CONTEXT, ATTACHMENT, ATTACHMENT_IMAGE, ATTACHMENT_TEXT, AUDIO_MIC, AUDIO_OTHERS,
@@ -207,6 +208,7 @@ pub struct Policy {
 }
 
 pub(crate) const VISUAL_SEARCH_PURPOSE: &str = "visual-search";
+pub(crate) const CLOUD_VOICE_PURPOSE: &str = "cloud-voice";
 
 /// Classes a reviewed visual-assisted search query may carry besides the
 /// user's input (Stage 04-E): text recognized from, or written by a model
@@ -245,6 +247,7 @@ impl Default for Policy {
                 TRANSCRIBE,
                 TRANSLATE,
                 SCREEN_VISION,
+                CLOUD_VOICE,
             ]),
             DataClasses::default(),
             crate::network::artifact::destinations(),
@@ -401,6 +404,35 @@ impl Policy {
                 .destination
                 .as_ref()
                 .is_some_and(|target| target.id().starts_with("web/"))
+        {
+            return Err(Denial::Scope);
+        }
+        // The one operation that may carry audio off the device, and the
+        // only use of a socket. Nothing else may be sent with it.
+        let socket_binding = operation
+            .request
+            .as_ref()
+            .is_some_and(RequestBinding::has_socket_binding);
+        if operation.capability == CLOUD_VOICE {
+            if !socket_binding
+                || operation.purpose != CLOUD_VOICE_PURPOSE
+                || operation.labels != agent_core::audio::microphone_labels()
+                || !matches!(
+                    operation.retention,
+                    Retention::None | Retention::ProviderDeclared
+                )
+                || !operation
+                    .destination
+                    .as_ref()
+                    .is_some_and(cloud_voice_target)
+            {
+                return Err(Denial::Scope);
+            }
+        } else if socket_binding
+            || operation
+                .destination
+                .as_ref()
+                .is_some_and(|target| target.id().starts_with("live/"))
         {
             return Err(Denial::Scope);
         }
@@ -690,19 +722,22 @@ impl Policy {
     }
 
     fn check_share(&self, operation: &Operation) -> Result<(), Denial> {
+        // Audio and what is derived from it stay on the device, except the
+        // raw microphone of a cloud voice session, which `check` has bound.
+        let audio = [
+            AUDIO_MIC,
+            AUDIO_OTHERS,
+            TRANSCRIPT,
+            TRANSCRIPT_OTHERS,
+            agent_core::classification::SYNTHESIZED_AUDIO,
+        ]
+        .iter()
+        .any(|class| operation.labels.contains(*class));
         if matches!(
             operation.retention,
             Retention::Unknown | Retention::SavedLocally
         ) || operation.destination.is_none()
-            || [
-                AUDIO_MIC,
-                AUDIO_OTHERS,
-                TRANSCRIPT,
-                TRANSCRIPT_OTHERS,
-                agent_core::classification::SYNTHESIZED_AUDIO,
-            ]
-            .iter()
-            .any(|class| operation.labels.contains(*class))
+            || (audio && operation.capability != CLOUD_VOICE)
             || operation
                 .labels
                 .ids()
@@ -783,6 +818,21 @@ impl Policy {
         check_liveness(grant, now)?;
         Ok(handoff())
     }
+}
+
+/// The person's registered voice server: TLS, a bound credential and a public
+/// address. Tests use a loopback server instead.
+fn cloud_voice_target(target: &Destination) -> bool {
+    target.id() == crate::network::socket::CLOUD_VOICE_DESTINATION
+        && target.credential().is_some()
+        && target.endpoint().scheme() == crate::network::Scheme::Https
+        && match target.locality() {
+            Locality::ThirdParty => public_scope(target.scope()),
+            Locality::SelfHosted => {
+                cfg!(test) && *target.scope() == crate::network::NetworkScope::Loopback
+            }
+            Locality::OnDevice | Locality::PairedDevice => false,
+        }
 }
 
 /// Public pages connect only to globally routable addresses. Transport tests

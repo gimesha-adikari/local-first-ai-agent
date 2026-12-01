@@ -288,6 +288,7 @@ impl NetworkBoundary {
                     target_sha256: target.sha256(),
                 }),
                 page: None,
+                socket: None,
             };
             let outbound = Outbound {
                 operation: Operation::new(
