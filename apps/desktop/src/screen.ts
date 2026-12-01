@@ -27,7 +27,12 @@ export type ScreenLiveStatus = {
 };
 
 export type ScreenReply = {
-  receipt: { outcome: string; refusal: string | null; frame: "settled" | "changing" | null };
+  receipt: {
+    outcome: string;
+    refusal: string | null;
+    cancelReason?: "voice_started" | null;
+    frame: "settled" | "changing" | null;
+  };
   answer: { text: string; cut: boolean; imageOnly: boolean } | null;
   error: { code: string; message: string } | null;
 };
@@ -147,7 +152,8 @@ export function settleTurn(turns: ScreenTurn[], key: number, { receipt, answer, 
     ? { state: "answered", text: answer.text, cut: answer.cut, imageOnly: answer.imageOnly, changing }
     : {
       state: "failed", changing,
-      note: receipt.outcome === "cancelled" ? "Stopped. The answer is incomplete." : message,
+      // The host says why when it wasn't the person who stopped it.
+      note: receipt.outcome === "cancelled" && !receipt.cancelReason ? "Stopped. The answer is incomplete." : message,
     });
   return { turns: next, refusal: null };
 }

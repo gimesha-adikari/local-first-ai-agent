@@ -29,6 +29,8 @@ use crate::{
     tests::harness,
 };
 
+mod voice;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 /// What the stand-in model did, seen from the test.
@@ -1335,6 +1337,7 @@ fn an_answered_question_has_a_receipt_of_what_happened() {
     assert_eq!(
         fields,
         [
+            "cancelReason",
             "error",
             "frame",
             "id",

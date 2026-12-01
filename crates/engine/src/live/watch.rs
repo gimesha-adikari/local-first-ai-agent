@@ -38,10 +38,10 @@ mod receipt;
 pub(crate) use receipt::Ledger;
 #[cfg(test)]
 use receipt::MAX_RECEIPTS;
-pub use receipt::{AskOutcome, AskPhases, FrameState, OcrStatus, ScreenAskReceipt};
+pub use receipt::{AskOutcome, AskPhases, CancelReason, FrameState, OcrStatus, ScreenAskReceipt};
 
 use super::{
-    LiveControl, LiveSession, UserGesture,
+    LiveControl, LiveSession, UserGesture, Yield,
     vision::{AskTrace, MAX_SCREEN_QUESTION_BYTES, ScreenAnswer},
 };
 use crate::Engine;
@@ -339,6 +339,7 @@ struct Job {
     frame: VisionFrame,
     changing: bool,
     cancellation: Cancellation,
+    turn: Arc<Yield>,
     reply: Sender<Answering>,
 }
 
@@ -605,17 +606,61 @@ impl Engine {
         } else {
             FrameState::Changing
         });
+        // From here on the question gives way to a voice turn that starts.
+        let Some(turn) = self.live_slots.yield_to_voice(cancellation.clone()) else {
+            return Err(voice_active());
+        };
         let (reply, replies) = mpsc::channel();
-        watch
-            .jobs
-            .send(Job {
-                question,
-                frame,
-                changing: !still,
-                cancellation: cancellation.clone(),
-                reply,
-            })
-            .map_err(|_| ended())?;
+        let job = Job {
+            question,
+            frame,
+            changing: !still,
+            cancellation: cancellation.clone(),
+            turn: Arc::clone(&turn),
+            reply,
+        };
+        let answered = watch.put(job, &replies, &check, receipt, on_text);
+        match answered {
+            Err(_) if turn.to_voice() => {
+                receipt.cancel_reason = Some(CancelReason::VoiceStarted);
+                Err(InferenceError::new(
+                    ErrorCode::Cancelled,
+                    "Stopped because a voice turn started. Ask again when it ends.",
+                )
+                .into())
+            }
+            answered => answered,
+        }
+    }
+
+    fn free_to_look(&self) -> std::result::Result<(), Unanswered> {
+        if self.voice_turn_active() {
+            return Err(voice_active());
+        }
+        Ok(())
+    }
+}
+
+fn voice_active() -> Unanswered {
+    refused(
+        AskRefusal::VoiceActive,
+        "A voice reply is in progress. Ask about your screen after it ends.",
+    )
+}
+
+impl ScreenWatch {
+    /// Give a question to the model's thread and pass on what comes back.
+    fn put(
+        &self,
+        job: Job,
+        replies: &Receiver<Answering>,
+        check: &dyn Fn() -> Result<()>,
+        receipt: &mut ScreenAskReceipt,
+        on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
+    ) -> std::result::Result<ScreenAnswer, Unanswered> {
+        let pace = self.shared.pace;
+        let cancellation = job.cancellation.clone();
+        self.jobs.send(job).map_err(|_| ended())?;
         let mut started = false;
         // The host could not take a piece of the answer.
         let mut undelivered = None;
@@ -653,16 +698,6 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => return Err(ended().into()),
             }
         }
-    }
-
-    fn free_to_look(&self) -> std::result::Result<(), Unanswered> {
-        if self.voice_turn_active() {
-            return Err(refused(
-                AskRefusal::VoiceActive,
-                "A voice reply is in progress. Ask about your screen after it ends.",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -795,6 +830,7 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
         frame,
         changing,
         cancellation,
+        turn,
         reply,
     } = job;
     // A caller that has gone hears nothing, which ends nothing here.
@@ -810,6 +846,7 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
                 &watch.control,
                 Invocation::new(input, cancellation),
                 changing,
+                Some(turn),
                 &mut trace,
                 reader.as_mut(),
                 runtime.as_mut(),

@@ -227,7 +227,8 @@ impl Engine {
                 "The microphone lease ended.",
             ));
         }
-        let operation = self.reserve()?;
+        // A question about the screen gives way: voice has priority.
+        let operation = self.live_slots.gate_for_voice(|| self.reserve())?;
         let voice = self
             .live_slots
             .claim(ResourceSlot::VoiceInference)

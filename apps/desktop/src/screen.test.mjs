@@ -132,6 +132,17 @@ test("a refusal leaves no turn and is reported", () => {
   assert.equal(settled.refusal, "A voice reply is in progress.");
 });
 
+test("a question stopped by a voice turn says so and to ask again", () => {
+  const message = "Stopped because a voice turn started. Ask again when it ends.";
+  const stopped = settleTurn(appendPiece([ask()], 1, "Part"), 1, {
+    receipt: receipt({ outcome: "cancelled", cancelReason: "voice_started" }),
+    answer: null, error: { code: "cancelled", message },
+  });
+  assert.equal(stopped.turns[0].note, message);
+  assert.equal(stopped.turns[0].state, "failed");
+  assert.equal(stopped.refusal, null);
+});
+
 test("failures and stops stay visible without a screen marker", () => {
   const failed = settleTurn([ask()], 1, {
     receipt: receipt({ outcome: "timed_out" }), answer: null, error: { code: "timed_out", message: "No picture arrived." },

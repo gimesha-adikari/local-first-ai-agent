@@ -36,6 +36,14 @@ pub enum AskOutcome {
     TimedOut,
 }
 
+/// Why a question that had been taken up was stopped, where the user did not
+/// stop it and watching did not end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    VoiceStarted,
+}
+
 /// Whether the screen held still for the picture that was asked about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +95,7 @@ pub struct ScreenAskReceipt {
     pub outcome: AskOutcome,
     pub error: Option<ErrorCode>,
     pub refusal: Option<AskRefusal>,
+    pub cancel_reason: Option<CancelReason>,
     pub frame: Option<FrameState>,
     pub ocr: OcrStatus,
     pub ocr_error: Option<ErrorCode>,
@@ -108,6 +117,7 @@ impl ScreenAskReceipt {
             outcome: AskOutcome::Failed,
             error: None,
             refusal: None,
+            cancel_reason: None,
             frame: None,
             ocr: OcrStatus::NotUsed,
             ocr_error: None,

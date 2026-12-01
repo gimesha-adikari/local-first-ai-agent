@@ -8,7 +8,10 @@
 //! vision-inference slot until it returns, even if the session closes first.
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Instant,
 };
@@ -29,7 +32,7 @@ use zeroize::Zeroizing;
 
 pub use super::screen_text::SelectionMode;
 use super::{
-    LiveControl, LiveSession, UserGesture,
+    LiveControl, LiveSession, UserGesture, Yield,
     screen_text::{screen_lines, screen_prompt, select},
 };
 use crate::{
@@ -162,6 +165,7 @@ impl Engine {
             &session.control(),
             request,
             false,
+            None,
             &mut AskTrace::default(),
             reader,
             runtime,
@@ -171,13 +175,15 @@ impl Engine {
 
     /// [`Engine::answer_screen_question`] for a caller that has taken the
     /// user's gesture. `changing` says the screen had not held still when the
-    /// frame was taken.
+    /// frame was taken. `turn` is the question's standing offer to give way to
+    /// voice, made when its frame was taken; without one it is made here.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn screen_question(
         &self,
         control: &LiveControl,
         request: Invocation<ScreenVision>,
         changing: bool,
+        turn: Option<Arc<Yield>>,
         trace: &mut AskTrace,
         reader: &mut dyn ScreenReader,
         runtime: &mut dyn VisionRuntime,
@@ -204,7 +210,17 @@ impl Engine {
         if !control.is_active() {
             return Err(ended());
         }
-        let _operation = self.reserve()?;
+        let turn = match turn {
+            Some(turn) => turn,
+            None => self
+                .live_slots
+                .yield_to_voice(cancellation.clone())
+                .ok_or_else(|| {
+                    InferenceError::new(ErrorCode::Busy, "A voice turn is in progress.")
+                })?,
+        };
+        // A voice turn that starts takes the gate over without waiting.
+        let _operation = self.live_slots.lend_gate(turn, || self.reserve())?;
         // Shared with the session, so it stays held until this job returns.
         let _slot = shared.vision.upgrade().ok_or_else(ended)?;
         let inputs = screen_input_labels(question.labels());
@@ -1329,11 +1345,8 @@ mod tests {
         assert_eq!(runtime.calls(), 0);
         // And while a job runs, nothing else can start.
         let inside = Arc::clone(&engine);
-        let voice = Arc::new(voice);
-        let held = Arc::clone(&voice);
         let mut runtime = Fake::new(move |_, emit| {
             assert!(inside.reserve().is_err());
-            assert!(inside.reserve_voice_turn(&held).is_err());
             emit("alone")
         });
         ask(&engine, &session, &mut runtime).0.unwrap();

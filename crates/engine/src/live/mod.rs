@@ -25,7 +25,7 @@ use agent_core::{
     audio::microphone_labels,
     capability::{AUDIO_CAPTURE, LIVE_SCREEN_OBSERVE},
     classification::{Labels, SCREEN_IMAGE},
-    inference::Cancellation,
+    inference::{Cancellation, ErrorCode, InferenceError},
     live::{
         ChannelBounds, LiveBytes, LiveErrorKind, LiveEvent, LiveInputChunk, LiveNegotiation,
         LivePhase, LiveProvenance, LiveReceipt, LiveRetention, LiveSessionId, LiveSessionKind,
@@ -35,7 +35,7 @@ use agent_core::{
 use tokio::sync::Notify;
 
 use crate::{
-    Engine,
+    Engine, OperationGuard,
     policy::{Denial, Policy, Session},
     visual::Observation,
 };
@@ -105,12 +105,30 @@ pub(crate) struct Slots {
 pub(crate) struct Yield {
     work: Cancellation,
     to_voice: AtomicBool,
+    /// The operation gate, while the work holds it on loan.
+    gate: Mutex<Option<OperationGuard>>,
 }
 
 impl Yield {
     /// Whether voice is what cancelled it.
     pub(crate) fn to_voice(&self) -> bool {
         self.to_voice.load(Ordering::Acquire)
+    }
+
+    fn gate(&self) -> MutexGuard<'_, Option<OperationGuard>> {
+        self.gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The operation gate held by work that gives way to voice. Dropping it frees
+/// the gate, unless a voice turn has taken it over.
+pub(crate) struct LentGate(Arc<Yield>);
+
+impl Drop for LentGate {
+    fn drop(&mut self) {
+        self.0.gate().take();
     }
 }
 
@@ -137,6 +155,7 @@ impl Slots {
         let entry = Arc::new(Yield {
             work,
             to_voice: AtomicBool::new(false),
+            gate: Mutex::new(None),
         });
         yielding.push(Arc::downgrade(&entry));
         Some(entry)
@@ -144,14 +163,53 @@ impl Slots {
 
     /// Cancel what gives way to voice. Only sets flags: voice never waits for
     /// the work to stop.
-    fn give_way(&self) {
-        for entry in self.yielding().iter().filter_map(Weak::upgrade) {
+    fn give_way(yielding: &[Weak<Yield>]) {
+        for entry in yielding.iter().filter_map(Weak::upgrade) {
             // Work already stopped for another reason keeps that reason.
             if !entry.work.is_cancelled() {
                 entry.to_voice.store(true, Ordering::Release);
                 entry.work.cancel();
             }
         }
+    }
+
+    /// Take the operation gate for work that gives way to voice. Refused once
+    /// voice has stopped that work.
+    pub(crate) fn lend_gate(
+        &self,
+        work: Arc<Yield>,
+        reserve: impl FnOnce() -> Result<OperationGuard, InferenceError>,
+    ) -> Result<LentGate, InferenceError> {
+        // Held so that a voice turn cannot start between the two steps.
+        let _yielding = self.yielding();
+        if work.to_voice() {
+            return Err(InferenceError::new(
+                ErrorCode::Cancelled,
+                "A voice turn started.",
+            ));
+        }
+        *work.gate() = Some(reserve()?);
+        Ok(LentGate(work))
+    }
+
+    /// The operation gate for a voice turn that is starting. Work that gives
+    /// way to voice is cancelled, and hands the gate over if it holds it: the
+    /// turn does not wait for that work to return, which may still be winding
+    /// down beside it.
+    pub(crate) fn gate_for_voice(
+        &self,
+        reserve: impl FnOnce() -> Result<OperationGuard, InferenceError>,
+    ) -> Result<OperationGuard, InferenceError> {
+        let yielding = self.yielding();
+        let gate = reserve().or_else(|busy| {
+            yielding
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find_map(|work| work.gate().take())
+                .ok_or(busy)
+        })?;
+        Self::give_way(&yielding);
+        Ok(gate)
     }
 
     fn claim(&self, slot: ResourceSlot) -> Result<Claim, LiveOpenError> {
@@ -163,7 +221,7 @@ impl Slots {
             .map_err(|_| LiveOpenError::Busy)?;
         let claim = Claim(Arc::clone(held));
         if matches!(slot, ResourceSlot::VoiceInference) {
-            self.give_way();
+            Self::give_way(&self.yielding());
         }
         Ok(claim)
     }

@@ -56,6 +56,25 @@ The engine refuses a question that is not typed, is invalid, has no live watch,
 arrives during a voice turn, arrives while another is being answered or while
 something else holds the engine, or whose model failed. Nothing is queued.
 
+### Voice has priority
+
+A voice turn that starts while a question is being answered stops it. This holds
+from the moment the picture is taken: while the question waits for the model's
+thread, takes the picture in, waits for or counts the screen's text, evaluates
+it or answers. The receipt says `cancelled` with `voice_started`, and the window
+says "Stopped because a voice turn started. Ask again when it ends." A turn that
+starts earlier, while the question waits for the model or a still screen,
+refuses it as before; one that starts during the settle wait is noticed when
+that wait ends, at most 1.5 s later.
+
+The turn does not wait. The question holds the operation gate on loan, and the
+starting turn takes it over. The helper and the text recogniser are then stopped
+as for any cancellation: the helper is kept if it confirms and ended after
+500 ms if it cannot, as while taking the picture in. So the job may run beside
+the voice turn while it winds down, which is an exception to the 06-C1 rule that
+a screen job never runs beside another operation. This was not measured with the
+real model and a real voice turn.
+
 The composer also blocks the send, and says why, when watching was lost, when
 Search, attachments or documents are selected, or during a voice conversation.
 It never sends such a question as ordinary Chat. A send blocked in the window
@@ -187,8 +206,8 @@ window's WebView were not loaded, so this is not the figure for a voice session.
 - The window components have no tests; their pure helpers do.
 - Preloading does not take the engine's operation gate, so it can compete with
   Chat and other work. It gives way only to voice turns.
-- A voice turn that starts after a question reached the model is not covered by
-  a test.
+- Voice priority covers voice turns. Dictation and read-aloud still find the
+  operation gate held while a screen question is answered.
 - A compositor offering only DMA-BUF frames would deliver none, and questions
   would time out.
 - `tauri.deb.conf.json` lists no helper binaries, so a Debian package would not
