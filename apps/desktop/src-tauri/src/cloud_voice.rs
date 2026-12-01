@@ -53,8 +53,8 @@ pub(crate) struct Microphone {
     pub(crate) serial: u64,
 }
 
-/// Open the granted session under the sleep guard local voice uses. It must be
-/// called inside the async runtime.
+/// Open the granted session under the sleep guard local voice uses. The session
+/// runs on a thread of its own.
 pub(crate) fn open(engine: &Engine, grant: CloudVoiceGrant) -> Result<CloudVoiceSession> {
     let suspend = SuspendGuard::new().ok_or_else(|| {
         InferenceError::new(

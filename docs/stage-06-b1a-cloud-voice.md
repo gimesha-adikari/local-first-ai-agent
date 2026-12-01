@@ -142,3 +142,94 @@ state (unsent, sent, unknown), message and byte counts in each direction, audio
 milliseconds sent, received and not played, turns, interruptions, gaps, ignored
 events, renewals, data labels, grant ids, local retention and declared provider
 retention. No audio, text or key material.
+
+A renewal or an interruption changes only the running session. A receipt says
+`not_opened` when a granted open was refused before a session existed, for
+example because another cloud session holds the one slot.
+
+"Received and not played" counts reply audio the engine dropped and audio the
+host reported as discarded. Audio the host had taken but not yet played when
+the whole session ended is not counted, because the receipt is already made.
+
+## Wire events
+
+The mapping uses `session.created`, `session.update`,
+`input_audio_buffer.append`, `.clear` and `.committed`, `response.cancel`, the
+response start, audio delta, text delta and done events, and `error`. It sends
+no `input_audio_buffer.commit`, `conversation.item.create`, `response.create`
+or truncation event: the design relies on the server detecting the end of a turn
+and starting the reply. Whether a real server behaves that way, and every event
+name and field, is unverified. A change belongs in `wire.rs`; a change of turn
+protocol also touches the session state.
+
+## Desktop audio bridge
+
+`cloud_voice.rs` reuses the 06-B2 PipeWire capture and playback. Nothing calls
+it yet; it registers no command and is granted to no window.
+
+- `open(engine, grant)` takes the sleep guard local voice uses and opens the
+  session, which runs on its own thread.
+- `run(session, microphone, capture, indicator, observe)` blocks until the
+  session ends, so it belongs on a blocking thread, not in an async task.
+  `capture` is the shared microphone guard, so local and cloud voice cannot
+  capture at once.
+- The cloud indicator has 2 s to appear and must then stay. Losing it revokes.
+- The microphone opens only once the session listens, so a failed connection
+  never touches it. While the session is not listening, samples are not read.
+- At most about 1 s of reply audio is taken ahead of the speaker. The bridge
+  stops playback on its next poll (every 5 ms) after an interruption, a newer
+  reply or the end.
+- A lost microphone ends the session as in local voice; a failed speaker ends it
+  as an error. `run` returns that local failure; the receipt records only that
+  it was an error.
+
+## What 06-B1b builds on
+
+All in `engine::live::cloud` unless noted.
+
+| Need | API |
+| --- | --- |
+| Settings | `CloudVoiceSettings { url, model, retention, mode, cap_seconds }` (camelCase); errors `CloudVoiceSettingsError::message()` |
+| Limits to show | `DEFAULT_CAP`, `MAX_CAP`, `MAX_SESSION`, `DATA_SENT` |
+| Key entry | `Engine::cloud_voice_key_status(url)`, `store_cloud_voice_key(url, Secret)`, `delete_cloud_voice_key(url)`; errors `CloudVoiceKeyError::message()` |
+| Grant dialog | `Engine::propose_cloud_voice(settings)`, `CloudVoiceProposal::disclosure()`, `approve(UserGesture)` |
+| Open | desktop `cloud_voice::open`, or `Engine::open_cloud_voice(grant, host_is_awake)` |
+| Run audio | desktop `cloud_voice::run` |
+| Indicator and status | `CloudVoiceSession::status()` gives `CloudVoiceStatus { id, processing: "cloud", phase, sending, remaining_ms }` |
+| Controls | `interrupt()`, `renew(gesture, lifetime)` (connected sessions only), `stop()`, `control()` (revoke and other stops) |
+| Events for the UI | the `observe` callback gets `Connected`, `Text`, `Interrupted` and `Closed(receipt)` |
+| Errors and history | `CloudVoiceError::message()`, `Engine::cloud_voice_receipts()` |
+
+06-B1b still has to build the settings and key screens, the grant dialog, the
+cloud indicator window behaviour (focus, visibility and cover checks that revoke,
+as local voice has), narrow Tauri commands with their window permissions, and
+the exclusion of other microphone and screen features while a session runs.
+
+## Verification
+
+Run on Linux, release profile, offline, with synthetic audio and a mock server.
+
+| Check | Result |
+| --- | --- |
+| `engine` tests | library 335 passed, 15 ignored; release test 3; translation contract 1; doctests 3 |
+| `agent-core` tests | 99 passed |
+| Desktop crate tests | 88 passed, 39 ignored |
+| Clippy, warnings denied, all targets, those three crates | clean |
+| `cargo fmt --check` | clean |
+
+`tests/cloud_voice_release.rs` failed when the test-only guard on loopback
+servers was removed, and passed with it restored.
+
+Not verified:
+
+- Any real provider, account or key, and so every wire name and field, the turn
+  protocol and real latency.
+- The desktop bridge on real PipeWire. Its tests use a fake session, microphone
+  and speaker; the real adapter is compiled and linted only. The speaker's count
+  of unplayed frames is tested without a stream.
+- Real devices, echo behaviour with speakers or headphones, and anything in a
+  window: there is no UI or command yet.
+- A real OS keyring for this key.
+- The 60 minute ceiling over a real session; it is tested as a calculation.
+- Grant revocation during connection setup beyond the socket tests.
+- The ignored tests.
