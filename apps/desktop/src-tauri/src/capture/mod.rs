@@ -2,6 +2,8 @@
 //! frame in memory, immediate session closure, then a frozen-frame selector.
 //! Platform code stays here; the engine only ever receives a confirmed crop.
 pub(crate) mod live;
+#[cfg(test)]
+mod measure;
 mod overlay;
 pub(crate) mod pipewire;
 mod portal;
