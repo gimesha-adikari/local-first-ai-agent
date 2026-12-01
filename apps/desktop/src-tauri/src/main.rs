@@ -9,6 +9,8 @@ mod caption_windows;
 mod captions;
 mod capture;
 mod chat_context;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod cloud_voice;
 mod commands;
 mod credentials;
 mod database_keyring;

@@ -538,7 +538,7 @@ pub(crate) fn window_event_loss(event: &tauri::WindowEvent) -> Option<Revocation
     }
 }
 
-fn capture_end(failure: AudioFailure) -> (TerminalReason, Option<RevocationSource>) {
+pub(crate) fn capture_end(failure: AudioFailure) -> (TerminalReason, Option<RevocationSource>) {
     match failure {
         AudioFailure::Disconnected => (TerminalReason::SourceEnded, None),
         AudioFailure::RouteUnverified => {

@@ -54,6 +54,14 @@ struct Segment {
     offset: usize,
 }
 
+impl State {
+    fn pending_frames(&self) -> u64 {
+        self.segment
+            .as_ref()
+            .map_or(0, |segment| (segment.samples.len() - segment.offset) as u64)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OutputFailure {
     Disconnected,
@@ -276,6 +284,13 @@ impl Playback {
         });
         self.waiting_since = Instant::now();
         Ok(())
+    }
+
+    /// Frames accepted and not yet handed to the graph.
+    pub(crate) fn pending_frames(&self) -> u64 {
+        self.callbacks
+            .lock()
+            .map_or(0, |state| state.pending_frames())
     }
 
     /// Mark the last segment. Polling requests a graph drain once its final
@@ -607,6 +622,17 @@ mod tests {
             .err()
             .expect("stereo refused");
         assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    }
+
+    #[test]
+    fn counts_the_frames_not_yet_handed_to_the_graph() {
+        let mut state = State::default();
+        assert_eq!(state.pending_frames(), 0);
+        state.segment = Some(Segment {
+            samples: Zeroizing::new(vec![0; 5]),
+            offset: 2,
+        });
+        assert_eq!(state.pending_frames(), 3);
     }
 
     #[test]
