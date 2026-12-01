@@ -3,13 +3,13 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { formatBytes } from "./agent";
 import type { ModelSettings } from "./chat";
-import { BookIcon, ChatIcon, CubeIcon, MicIcon, SpeakerIcon, Spinner, ThinkIcon, UploadIcon } from "./icons";
+import { BookIcon, ChatIcon, CubeIcon, MicIcon, MonitorIcon, SpeakerIcon, Spinner, ThinkIcon, UploadIcon } from "./icons";
 import { errorMessage } from "./inference";
 import { SpeechSettings } from "./SpeechPlayback";
 import { Callout, Segmented } from "./ui";
 import type { SpeechPlayback } from "./useSpeechPlayback";
 
-type Purpose = "everyday" | "advanced" | "knowledge" | "speech";
+type Purpose = "everyday" | "advanced" | "knowledge" | "speech" | "vision";
 type Status = "available" | "downloading" | "verifying" | "interrupted" | "failed" | "ready_to_finish"
   | "installed" | "external" | "missing" | "incompatible" | "removal_pending";
 type Artifact = {
@@ -31,6 +31,8 @@ type Artifact = {
   languages: string[];
   languageNote: string | null;
   trainedContext: number;
+  /** A second file the model needs; the two are one catalog item. */
+  companion: Artifact | null;
 };
 type Entry = {
   artifact: Artifact;
@@ -44,6 +46,8 @@ type Entry = {
   loaded: boolean;
   recommended: ModelSettings | null;
   supported: boolean;
+  /** Size of every file of the item together. */
+  bytes: number;
 };
 type Catalog = { entries: Entry[]; availableMemory: number | null; transferActive: boolean };
 type View = "discover" | "installed" | "downloads" | "speech";
@@ -58,6 +62,7 @@ const purposes = {
   advanced: { label: "Advanced intelligence", Icon: ThinkIcon },
   knowledge: { label: "Knowledge understanding", Icon: BookIcon },
   speech: { label: "Voice input", Icon: MicIcon },
+  vision: { label: "Screen vision", Icon: MonitorIcon },
 };
 const labels: Record<Status, string> = {
   available: "Available", downloading: "Downloading", verifying: "Verifying and installing", interrupted: "Interrupted",
@@ -187,14 +192,15 @@ export function ModelManager({
             const synthesis = artifact.capabilities.includes("core.synthesize/1");
             const { label, Icon } = synthesis ? { label: "Speech synthesis", Icon: SpeakerIcon } : purposes[artifact.purpose];
             const detailsId = `artifact-${artifact.key}`;
+            const files = artifact.companion ? [artifact, artifact.companion] : [artifact];
             return (
               <article className="catalog-card" key={artifact.key} aria-labelledby={detailsId}>
                 <div className="catalog-purpose"><Icon size={16} />{label}</div>
                 <div className="catalog-card-main">
                   <h4 id={detailsId}>{artifact.name}</h4>
                   <p>{artifact.description}</p>
-                  <p className="catalog-meta">{formatBytes(artifact.bytes)} · {artifact.license}</p>
-                  {artifact.license === "LFM Open License v1.0" && <p className="hint">Some commercial uses require a separate license.</p>}
+                  <p className="catalog-meta">{formatBytes(entry.bytes)} · {artifact.license}</p>
+                  {artifact.license === "LFM Open License v1.0" && <p className="hint">Organizations with annual revenue of US$10 million or more need a separate license for commercial use.</p>}
                   <p className="hint">{entry.supported ? suitability(entry, catalog.availableMemory) : "This runtime is unavailable in this build."}</p>
                 </div>
                 <details className="catalog-technical">
@@ -208,12 +214,14 @@ export function ModelManager({
                       artifact.capabilities.includes("core.embed/1") && "Semantic search",
                       artifact.capabilities.includes("core.transcribe/1") && "On-device speech recognition",
                       synthesis && "On-device speech synthesis",
+                      artifact.capabilities.includes("core.screen-vision/1") && "Screen questions",
                     ].filter(Boolean).join(", ")}</dd>
                     <dt>Languages</dt><dd>{artifact.languages.map((language) => languages.of(language)).join(", ") || artifact.languageNote || "See model card"}</dd>
                     <dt>Source</dt><dd>{artifact.source} · {synthesis ? "GitHub release and its CDN" : "Downloaded from Hugging Face and its CDN"}</dd>
-                    <dt>File</dt><dd>{artifact.fileName} · {artifact.bytes.toLocaleString()} bytes</dd>
+                    <dt>{files.length > 1 ? "Files" : "File"}</dt><dd>{files.map((file) =>
+                      <div key={file.key}>{file.fileName} · {file.bytes.toLocaleString()} bytes</div>)}</dd>
                     <dt>Revision</dt><dd>{artifact.revision}</dd>
-                    <dt>SHA-256</dt><dd>{artifact.sha256}</dd>
+                    <dt>SHA-256</dt><dd>{files.map((file) => <div key={file.key}>{file.sha256}</div>)}</dd>
                     <dt>License terms</dt><dd>{artifact.licenseUrl}</dd>
                   </dl>
                 </details>
@@ -240,8 +248,8 @@ export function ModelManager({
             <li key={entry.artifact.key} className="catalog-row">
               <div className="catalog-row-title"><strong>{entry.artifact.name}</strong><span>{labels[entry.status]}</span></div>
               {(active(entry) || entry.received > 0) && <>
-                <progress max={entry.artifact.bytes} value={entry.received} aria-label={`Download progress for ${entry.artifact.name}`} />
-                <p className="hint">{formatBytes(entry.received)} of {formatBytes(entry.artifact.bytes)}</p>
+                <progress max={entry.bytes} value={entry.received} aria-label={`Download progress for ${entry.artifact.name}`} />
+                <p className="hint">{formatBytes(entry.received)} of {formatBytes(entry.bytes)}</p>
               </>}
               {entry.error && <p className="hint" role="status">{entry.error}</p>}
               {!active(entry) && entry.partial && entry.status !== "ready_to_finish" && entry.status !== "incompatible"
@@ -278,7 +286,7 @@ export function ModelManager({
           {installedEntries.map((entry) => (
             <li className="catalog-row" key={entry.artifact.key}>
               <div className="catalog-row-title"><strong>{entry.artifact.name}</strong><span>{entry.loaded ? "Loaded" : labels[entry.status]}</span></div>
-              {["knowledge", "speech"].includes(entry.artifact.purpose) && <p className="hint">{entry.artifact.description}</p>}
+              {["knowledge", "speech", "vision"].includes(entry.artifact.purpose) && <p className="hint">{entry.artifact.description}</p>}
               <div className="catalog-row-actions">
                 {entry.artifact.purpose === "knowledge" && installed(entry) && (entry.loaded
                   ? <button type="button" className="secondary-button small" disabled={operationsBusy || networkBusy}
@@ -318,11 +326,12 @@ export function ModelManager({
 }
 
 function suitability(entry: Entry, available: number | null): string {
-  if (available !== null && available <= entry.artifact.bytes) {
+  if (available !== null && available <= entry.bytes) {
     return `Memory is tight. ${formatBytes(available)} is available now and inference also needs space for context and working memory.`;
   }
   if (entry.artifact.capabilities.includes("core.synthesize/1")) return "Runs on demand with 2 CPU threads.";
   if (entry.artifact.purpose === "speech") return "Runs on demand with up to 3 CPU threads.";
+  if (entry.artifact.purpose === "vision") return "Runs in its own process with up to 4 CPU threads.";
   if (!entry.recommended) return "CPU embedding model. Semantic indexing uses additional working memory.";
   return `Estimated starting point on this computer · ${entry.recommended.contextLength.toLocaleString()} tokens of context, ${entry.recommended.threads} CPU threads. Longer context needs more memory.`;
 }

@@ -142,6 +142,26 @@ export function ModelLicense() {
   );
 }
 
+/** The optional screen vision pair's license summary. */
+export function VisionModelLicense() {
+  return (
+    <section className="settings-section" aria-label="Screen vision model license">
+      <h4>Screen vision model license</h4>
+      <p className="hint">
+        LFM2.5-VL-1.6B and its image projector by Liquid AI, Inc. are licensed under the LFM Open License v1.0. They aren't
+        bundled: you can download them in Models. That license covers only the model files, not this app.
+      </p>
+      <p className="hint">
+        <strong>Commercial use is restricted.</strong> It is licensed only while the using organization, with its affiliates, has
+        less than US$10 million in annual revenue. Larger organizations need a separate agreement with Liquid AI. Qualified
+        non-profits are exempt for non-commercial or research use. This summary isn't legal advice; the license published with
+        the model is binding:
+      </p>
+      <p className="hint">https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/blob/36fc16bc95133424921bcc3da009e83b2f23ffb5/LICENSE</p>
+    </section>
+  );
+}
+
 export type ModelAction = "import" | "load" | "unload" | "switch" | "save" | "reset";
 
 /** Loaded-model summary shown above the library. */

@@ -701,3 +701,401 @@ fn real_kokoro_download_uses_the_governed_transport() {
             .exists()
     );
 }
+
+// A model that needs two pinned files: the weights and an image projector.
+
+const MODEL_BYTES: &[u8] = b"synthetic vision model weights, long enough to be cut in two";
+const PROJECTOR_BYTES: &[u8] = b"synthetic image projector weights, long enough to be cut in two";
+const CUT: usize = 32;
+
+fn pair() -> &'static Artifact {
+    fn part(key: &'static str, file_name: &'static str, data: &[u8]) -> Artifact {
+        Artifact {
+            key,
+            file_name,
+            bytes: data.len() as u64,
+            sha256: Box::leak(format!("{:x}", Sha256::digest(data)).into_boxed_str()),
+            companion: None,
+            ..manifest::LFM25_VL
+        }
+    }
+    let projector = Box::leak(Box::new(part(
+        "fixture-projector",
+        "fixture-projector.gguf",
+        PROJECTOR_BYTES,
+    )));
+    Box::leak(Box::new(Artifact {
+        companion: Some(projector),
+        ..part("fixture-vision", "fixture-vision.gguf", MODEL_BYTES)
+    }))
+}
+
+fn cdn_path(artifact: &Artifact) -> String {
+    format!(
+        "/xet-bridge-us/0123456789abcdef01234567/{}?Signature=synthetic",
+        artifact.sha256
+    )
+}
+
+/// What the storage host sends for one of the pair's files.
+#[derive(Clone, Copy)]
+enum Serve {
+    Whole,
+    /// The first request breaks off; a range request completes it.
+    Cut,
+    Corrupt,
+}
+
+fn serve_pair(artifact: &'static Artifact, model: Serve, projector: Serve) -> Handler {
+    Arc::new(move |request, output| {
+        let text = std::str::from_utf8(request).unwrap();
+        assert!(!text.contains("Authorization:") && !text.contains("Cookie:"));
+        if text.contains("Host: huggingface.co") {
+            let part = artifact
+                .parts()
+                .find(|part| {
+                    text.starts_with(&format!(
+                        "GET /{}/resolve/{}/{}?download=true",
+                        part.source.strip_prefix("huggingface.co/").unwrap(),
+                        part.revision,
+                        part.file_name
+                    ))
+                })
+                .expect("a pinned file");
+            send(
+                output,
+                &hub_redirect(part, &format!("https://{CDN}{}", cdn_path(part))),
+                &[],
+            );
+            return;
+        }
+        let part = artifact
+            .parts()
+            .find(|part| text.starts_with(&format!("GET {} HTTP/1.1", cdn_path(part))))
+            .expect("a pinned storage path");
+        let (serve, data) = if part.key == artifact.key {
+            (model, MODEL_BYTES)
+        } else {
+            (projector, PROJECTOR_BYTES)
+        };
+        match serve {
+            Serve::Whole => send(output, &full(part.bytes), data),
+            Serve::Corrupt => send(output, &full(part.bytes), &vec![0; data.len()]),
+            Serve::Cut if text.contains(&format!("Range: bytes={CUT}-")) => send(
+                output,
+                &format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {CUT}-{}/{}\r\nETag: {ETAG}\r\n\r\n",
+                    part.bytes - CUT as u64,
+                    part.bytes - 1,
+                    part.bytes,
+                ),
+                &data[CUT..],
+            ),
+            Serve::Cut => send(output, &full(part.bytes), &data[..CUT]),
+        }
+    })
+}
+
+fn pair_harness(artifact: &'static Artifact, model: Serve, projector: Serve) -> Harness {
+    Harness::new(
+        u64::MAX,
+        serve_pair(artifact, model, projector),
+        true,
+        &["127.0.0.1"],
+    )
+}
+
+impl Harness {
+    fn entry(&self, artifact: &'static Artifact) -> Entry {
+        self.engine.catalog_entry(artifact, None, None).unwrap()
+    }
+
+    fn phase(&self, artifact: &Artifact) -> Option<String> {
+        database(&self.engine.database)
+            .unwrap()
+            .model_download(artifact.key, artifact.sha256)
+            .unwrap()
+            .map(|record| record.phase)
+    }
+
+    fn files_present(&self, artifact: &'static Artifact) -> usize {
+        artifact
+            .parts()
+            .flat_map(|part| [self.engine.final_path(part), self.partial(part)])
+            .filter(|path| path.exists())
+            .count()
+    }
+}
+
+#[test]
+fn a_two_file_model_downloads_and_is_removed_as_one_item() {
+    let artifact = pair();
+    let projector = artifact.companion.unwrap();
+    let h = pair_harness(artifact, Serve::Whole, Serve::Whole);
+    let total = artifact.bytes + projector.bytes;
+    let before = h.entry(artifact);
+    assert_eq!((before.status, before.bytes), (Status::Available, total));
+
+    h.start(artifact, false).unwrap();
+    assert_eq!(h.wait(artifact).phase, "installed");
+    assert_eq!(h.phase(projector).as_deref(), Some("installed"));
+    assert_eq!(
+        fs::read(h.engine.final_path(artifact)).unwrap(),
+        MODEL_BYTES
+    );
+    assert_eq!(
+        fs::read(h.engine.final_path(projector)).unwrap(),
+        PROJECTOR_BYTES
+    );
+    assert_eq!(h.fixture.requests().len(), 4);
+    assert!(
+        h.engine.list_models().unwrap().is_empty(),
+        "a vision model is not a Chat model"
+    );
+    let entry = h.entry(artifact);
+    assert_eq!(entry.status, Status::Installed);
+    assert_eq!(entry.received, total);
+    assert!(entry.managed_file && !entry.partial && !entry.resumable);
+    assert!(entry.model_id.is_none() && entry.recommended.is_none());
+    assert_eq!(
+        h.start(artifact, false).unwrap_err().code,
+        ErrorCode::InvalidConfig
+    );
+    // An installed pair is not a partial download that can be discarded.
+    assert_eq!(
+        block_on(h.engine.remove_artifact(artifact, false))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidConfig
+    );
+
+    let operation = h.engine.reserve().unwrap();
+    assert_eq!(
+        block_on(h.engine.remove_artifact(artifact, true))
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    drop(operation);
+    assert_eq!(h.files_present(artifact), 2);
+    block_on(h.engine.remove_artifact(artifact, true)).unwrap();
+    assert_eq!(h.files_present(artifact), 0);
+    assert_eq!(h.entry(artifact).status, Status::Available);
+}
+
+#[test]
+fn an_interrupted_second_file_resumes_without_fetching_the_first_again() {
+    let artifact = pair();
+    let projector = artifact.companion.unwrap();
+    let h = pair_harness(artifact, Serve::Whole, Serve::Cut);
+    h.start(artifact, false).unwrap();
+    assert_eq!(
+        h.wait(artifact).phase,
+        "ready",
+        "the first file is verified"
+    );
+    assert_eq!(h.phase(projector).as_deref(), Some("interrupted"));
+    let entry = h.entry(artifact);
+    assert_eq!(entry.status, Status::Interrupted);
+    assert_eq!(entry.received, artifact.bytes + CUT as u64);
+    assert!(entry.resumable && entry.partial && !entry.managed_file);
+    assert!(entry.error.is_some());
+    assert!(!h.engine.model_installed(artifact).unwrap());
+    assert!(
+        h.engine
+            .start_acquisition(artifact, Acquire::Finish)
+            .is_err(),
+        "half a model cannot be installed"
+    );
+
+    let seen = h.fixture.requests().len();
+    h.start(artifact, false).unwrap();
+    assert_eq!(h.wait(artifact).phase, "installed");
+    assert_eq!(h.phase(projector).as_deref(), Some("installed"));
+    let later = &h.fixture.requests()[seen..];
+    assert_eq!(later.len(), 2);
+    assert!(
+        String::from_utf8_lossy(&later[0]).contains(projector.file_name),
+        "only the missing file is requested"
+    );
+    assert!(String::from_utf8_lossy(&later[1]).contains(&format!("Range: bytes={CUT}-")));
+    assert_eq!(
+        fs::read(h.engine.final_path(projector)).unwrap(),
+        PROJECTOR_BYTES
+    );
+    assert!(h.engine.model_installed(artifact).unwrap());
+}
+
+#[test]
+fn discarding_half_a_download_deletes_both_files() {
+    let artifact = pair();
+    let projector = artifact.companion.unwrap();
+    let h = pair_harness(artifact, Serve::Whole, Serve::Cut);
+    h.start(artifact, false).unwrap();
+    assert_eq!(h.wait(artifact).phase, "ready");
+    assert_eq!(h.files_present(artifact), 2);
+    // Nothing is installed, so the operation gate is not needed.
+    let _operation = h.engine.reserve().unwrap();
+    block_on(h.engine.remove_artifact(artifact, false)).unwrap();
+    assert_eq!(h.files_present(artifact), 0);
+    assert_eq!(h.phase(artifact).as_deref(), Some("removed"));
+    assert_eq!(h.phase(projector).as_deref(), Some("removed"));
+    let entry = h.entry(artifact);
+    assert_eq!(entry.status, Status::Available);
+    assert!(!entry.partial && entry.error.is_none());
+}
+
+#[test]
+fn a_corrupt_second_file_installs_nothing() {
+    let artifact = pair();
+    let projector = artifact.companion.unwrap();
+    let h = pair_harness(artifact, Serve::Whole, Serve::Corrupt);
+    h.start(artifact, false).unwrap();
+    assert_eq!(h.wait(artifact).phase, "ready");
+    assert_eq!(h.phase(projector).as_deref(), Some("incompatible"));
+    assert!(!h.engine.final_path(projector).exists());
+    assert_eq!(h.entry(artifact).status, Status::Incompatible);
+    assert!(!h.engine.model_installed(artifact).unwrap());
+    block_on(h.engine.remove_artifact(artifact, false)).unwrap();
+    assert_eq!(h.files_present(artifact), 0);
+}
+
+#[test]
+fn verified_files_can_finish_installing_without_the_network() {
+    for already_committed in [false, true] {
+        let artifact = pair();
+        let projector = artifact.companion.unwrap();
+        let h = pair_harness(artifact, Serve::Whole, Serve::Whole);
+        h.start(artifact, false).unwrap();
+        assert_eq!(h.wait(artifact).phase, "installed");
+        // As after a stop between verification and the final records.
+        {
+            let mut db = database(&h.engine.database).unwrap();
+            db.set_model_download_phase(projector.key, "ready", None)
+                .unwrap();
+            if !already_committed {
+                db.set_model_download_phase(artifact.key, "ready", None)
+                    .unwrap();
+            }
+        }
+        assert_eq!(h.entry(artifact).status, Status::ReadyToFinish);
+        let seen = h.fixture.requests().len();
+        h.engine
+            .start_acquisition(artifact, Acquire::Finish)
+            .unwrap();
+        assert_eq!(h.wait(artifact).phase, "installed");
+        assert_eq!(h.phase(projector).as_deref(), Some("installed"));
+        assert_eq!(h.fixture.requests().len(), seen);
+    }
+}
+
+#[test]
+fn both_files_are_verified_again_before_they_are_used() {
+    let artifact = pair();
+    let projector = artifact.companion.unwrap();
+    let h = pair_harness(artifact, Serve::Whole, Serve::Whole);
+    let cancel = Cancellation::default();
+    assert_eq!(
+        h.engine
+            .open_verified_files(artifact, &cancel)
+            .unwrap_err()
+            .code,
+        ErrorCode::NoModel
+    );
+    h.start(artifact, false).unwrap();
+    assert_eq!(h.wait(artifact).phase, "installed");
+
+    let mut files = h.engine.open_verified_files(artifact, &cancel).unwrap();
+    assert_eq!(files.len(), 2);
+    for (file, expected) in files.iter_mut().zip([MODEL_BYTES, PROJECTOR_BYTES]) {
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        assert_eq!(read, expected, "each file is handed over from its start");
+    }
+
+    fs::write(
+        h.engine.final_path(projector),
+        vec![0; PROJECTOR_BYTES.len()],
+    )
+    .unwrap();
+    assert_eq!(
+        h.engine
+            .open_verified_files(artifact, &cancel)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidModel
+    );
+    assert_eq!(h.phase(projector).as_deref(), Some("incompatible"));
+    assert_eq!(h.phase(artifact).as_deref(), Some("installed"));
+    assert!(!h.engine.model_installed(artifact).unwrap());
+    let entry = h.entry(artifact);
+    assert_eq!(entry.status, Status::Incompatible);
+    assert!(entry.managed_file, "the damaged pair can be removed");
+    block_on(h.engine.remove_artifact(artifact, true)).unwrap();
+    assert_eq!(h.files_present(artifact), 0);
+}
+
+#[test]
+fn an_installed_pair_with_a_missing_file_can_be_fetched_again_or_discarded() {
+    for discard in [false, true] {
+        let artifact = pair();
+        let projector = artifact.companion.unwrap();
+        let h = pair_harness(artifact, Serve::Whole, Serve::Whole);
+        h.start(artifact, false).unwrap();
+        assert_eq!(h.wait(artifact).phase, "installed");
+        fs::remove_file(h.engine.final_path(projector)).unwrap();
+        let entry = h.entry(artifact);
+        assert_eq!(entry.status, Status::Missing);
+        assert!(entry.partial && !entry.managed_file);
+        if discard {
+            let operation = h.engine.reserve().unwrap();
+            assert_eq!(
+                block_on(h.engine.remove_artifact(artifact, false))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Busy,
+                "the remaining file is installed and may be in use"
+            );
+            drop(operation);
+            block_on(h.engine.remove_artifact(artifact, false)).unwrap();
+            assert_eq!(h.files_present(artifact), 0);
+            assert_eq!(h.entry(artifact).status, Status::Available);
+        } else {
+            let seen = h.fixture.requests().len();
+            h.start(artifact, false).unwrap();
+            assert_eq!(h.wait(artifact).phase, "installed");
+            assert_eq!(h.fixture.requests().len(), seen + 2);
+            assert!(h.engine.model_installed(artifact).unwrap());
+        }
+    }
+}
+
+#[test]
+fn the_screen_vision_files_are_managed_and_supported_on_linux_only() {
+    let h = Harness::new(
+        u64::MAX,
+        Arc::new(|_, _| panic!("no connection")),
+        false,
+        &["127.0.0.1"],
+    );
+    for part in manifest::LFM25_VL.parts() {
+        assert_eq!(
+            h.engine
+                .artifact_for_managed_path(&h.engine.final_path(part)),
+            Some(part)
+        );
+    }
+    assert_eq!(
+        model_supported(&manifest::LFM25_VL),
+        cfg!(target_os = "linux")
+    );
+    assert!(!h.engine.screen_vision_installed().unwrap());
+    assert_eq!(
+        h.engine
+            .open_verified_vision_model(&Cancellation::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::NoModel
+    );
+    assert_eq!(h.engine.network().connections(), 0);
+}

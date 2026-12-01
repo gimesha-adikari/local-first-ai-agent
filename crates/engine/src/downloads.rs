@@ -13,7 +13,7 @@ use std::{
 };
 
 use agent_core::{
-    capability::{EMBED, GENERATE, SYNTHESIZE, TRANSCRIBE},
+    capability::{EMBED, GENERATE, SCREEN_VISION, SYNTHESIZE, TRANSCRIBE},
     chat::{ChatStore, ModelId, ModelSettings},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
@@ -33,6 +33,14 @@ use crate::{
     semantic::EmbeddingModelStatus,
 };
 
+/// The installed vision model, opened and verified.
+#[derive(Debug)]
+pub struct VisionModelFiles {
+    pub id: &'static str,
+    pub model: File,
+    pub projector: File,
+}
+
 /// Native file operations stay in the host. Names come only from the manifest.
 pub trait ModelFiles: Send + Sync {
     fn inspection_path(&self, name: &str) -> PathBuf;
@@ -47,10 +55,23 @@ pub trait ModelFiles: Send + Sync {
 pub(crate) struct Downloads(Arc<Mutex<Option<Arc<Transfer>>>>);
 
 struct Transfer {
+    /// The catalog item; cancelling names it.
     key: &'static str,
     cancel: Cancellation,
+    /// Bytes held of all the item's files together.
     bytes: AtomicU64,
     verifying: AtomicBool,
+    part: Mutex<&'static Artifact>,
+}
+
+impl Transfer {
+    fn part(&self, part: &'static Artifact) {
+        *self.part.lock().unwrap_or_else(|e| e.into_inner()) = part;
+    }
+
+    fn current(&self) -> &'static Artifact {
+        *self.part.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 struct Slot(Arc<Mutex<Option<Arc<Transfer>>>>);
@@ -91,6 +112,8 @@ struct Entry {
     loaded: bool,
     recommended: Option<ModelSettings>,
     supported: bool,
+    /// Size of every file of the item together.
+    bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -196,6 +219,10 @@ fn model_supported(artifact: &Artifact) -> bool {
             && artifact.format == "whisper-ggml"
             && artifact.capabilities.contains(&TRANSCRIBE))
         || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && *artifact == manifest::KOKORO)
+        // The vision helper process is Linux-only.
+        || (cfg!(target_os = "linux")
+            && artifact.format == "gguf"
+            && artifact.capabilities.contains(&SCREEN_VISION))
 }
 
 fn regular_size(path: &Path) -> Option<u64> {
@@ -241,6 +268,15 @@ impl Engine {
         let Some(artifact) = self.artifact_for_managed_path(path) else {
             return Ok(false);
         };
+        self.file_installed(db, artifact, path)
+    }
+
+    fn file_installed(
+        &self,
+        db: &storage::SqliteStore,
+        artifact: &Artifact,
+        path: &Path,
+    ) -> Result<bool> {
         let installed = db
             .model_download(artifact.key, artifact.sha256)?
             .is_some_and(|record| record.phase == "installed");
@@ -251,9 +287,81 @@ impl Engine {
         Ok(installed && private_root && regular_size(path) == Some(artifact.bytes))
     }
 
+    /// Whether every file of the item is installed.
+    fn model_installed(&self, artifact: &'static Artifact) -> Result<bool> {
+        let db = database(&self.database)?;
+        for part in artifact.parts() {
+            if !self.file_installed(&db, part, &self.final_path(part))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Check every file of an installed item again and hand each over, read
+    /// from its start. Native code gets these descriptors, never the paths.
+    fn open_verified_files(
+        &self,
+        artifact: &'static Artifact,
+        cancel: &Cancellation,
+    ) -> Result<Vec<File>> {
+        if !self.model_installed(artifact)? {
+            return Err(InferenceError::new(
+                ErrorCode::NoModel,
+                "Install this model in Models first.",
+            ));
+        }
+        let files = self
+            .platform
+            .model_files(&self.model_directory())
+            .map_err(filesystem)?;
+        let mut opened = Vec::new();
+        for part in artifact.parts() {
+            let mut file = files
+                .open(final_name(part), false, false)
+                .map_err(filesystem)?;
+            if let Err(error) = verify_file(file.try_clone().map_err(filesystem)?, part, cancel) {
+                if error.code == ErrorCode::InvalidModel {
+                    database(&self.database)?.set_model_download_phase(
+                        part.key,
+                        "incompatible",
+                        Some(&error.message),
+                    )?;
+                    self.platform.model_library_changed();
+                }
+                return Err(error);
+            }
+            // try_clone shares the underlying file offset.
+            file.seek(SeekFrom::Start(0)).map_err(filesystem)?;
+            opened.push(file);
+        }
+        Ok(opened)
+    }
+
+    pub fn screen_vision_installed(&self) -> Result<bool> {
+        self.model_installed(&manifest::LFM25_VL)
+    }
+
+    /// The caller keeps the returned files for as long as the vision helper
+    /// may load them. Verifying them reads about 1.3 GB.
+    pub fn open_verified_vision_model(&self, cancel: &Cancellation) -> Result<VisionModelFiles> {
+        let mut files = self
+            .open_verified_files(&manifest::LFM25_VL, cancel)?
+            .into_iter();
+        match (files.next(), files.next()) {
+            (Some(model), Some(projector)) => Ok(VisionModelFiles {
+                id: manifest::LFM25_VL.key,
+                model,
+                projector,
+            }),
+            _ => Err(unknown()),
+        }
+    }
+
     pub(crate) fn artifact_for_managed_path(&self, path: &Path) -> Option<&'static Artifact> {
         manifest::CURATED
             .iter()
+            .flat_map(Artifact::parts)
             .find(|artifact| self.final_path(artifact) == path)
     }
 
@@ -366,7 +474,7 @@ impl Engine {
         Ok(artifact)
     }
 
-    fn reserve_transfer(&self, artifact: &Artifact) -> Result<(Arc<Transfer>, Slot)> {
+    fn reserve_transfer(&self, artifact: &'static Artifact) -> Result<(Arc<Transfer>, Slot)> {
         let mut slot = self.downloads.0.lock().map_err(|_| stopped())?;
         if slot.is_some() {
             return Err(busy());
@@ -376,6 +484,7 @@ impl Engine {
             cancel: Cancellation::default(),
             bytes: AtomicU64::new(0),
             verifying: AtomicBool::new(false),
+            part: Mutex::new(artifact),
         });
         *slot = Some(Arc::clone(&transfer));
         Ok((transfer, Slot(Arc::clone(&self.downloads.0))))
@@ -397,59 +506,83 @@ impl Engine {
         mode: Acquire,
     ) -> Result<()> {
         let (transfer, slot) = self.reserve_transfer(artifact)?;
-        let consent = match mode {
-            Acquire::Download { .. } => {
-                Some(DownloadConsent::new(artifact, transfer.cancel.clone()))
-            }
-            Acquire::Finish => None,
-        };
-        let plan = self.download_plan(artifact)?;
-        if plan.external && matches!(mode, Acquire::Download { .. }) {
+        let download = matches!(mode, Acquire::Download { .. });
+        if self.download_plan(artifact)?.external && download {
             return Err(InferenceError::new(
                 ErrorCode::InvalidConfig,
                 "This verified model is already available.",
             ));
         }
-        let final_present = self.final_path(artifact).symlink_metadata().is_ok();
-        let partial_present = self
-            .model_directory()
-            .join(partial_name(artifact))
-            .symlink_metadata()
-            .is_ok();
-        if partial_present && plan.record.is_none() {
-            return Err(filesystem(io::ErrorKind::AlreadyExists.into()));
+        let mut files = Vec::new();
+        for part in artifact.parts() {
+            let record = self.download_plan(part)?.record;
+            let final_present = self.final_path(part).symlink_metadata().is_ok();
+            let partial_present = self
+                .model_directory()
+                .join(partial_name(part))
+                .symlink_metadata()
+                .is_ok();
+            if partial_present && record.is_none() {
+                return Err(filesystem(io::ErrorKind::AlreadyExists.into()));
+            }
+            files.push((part, record.map(|record| record.phase), final_present));
         }
-        let phase = plan.record.as_ref().map(|record| record.phase.as_str());
+        let phase_is = |phase: &Option<String>, wanted: &str| phase.as_deref() == Some(wanted);
+        // A file that an earlier attempt verified and moved into place.
+        let done = |phase: &Option<String>, present: bool| {
+            present && (phase_is(phase, "ready") || phase_is(phase, "installed"))
+        };
         match mode {
-            Acquire::Download { .. } if final_present => {
-                return Err(InferenceError::new(
-                    ErrorCode::InvalidConfig,
-                    "A model file is already present. Use Installed models or finish its installation.",
-                ));
-            }
-            Acquire::Download { .. } if phase == Some("ready") => {
-                return Err(InferenceError::new(
-                    ErrorCode::InvalidConfig,
-                    "Finish the verified installation first.",
-                ));
-            }
             Acquire::Download { .. } => {
-                database(&self.database)?.begin_model_download(artifact.key, artifact.sha256)?
+                if files.iter().all(|(_, _, present)| *present)
+                    || files
+                        .iter()
+                        .any(|(_, phase, present)| *present && !done(phase, *present))
+                {
+                    return Err(InferenceError::new(
+                        ErrorCode::InvalidConfig,
+                        "A model file is already present. Use Installed models or finish its installation.",
+                    ));
+                }
+                if files
+                    .iter()
+                    .any(|(_, phase, present)| !*present && phase_is(phase, "ready"))
+                {
+                    return Err(InferenceError::new(
+                        ErrorCode::InvalidConfig,
+                        "Finish the verified installation first.",
+                    ));
+                }
+                if let Some((part, _, _)) = files
+                    .iter()
+                    .find(|(_, phase, present)| !done(phase, *present))
+                {
+                    transfer.part(part);
+                    database(&self.database)?.begin_model_download(part.key, part.sha256)?;
+                }
             }
-            Acquire::Finish if phase != Some("ready") => return Err(unknown()),
-            Acquire::Finish => transfer.verifying.store(true, Ordering::Release),
+            Acquire::Finish => {
+                if !files.iter().any(|(_, phase, _)| phase_is(phase, "ready"))
+                    || files.iter().any(|(_, phase, present)| {
+                        !phase_is(phase, "ready") && !done(phase, *present)
+                    })
+                {
+                    return Err(unknown());
+                }
+                transfer.verifying.store(true, Ordering::Release);
+            }
         }
         let engine = Arc::clone(self);
         self.platform.spawn(Box::pin(async move {
             let slot = slot;
-            let result = engine
-                .acquire(artifact, mode, &transfer, consent.as_ref())
-                .await;
+            let result = engine.acquire(artifact, mode, &transfer).await;
             if let Err(error) = result
                 && let Ok(mut db) = database(&engine.database)
             {
+                // The failure belongs to the file being worked on.
+                let part = transfer.current();
                 let ready = db
-                    .model_download(artifact.key, artifact.sha256)
+                    .model_download(part.key, part.sha256)
                     .ok()
                     .flatten()
                     .is_some_and(|record| record.phase == "ready");
@@ -462,7 +595,7 @@ impl Engine {
                     | ErrorCode::NetworkFailed => "interrupted",
                     _ => "failed",
                 };
-                let _ = db.set_model_download_phase(artifact.key, phase, Some(&error.message));
+                let _ = db.set_model_download_phase(part.key, phase, Some(&error.message));
             }
             drop(slot);
             engine.platform.model_library_changed();
@@ -489,59 +622,96 @@ impl Engine {
 
     async fn remove_artifact(&self, artifact: &'static Artifact, installed: bool) -> Result<()> {
         let (_transfer, slot) = self.reserve_transfer(artifact)?;
-        let _operation = installed.then(|| self.reserve()).transpose()?;
-        let path = self.final_path(artifact);
+        let paired = artifact.companion.is_some();
         let root = self.model_directory();
+        let _operation;
         {
             let mut db = database(&self.database)?;
-            let record = db
-                .model_download(artifact.key, artifact.sha256)?
-                .ok_or_else(unknown)?;
-            if installed {
-                let active = self
-                    .active_model()
-                    .map(|id| db.model(id))
-                    .transpose()?
-                    .is_some_and(|active| {
-                        active.path == path
-                            || active
-                                .path
-                                .canonicalize()
-                                .ok()
-                                .zip(path.canonicalize().ok())
-                                .is_some_and(|(left, right)| left == right)
-                    });
-                let embedding_in_use =
-                    db.embedding_model_choice()?
-                        .is_some_and(|(choice, restore)| {
-                            choice == path && (restore || self.embedding_status().available)
-                        });
-                if active || embedding_in_use {
-                    return Err(InferenceError::new(
-                        ErrorCode::Busy,
-                        "Unload this model before removing its managed file.",
-                    ));
+            let mut records = Vec::new();
+            for part in artifact.parts() {
+                if let Some(record) = db.model_download(part.key, part.sha256)? {
+                    records.push((part, record));
                 }
-                db.remove_model_download(artifact.key, &path)?;
-            } else if record.phase == "installed"
-                || (record.phase == "ready" && regular_size(&path).is_some())
+            }
+            if records.is_empty() {
+                return Err(unknown());
+            }
+            let complete = |(part, record): &(&'static Artifact, DownloadRecord)| {
+                let present = || regular_size(&self.final_path(part)).is_some();
+                match record.phase.as_str() {
+                    // A pair with a file gone is half a download again.
+                    "installed" => !paired || present(),
+                    "ready" => present(),
+                    _ => false,
+                }
+            };
+            if !installed
+                && records.len() == artifact.parts().count()
+                && records.iter().all(complete)
             {
                 return Err(InferenceError::new(
                     ErrorCode::InvalidConfig,
                     "Remove the managed installation from Installed models.",
                 ));
-            } else {
-                db.set_model_download_representation(artifact.key, None)?;
-                db.set_model_download_phase(artifact.key, "removed", None)?;
+            }
+            // An installed file may be in use, even when the rest of its item
+            // is missing.
+            _operation = (installed
+                || records
+                    .iter()
+                    .any(|(_, record)| record.phase == "installed"))
+            .then(|| self.reserve())
+            .transpose()?;
+            if installed {
+                for (part, _) in &records {
+                    let path = self.final_path(part);
+                    let active = self
+                        .active_model()
+                        .map(|id| db.model(id))
+                        .transpose()?
+                        .is_some_and(|active| {
+                            active.path == path
+                                || active
+                                    .path
+                                    .canonicalize()
+                                    .ok()
+                                    .zip(path.canonicalize().ok())
+                                    .is_some_and(|(left, right)| left == right)
+                        });
+                    let embedding_in_use =
+                        db.embedding_model_choice()?
+                            .is_some_and(|(choice, restore)| {
+                                choice == path && (restore || self.embedding_status().available)
+                            });
+                    if active || embedding_in_use {
+                        return Err(InferenceError::new(
+                            ErrorCode::Busy,
+                            "Unload this model before removing its managed file.",
+                        ));
+                    }
+                }
+            }
+            for (part, _) in &records {
+                if installed {
+                    db.remove_model_download(part.key, &self.final_path(part))?;
+                } else {
+                    db.set_model_download_representation(part.key, None)?;
+                    db.set_model_download_phase(part.key, "removed", None)?;
+                }
             }
         }
         let files = self.open_model_files(root).await?;
         let result = self
             .blocking(move || {
-                if installed {
-                    files.remove(final_name(artifact))?;
+                for part in artifact.parts() {
+                    // Discarding half an item also deletes the half that was
+                    // already verified.
+                    if installed || paired {
+                        files.remove(final_name(part))?;
+                    }
+                    files.remove(&partial_name(part))?;
                 }
-                files.remove(&partial_name(artifact))
+                Ok(())
             })
             .await
             .ok_or_else(stopped)?
@@ -571,69 +741,88 @@ impl Engine {
     pub fn model_catalog(&self) -> Result<ModelCatalog> {
         let active = self.downloads.0.lock().map_err(|_| stopped())?.clone();
         let available_memory = self.platform.available_memory();
-        let root = self.model_directory();
-        let mut entries = Vec::with_capacity(manifest::CURATED.len());
-        for artifact in manifest::CURATED {
-            let plan = self.download_plan(artifact)?;
-            let record = plan.record.as_ref();
-            let partial = regular_size(&root.join(partial_name(artifact)));
-            let final_file = regular_size(&self.final_path(artifact));
-            let transfer = active.as_ref().filter(|state| state.key == artifact.key);
-            let phase = record.map(|row| row.phase.as_str());
-            let status = if let Some(transfer) = transfer {
-                if transfer.verifying.load(Ordering::Acquire) {
-                    Status::Verifying
-                } else {
-                    Status::Downloading
-                }
-            } else {
-                match (phase, final_file, plan.external, partial) {
-                    (Some("removed"), Some(_), _, _) => Status::RemovalPending,
-                    (Some("installed"), Some(bytes), _, _) if bytes == artifact.bytes => {
-                        Status::Installed
-                    }
-                    (Some("ready"), _, _, _) => Status::ReadyToFinish,
-                    (Some("incompatible"), _, _, _) => Status::Incompatible,
-                    (_, _, true, _) => Status::External,
-                    (Some("installed"), _, _, _) => Status::Missing,
-                    (Some("failed"), _, _, _) => Status::Failed,
-                    (Some("interrupted" | "transferring"), _, _, _) | (_, _, _, Some(_)) => {
-                        Status::Interrupted
-                    }
-                    (_, Some(_), _, _) => Status::Incompatible,
-                    _ => Status::Available,
-                }
-            };
-            entries.push(Entry {
-                artifact,
-                status,
-                received: transfer
-                    .map_or_else(
-                        || final_file.or(partial).unwrap_or(0),
-                        |state| state.bytes.load(Ordering::Acquire),
-                    )
-                    .min(artifact.bytes),
-                resumable: record.is_some_and(|row| row.representation.is_some())
-                    && partial.is_some_and(|bytes| bytes > 0 && bytes < artifact.bytes),
-                partial: partial.is_some(),
-                managed_file: final_file.is_some() && record.is_some(),
-                error: record.and_then(|r| r.error.clone()),
-                model_id: plan.model_id,
-                loaded: plan.loaded,
-                recommended: artifact.capabilities.contains(&GENERATE).then(|| {
-                    recommended_for_model(
-                        artifact.trained_context,
-                        artifact.bytes,
-                        available_memory,
-                    )
-                }),
-                supported: model_supported(artifact),
-            });
-        }
+        let entries = manifest::CURATED
+            .iter()
+            .map(|artifact| self.catalog_entry(artifact, active.as_deref(), available_memory))
+            .collect::<Result<_>>()?;
         Ok(ModelCatalog {
             entries,
             available_memory,
             transfer_active: active.is_some(),
+        })
+    }
+
+    /// One catalog item, whose state is drawn from every file it needs.
+    fn catalog_entry(
+        &self,
+        artifact: &'static Artifact,
+        active: Option<&Transfer>,
+        available_memory: Option<u64>,
+    ) -> Result<Entry> {
+        let root = self.model_directory();
+        let mut files = Vec::new();
+        for part in artifact.parts() {
+            let plan = self.download_plan(part)?;
+            let partial = regular_size(&root.join(partial_name(part)));
+            let final_file = regular_size(&self.final_path(part));
+            files.push(PartState {
+                artifact: part,
+                status: part_status(part, &plan, partial, final_file),
+                partial,
+                final_file,
+                plan,
+            });
+        }
+        let transfer = active.filter(|state| state.key == artifact.key);
+        let total = files.iter().map(|file| file.artifact.bytes).sum();
+        let status = match transfer {
+            Some(transfer) if transfer.verifying.load(Ordering::Acquire) => Status::Verifying,
+            Some(_) => Status::Downloading,
+            None => combined_status(&files),
+        };
+        let held = files
+            .iter()
+            .map(|file| {
+                file.final_file
+                    .or(file.partial)
+                    .unwrap_or(0)
+                    .min(file.artifact.bytes)
+            })
+            .sum();
+        let recorded = |file: &PartState| file.final_file.is_some() && file.plan.record.is_some();
+        let all_recorded = files.iter().all(recorded);
+        let partial = files.iter().any(|file| file.partial.is_some())
+            || (!all_recorded && files.len() > 1 && files.iter().any(recorded));
+        let resumable = files.iter().any(|file| {
+            file.plan
+                .record
+                .as_ref()
+                .is_some_and(|row| row.representation.is_some())
+                && file
+                    .partial
+                    .is_some_and(|bytes| bytes > 0 && bytes < file.artifact.bytes)
+        });
+        let error = files
+            .iter()
+            .find_map(|file| file.plan.record.as_ref()?.error.clone());
+        let model = &files[0].plan;
+        Ok(Entry {
+            artifact,
+            status,
+            received: transfer
+                .map_or(held, |state| state.bytes.load(Ordering::Acquire))
+                .min(total),
+            resumable,
+            partial,
+            managed_file: all_recorded,
+            error,
+            model_id: model.model_id,
+            loaded: model.loaded,
+            recommended: artifact.capabilities.contains(&GENERATE).then(|| {
+                recommended_for_model(artifact.trained_context, artifact.bytes, available_memory)
+            }),
+            supported: model_supported(artifact),
+            bytes: total,
         })
     }
 
@@ -684,35 +873,71 @@ impl Engine {
             .map_err(filesystem)
     }
 
+    /// Fetch and verify each file of the item in turn, then record them all.
     async fn acquire(
         &self,
         artifact: &'static Artifact,
         mode: Acquire,
         transfer: &Transfer,
-        consent: Option<&DownloadConsent>,
     ) -> Result<()> {
         let files = self.open_model_files(self.model_directory()).await?;
-        let partial = partial_name(artifact);
-        if let Acquire::Download { restart } = mode {
-            let consent = consent.expect("network start carries explicit download consent");
-            match files.open(final_name(artifact), false, false) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(filesystem(error)),
-                Ok(_) => return Err(filesystem(io::ErrorKind::AlreadyExists.into())),
+        let mut before = 0;
+        let mut chat = None;
+        let mut installed = Vec::new();
+        for part in artifact.parts() {
+            transfer.part(part);
+            let record = database(&self.database)?.model_download(part.key, part.sha256)?;
+            let phase = record.as_ref().map(|record| record.phase.as_str());
+            let verified_earlier = matches!(phase, Some("ready" | "installed"))
+                && regular_size(&self.final_path(part)).is_some();
+            // Each file has its own consent; one cancellation ends them all.
+            let mut consent = None;
+            if let Acquire::Download { restart } = mode
+                && !verified_earlier
+            {
+                if phase != Some("transferring") {
+                    database(&self.database)?.begin_model_download(part.key, part.sha256)?;
+                }
+                match files.open(final_name(part), false, false) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(filesystem(error)),
+                    Ok(_) => return Err(filesystem(io::ErrorKind::AlreadyExists.into())),
+                }
+                transfer.verifying.store(false, Ordering::Release);
+                let granted = consent.insert(DownloadConsent::new(part, transfer.cancel.clone()));
+                self.transfer_artifact(
+                    part,
+                    Arc::clone(&files),
+                    restart,
+                    transfer,
+                    before,
+                    granted,
+                )
+                .await?;
             }
-            self.transfer_artifact(
-                artifact,
-                &partial,
-                Arc::clone(&files),
-                restart,
-                transfer,
-                consent,
-            )
-            .await?;
+            transfer.verifying.store(true, Ordering::Release);
+            let inspected = self
+                .verify_and_place(part, transfer, consent.as_ref(), &files)
+                .await?;
+            chat = chat.or(inspected);
+            installed.push(part);
+            before += part.bytes;
+            transfer.bytes.store(before, Ordering::Release);
         }
-        transfer.verifying.store(true, Ordering::Release);
+        self.record_installation(artifact, &installed, chat).await
+    }
+
+    /// Verify one file, mark it ready and move it into place.
+    async fn verify_and_place(
+        &self,
+        artifact: &'static Artifact,
+        transfer: &Transfer,
+        consent: Option<&DownloadConsent>,
+        files: &Arc<dyn ModelFiles>,
+    ) -> Result<Option<(String, ModelSettings)>> {
+        let partial = partial_name(artifact);
         let cancel = transfer.cancel.clone();
-        let inspection_files = Arc::clone(&files);
+        let inspection_files = Arc::clone(files);
         let memory = self.platform.available_memory();
         let (inspected, already_installed) = self
             .blocking(move || {
@@ -743,9 +968,13 @@ impl Engine {
                     return Ok((None, already_installed));
                 }
                 verify_file(file, artifact, &cancel)?;
-                // The exact pinned Whisper conversion is the compatibility
-                // contract. The Chat GGUF inspector never sees this file.
-                if artifact.capabilities.contains(&TRANSCRIBE) && model_supported(artifact) {
+                // The exact pinned Whisper conversion and the pinned vision
+                // pair are their own compatibility contract. The Chat GGUF
+                // inspector never sees them.
+                if (artifact.capabilities.contains(&TRANSCRIBE)
+                    || artifact.capabilities.contains(&SCREEN_VISION))
+                    && model_supported(artifact)
+                {
                     return Ok((None, already_installed));
                 }
                 let path = inspection_files.inspection_path(name);
@@ -779,11 +1008,21 @@ impl Engine {
         // safely re-check either side of the rename without making a request.
         database(&self.database)?.set_model_download_phase(artifact.key, "ready", None)?;
         if !already_installed {
+            let files = Arc::clone(files);
             self.blocking(move || files.install(&partial_name(artifact), final_name(artifact)))
                 .await
                 .ok_or_else(stopped)?
                 .map_err(filesystem)?;
         }
+        Ok(inspected)
+    }
+
+    async fn record_installation(
+        &self,
+        artifact: &'static Artifact,
+        parts: &[&'static Artifact],
+        inspected: Option<(String, ModelSettings)>,
+    ) -> Result<()> {
         let _lease = self.reserve()?;
         if self.download_plan(artifact)?.external {
             // A matching external model may have been imported during the
@@ -810,23 +1049,33 @@ impl Engine {
                 reuse = Some(existing.id);
             }
         }
-        let chat = inspected.as_ref().map(|(key, settings)| ManagedChatModel {
-            path: &path,
-            file_name: artifact.file_name,
-            settings: *settings,
-            content_key: key,
-            reuse,
-        });
-        db.finish_model_download((artifact.key, artifact.sha256), chat)
+        // Companion files first: the item reads as installed only once its
+        // model record is too.
+        for part in parts.iter().rev() {
+            let chat =
+                inspected
+                    .as_ref()
+                    .filter(|_| part.key == artifact.key)
+                    .map(|(key, settings)| ManagedChatModel {
+                        path: &path,
+                        file_name: artifact.file_name,
+                        settings: *settings,
+                        content_key: key,
+                        reuse,
+                    });
+            db.finish_model_download((part.key, part.sha256), chat)?;
+        }
+        Ok(())
     }
 
     async fn transfer_artifact(
         &self,
         artifact: &'static Artifact,
-        partial: &str,
         files: Arc<dyn ModelFiles>,
         restart: bool,
         transfer: &Transfer,
+        // Bytes of the item's earlier files, for progress.
+        before: u64,
         consent: &DownloadConsent,
     ) -> Result<()> {
         consent.check().map_err(network_error)?;
@@ -834,7 +1083,7 @@ impl Engine {
             .model_download(artifact.key, artifact.sha256)?
             .and_then(|record| record.representation)
             .map(|(fingerprint, etag)| Representation { fingerprint, etag });
-        let name = partial.to_owned();
+        let name = partial_name(artifact);
         let (mut file, offset, representation, files) = self
             .blocking(move || {
                 let file = match files.open(&name, true, false) {
@@ -871,7 +1120,7 @@ impl Engine {
             })
             .await
             .ok_or_else(stopped)??;
-        transfer.bytes.store(offset, Ordering::Release);
+        transfer.bytes.store(before + offset, Ordering::Release);
         let resume = representation
             .as_ref()
             .filter(|_| offset > 0)
@@ -906,7 +1155,7 @@ impl Engine {
                 .await
                 .ok_or_else(stopped)??;
         }
-        transfer.bytes.store(start, Ordering::Release);
+        transfer.bytes.store(before + start, Ordering::Release);
         let representation = response
             .representation
             .as_ref()
@@ -956,7 +1205,7 @@ impl Engine {
                     })
                     .await
                     .ok_or_else(stopped)??;
-                transfer.bytes.store(received, Ordering::Release);
+                transfer.bytes.store(before + received, Ordering::Release);
             }
             result?;
             if finished {
@@ -982,6 +1231,63 @@ fn ensure_space(available: u64, remaining: u64) -> Result<()> {
         return Err(filesystem(io::ErrorKind::StorageFull.into()));
     }
     Ok(())
+}
+
+struct PartState {
+    artifact: &'static Artifact,
+    status: Status,
+    partial: Option<u64>,
+    final_file: Option<u64>,
+    plan: DownloadPlan,
+}
+
+fn part_status(
+    artifact: &Artifact,
+    plan: &DownloadPlan,
+    partial: Option<u64>,
+    final_file: Option<u64>,
+) -> Status {
+    let phase = plan.record.as_ref().map(|row| row.phase.as_str());
+    match (phase, final_file, plan.external, partial) {
+        (Some("removed"), Some(_), _, _) => Status::RemovalPending,
+        (Some("installed"), Some(bytes), _, _) if bytes == artifact.bytes => Status::Installed,
+        (Some("ready"), _, _, _) => Status::ReadyToFinish,
+        (Some("incompatible"), _, _, _) => Status::Incompatible,
+        (_, _, true, _) => Status::External,
+        (Some("installed"), _, _, _) => Status::Missing,
+        (Some("failed"), _, _, _) => Status::Failed,
+        (Some("interrupted" | "transferring"), _, _, _) | (_, _, _, Some(_)) => Status::Interrupted,
+        (_, Some(_), _, _) => Status::Incompatible,
+        _ => Status::Available,
+    }
+}
+
+/// The state of an item with several files. A single file keeps its own.
+fn combined_status(files: &[PartState]) -> Status {
+    if let [file] = files {
+        return file.status;
+    }
+    let any = |status| files.iter().any(|file| file.status == status);
+    let all = |wanted: &[Status]| files.iter().all(|file| wanted.contains(&file.status));
+    if all(&[Status::Installed]) {
+        Status::Installed
+    } else if any(Status::RemovalPending) {
+        Status::RemovalPending
+    } else if any(Status::Incompatible) {
+        Status::Incompatible
+    } else if all(&[Status::Installed, Status::ReadyToFinish]) {
+        Status::ReadyToFinish
+    } else if any(Status::Failed) {
+        Status::Failed
+    } else if any(Status::Interrupted) {
+        Status::Interrupted
+    } else if any(Status::Missing) {
+        Status::Missing
+    } else if any(Status::Installed) || any(Status::ReadyToFinish) {
+        Status::Interrupted
+    } else {
+        Status::Available
+    }
 }
 
 struct DownloadPlan {

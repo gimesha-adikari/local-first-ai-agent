@@ -4,7 +4,7 @@ import packageJson from "../package.json?raw";
 import softwareNotice from "../../../third_party/software-notices/NOTICE?raw";
 import type { Appearance, Bootstrap, ModelSettings, Preferences } from "./chat";
 import {
-  Advanced, Capabilities, ModelLicense, ModelsPanel, OutputLimitExplanation, type ModelAction,
+  Advanced, Capabilities, ModelLicense, ModelsPanel, OutputLimitExplanation, VisionModelLicense, type ModelAction,
 } from "./Dialogs";
 import {
   BookIcon, ChatIcon, ChevronRightIcon, CloudIcon, CpuIcon, CubeIcon, GearIcon, GlobeIcon, InfoIcon, MemoryIcon, MonitorIcon, MoonIcon,
@@ -455,6 +455,7 @@ function AboutPanel() {
           verifies by checksum before use.
         </p>
       </section>
+      <VisionModelLicense />
       <section className="settings-section" aria-label="Third-party notices">
         <h4>Third-party notices</h4>
         <details className="license-text">
