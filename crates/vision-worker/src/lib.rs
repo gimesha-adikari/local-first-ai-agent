@@ -5,6 +5,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod host;
+pub mod prompt;
 #[cfg(target_os = "linux")]
 pub mod serve;
 

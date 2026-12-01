@@ -16,7 +16,8 @@ use agent_core::{
     screen::{self, Pixels},
     vision::{
         MAX_VISION_ANSWER_BYTES, MAX_VISION_ANSWER_TOKENS, MAX_VISION_LONGEST_SIDE,
-        MAX_VISION_PROMPT_BYTES, MIN_VISION_LONGEST_SIDE, VisionPixels, VisionReport, check_layout,
+        MIN_VISION_LONGEST_SIDE, VisionPixels, VisionReport, check_layout, count_usable,
+        prompt_usable,
         wire::{self, Failure, Reply, Request},
     },
 };
@@ -39,9 +40,18 @@ pub struct Counts {
     pub prompt_tokens: u32,
     pub output_tokens: u32,
     pub truncated: bool,
+    /// Filling the template and tokenizing the text around the picture.
+    pub template_ms: u64,
+    /// Preparing and encoding the picture.
+    pub image_ms: u64,
+    /// Evaluating the text after the picture.
+    pub prompt_ms: u64,
 }
 
 pub trait Model {
+    /// Tokens of one line of untrusted text, with its line break.
+    fn count(&mut self, line: &str) -> Result<u32, Failure>;
+
     /// Pass each complete piece of the answer to `emit`. Stop with
     /// [`Failure::Cancelled`] soon after `cancelled` reports true.
     fn answer(
@@ -109,6 +119,8 @@ pub fn serve<L: Loader>(
         })?;
     let mut model = None;
     while let Ok((request, mut body)) = requests.recv_timeout(idle) {
+        // Only a count answers with bytes of its own.
+        let mut counted = Vec::new();
         let reply = match request {
             Request::Load {
                 model: path,
@@ -146,8 +158,7 @@ pub fn serve<L: Loader>(
                 drop(body);
                 let result = image.and_then(|(width, height, rgb)| {
                     let model = model.as_mut().ok_or(Failure::Request)?;
-                    if prompt.is_empty()
-                        || prompt.len() > MAX_VISION_PROMPT_BYTES
+                    if !prompt_usable(&prompt)
                         || !(1..=MAX_VISION_ANSWER_TOKENS).contains(&max_tokens)
                     {
                         return Err(Failure::Request);
@@ -185,12 +196,25 @@ pub fn serve<L: Loader>(
                         output_tokens: counts.output_tokens,
                         truncated: counts.truncated,
                         load_ms: 0,
+                        template_ms: counts.template_ms,
+                        image_ms: counts.image_ms,
+                        prompt_ms: counts.prompt_ms,
                         first_token_ms: first.unwrap_or(total_ms),
                         total_ms,
                     })
                 });
                 match result {
                     Ok(report) => Reply::Done { job, report },
+                    Err(failure) => Reply::Failed { failure },
+                }
+            }
+            Request::Count { job } => {
+                let stop = || cancelled.load(Ordering::Acquire) == job;
+                match count(model.as_mut(), &body, &stop) {
+                    Ok(counts) => {
+                        counted = counts;
+                        Reply::Counted { job }
+                    }
                     Err(failure) => Reply::Failed { failure },
                 }
             }
@@ -202,9 +226,30 @@ pub fn serve<L: Loader>(
             // Taken by the reader.
             Request::Cancel { .. } => continue,
         };
-        wire::write(&mut output, &reply, &[])?;
+        wire::write(&mut output, &reply, &counted)?;
     }
     Ok(())
+}
+
+/// One little-endian token count for each line of `text`.
+fn count(
+    model: Option<&mut impl Model>,
+    text: &[u8],
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, Failure> {
+    let model = model.ok_or(Failure::Request)?;
+    let lines = std::str::from_utf8(text)
+        .ok()
+        .filter(|lines| count_usable(lines))
+        .ok_or(Failure::Request)?;
+    let mut counts = Vec::new();
+    for line in lines.split_inclusive('\n') {
+        if stop() {
+            return Err(Failure::Cancelled);
+        }
+        counts.extend_from_slice(&model.count(line)?.to_le_bytes());
+    }
+    Ok(counts)
 }
 
 fn millis(since: Instant) -> u64 {
@@ -215,11 +260,17 @@ fn millis(since: Instant) -> u64 {
 mod tests {
     use std::os::unix::net::UnixStream;
 
+    use agent_core::vision::MAX_VISION_COUNT_LINES;
+
     use super::*;
 
     struct Fake;
 
     impl Model for Fake {
+        fn count(&mut self, line: &str) -> Result<u32, Failure> {
+            Ok(line.chars().count() as u32)
+        }
+
         fn answer(
             &mut self,
             job: &Job<'_>,
@@ -233,6 +284,9 @@ mod tests {
                 prompt_tokens: 5,
                 output_tokens: 1,
                 truncated: false,
+                template_ms: 1,
+                image_ms: 2,
+                prompt_ms: 3,
             })
         }
     }
@@ -324,6 +378,10 @@ mod tests {
         assert_eq!((report.sent_width, report.sent_height), (64, 32));
         assert_eq!((report.image_tokens, report.prompt_tokens), (2, 5));
         assert_eq!((report.output_tokens, report.truncated), (1, false));
+        assert_eq!(
+            (report.template_ms, report.image_ms, report.prompt_ms),
+            (1, 2, 3)
+        );
 
         // A short body, an unusable size and an unloaded model are refused.
         send(&mut host, &observe(3, 64), &FRAME[..100]);
@@ -335,6 +393,57 @@ mod tests {
         send(&mut host, &observe(5, 64), &FRAME);
         assert_eq!(reply(&mut host), failed(Failure::Request));
         send(&mut host, &Request::Shutdown, &[]);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn lines_are_counted_by_a_loaded_model() {
+        let (mut host, worker) = start(Duration::from_secs(5));
+        let lines = "ab\nété\n".as_bytes();
+        send(&mut host, &Request::Count { job: 1 }, lines);
+        assert_eq!(reply(&mut host), failed(Failure::Request));
+        send(&mut host, &load("model"), &[]);
+        assert_eq!(reply(&mut host).0, Reply::Loaded);
+        send(&mut host, &Request::Count { job: 2 }, lines);
+        let counts = [3u32, 4].map(u32::to_le_bytes).concat();
+        assert_eq!(reply(&mut host), (Reply::Counted { job: 2 }, counts));
+        // Unfinished, undecodable and excessive texts are refused.
+        let many = "\n".repeat(MAX_VISION_COUNT_LINES + 1);
+        for (job, refused) in [&b""[..], b"open", b"\xff\n", many.as_bytes()]
+            .into_iter()
+            .enumerate()
+        {
+            send(
+                &mut host,
+                &Request::Count {
+                    job: job as u64 + 3,
+                },
+                refused,
+            );
+            assert_eq!(reply(&mut host), failed(Failure::Request), "{job}");
+        }
+        send(&mut host, &Request::Cancel { job: 9 }, &[]);
+        send(&mut host, &Request::Count { job: 9 }, lines);
+        assert_eq!(reply(&mut host), failed(Failure::Cancelled));
+        drop(host);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_prompt_with_control_characters_never_reaches_the_model() {
+        let (mut host, worker) = start(Duration::from_secs(5));
+        send(&mut host, &load("model"), &[]);
+        assert_eq!(reply(&mut host).0, Reply::Loaded);
+        for (job, text) in ["a\u{0}b", "a\rb", ""].into_iter().enumerate() {
+            let mut request = observe(job as u64 + 1, 64);
+            let Request::Observe { prompt, .. } = &mut request else {
+                unreachable!()
+            };
+            *prompt = text.into();
+            send(&mut host, &request, &FRAME);
+            assert_eq!(reply(&mut host), failed(Failure::Request), "{text:?}");
+        }
+        drop(host);
         worker.join().unwrap().unwrap();
     }
 

@@ -261,7 +261,7 @@ mod tests {
         },
         inference::Cancellation,
         live::{ChannelBounds, LiveSessionOffer},
-        vision::{VisionFrame, VisionPixels},
+        vision::{LineTokens, VisionFrame, VisionPixels},
     };
 
     use agent_vision_worker::host::{ModelFiles, VisionWorker};
@@ -315,6 +315,17 @@ mod tests {
     impl VisionRuntime for Fake {
         fn model_id(&self) -> &str {
             "stand-in-vision"
+        }
+
+        fn count_line_tokens(
+            &mut self,
+            lines: &str,
+            _: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<LineTokens> {
+            Ok(LineTokens {
+                counts: lines.lines().map(|_| 1).collect(),
+                load_ms: 0,
+            })
         }
 
         fn observe(

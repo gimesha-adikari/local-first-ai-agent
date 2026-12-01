@@ -27,6 +27,7 @@ mod linux {
     use agent_core::{
         inference::{ErrorCode, InferenceError, Result},
         vision::{
+            LineTokens, MAX_VISION_COUNT_BYTES, MAX_VISION_COUNT_LINES, MAX_VISION_PROMPT_BYTES,
             VisionFrame, VisionPixels, VisionReport, VisionRequest, VisionRuntime, wire::Failure,
         },
     };
@@ -88,6 +89,20 @@ mod linux {
     }
 
     impl Model for FakeModel {
+        /// A line's length stands in for its tokens.
+        fn count(&mut self, line: &str) -> std::result::Result<u32, Failure> {
+            match line {
+                "crash\n" => std::process::abort(),
+                "hang\n" => loop {
+                    thread::sleep(Duration::from_secs(1));
+                },
+                "slow\n" => thread::sleep(Duration::from_millis(20)),
+                "fail\n" => return Err(Failure::Inference),
+                _ => {}
+            }
+            Ok(line.len() as u32)
+        }
+
         fn answer(
             &mut self,
             job: &Job<'_>,
@@ -123,6 +138,7 @@ mod linux {
                 prompt_tokens: 9,
                 output_tokens: 2,
                 truncated: false,
+                ..Default::default()
             })
         }
     }
@@ -349,10 +365,75 @@ mod linux {
         assert_eq!(worker.process_id(), None);
     }
 
+    fn count(worker: &mut VisionWorker, lines: &str) -> Result<LineTokens> {
+        worker.count_line_tokens(lines, &mut || Ok(()))
+    }
+
+    fn lines_are_counted_on_the_helper_that_answers() {
+        let mut worker = worker();
+        let counted = count(&mut worker, "ab\n\nmulti é\n").unwrap();
+        assert_eq!(counted.counts, [3, 1, 9]);
+        let first = worker.process_id().unwrap();
+        let again = count(&mut worker, "x\n").unwrap();
+        assert_eq!((again.counts, again.load_ms), (vec![2], 0));
+        // The job that follows needs no second load.
+        assert_eq!(answered(&mut worker), first);
+        // The largest count the helper accepts.
+        let most = "y\n".repeat(MAX_VISION_COUNT_LINES);
+        assert_eq!(
+            count(&mut worker, &most).unwrap().counts,
+            vec![2; MAX_VISION_COUNT_LINES]
+        );
+        assert_eq!(worker.process_id(), Some(first));
+    }
+
+    fn unusable_counts_are_refused_before_any_process() {
+        let mut worker = worker();
+        let many = "\n".repeat(MAX_VISION_COUNT_LINES + 1);
+        let long = format!("{}\n", "x".repeat(MAX_VISION_COUNT_BYTES));
+        for lines in ["", "no break", many.as_str(), long.as_str()] {
+            assert_eq!(
+                count(&mut worker, lines).unwrap_err().code,
+                ErrorCode::InvalidConfig
+            );
+        }
+        assert_eq!(worker.process_id(), None);
+    }
+
+    fn a_count_stops_when_cancelled_and_keeps_the_helper() {
+        let mut worker = worker();
+        let first = answered(&mut worker);
+        let lines = "slow\n".repeat(200);
+        let started = Instant::now();
+        let result = worker.count_line_tokens(&lines, &mut || {
+            (started.elapsed() < Duration::from_millis(100))
+                .then_some(())
+                .ok_or_else(|| InferenceError::new(ErrorCode::Cancelled, "stopped"))
+        });
+        assert_eq!(result.unwrap_err().message, "stopped");
+        assert!(started.elapsed() < Duration::from_millis(700));
+        assert_eq!(worker.process_id(), Some(first));
+        assert_eq!(answered(&mut worker), first);
+    }
+
+    fn a_count_that_fails_hangs_or_crashes_ends_the_helper() {
+        for (line, code) in [
+            ("fail\n", ErrorCode::GenerationFailed),
+            ("hang\n", ErrorCode::TimedOut),
+            ("crash\n", ErrorCode::WorkerStopped),
+        ] {
+            let mut worker = worker();
+            let first = answered(&mut worker);
+            assert_eq!(count(&mut worker, line).unwrap_err().code, code, "{line}");
+            assert!(!alive(first));
+            answered(&mut worker);
+        }
+    }
+
     fn unusable_requests_are_refused_before_any_process() {
         let mut worker = worker();
-        let long = "x".repeat(5000);
-        for prompt in ["", long.as_str()] {
+        let long = "x".repeat(MAX_VISION_PROMPT_BYTES + 1);
+        for prompt in ["", long.as_str(), "bell\u{7}"] {
             assert_eq!(code(ask(&mut worker, prompt).0), ErrorCode::InvalidConfig);
         }
         assert_eq!(worker.process_id(), None);
@@ -456,6 +537,22 @@ mod linux {
             (
                 "a_job_stopped_before_it_starts_spawns_nothing",
                 a_job_stopped_before_it_starts_spawns_nothing,
+            ),
+            (
+                "lines_are_counted_on_the_helper_that_answers",
+                lines_are_counted_on_the_helper_that_answers,
+            ),
+            (
+                "unusable_counts_are_refused_before_any_process",
+                unusable_counts_are_refused_before_any_process,
+            ),
+            (
+                "a_count_stops_when_cancelled_and_keeps_the_helper",
+                a_count_stops_when_cancelled_and_keeps_the_helper,
+            ),
+            (
+                "a_count_that_fails_hangs_or_crashes_ends_the_helper",
+                a_count_that_fails_hangs_or_crashes_ends_the_helper,
             ),
             (
                 "unusable_requests_are_refused_before_any_process",

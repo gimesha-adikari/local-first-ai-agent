@@ -24,9 +24,9 @@ use std::{
 use agent_core::{
     inference::{ErrorCode, InferenceError, Result},
     vision::{
-        MAX_VISION_ANSWER_BYTES, MAX_VISION_ANSWER_TOKENS, MAX_VISION_LONGEST_SIDE,
-        MAX_VISION_PROMPT_BYTES, MIN_VISION_LONGEST_SIDE, VisionReport, VisionRequest,
-        VisionRuntime,
+        LineTokens, MAX_VISION_ANSWER_BYTES, MAX_VISION_ANSWER_TOKENS, MAX_VISION_COUNT_LINES,
+        MAX_VISION_LONGEST_SIDE, MIN_VISION_LONGEST_SIDE, VisionReport, VisionRequest,
+        VisionRuntime, count_usable, prompt_usable,
         wire::{self, Decoder, Failure, Reply, Request},
     },
 };
@@ -42,6 +42,8 @@ pub const JOB_TIMEOUT: Duration = Duration::from_secs(90);
 /// Image encoding cannot be interrupted any other way.
 pub const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(5);
+// Every count fits in one reply.
+const _: () = assert!(MAX_VISION_COUNT_LINES * 4 <= MAX_VISION_ANSWER_BYTES);
 
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -239,6 +241,87 @@ impl VisionWorker {
         }
     }
 
+    /// Token counts for each line, on a loaded helper.
+    fn counting(
+        &mut self,
+        running: &mut Running,
+        lines: &str,
+        replied: &mut bool,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> std::result::Result<Vec<u32>, Stop> {
+        self.jobs += 1;
+        let job = self.jobs;
+        let deadline = Instant::now() + self.limits.job;
+        running.send(&Request::Count { job }, lines.as_bytes(), deadline, check)?;
+        let (reply, body) = match running.receive(deadline, check) {
+            Ok(received) => received,
+            Err(Stop::Caller(error)) => return Err(self.cancel(running, job, error)),
+            Err(stop) => return Err(stop),
+        };
+        *replied = true;
+        match reply {
+            Reply::Counted { job: answered }
+                if answered == job && body.len() == lines.split_inclusive('\n').count() * 4 =>
+            {
+                Ok(body
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&count| u32::from_le_bytes(count))
+                    .collect())
+            }
+            Reply::Failed { failure } => Err(Stop::Failed(failure)),
+            _ => Err(Stop::Broken),
+        }
+    }
+
+    /// Run `job` on the kept helper, or on a new one, and keep the helper if
+    /// it can be trusted afterwards. Also returns how long loading took.
+    fn on_helper<T>(
+        &mut self,
+        check: &mut dyn FnMut() -> Result<()>,
+        mut job: impl FnMut(
+            &mut Self,
+            &mut Running,
+            &mut bool,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> std::result::Result<T, Stop>,
+    ) -> Result<(T, u64)> {
+        check()?;
+        loop {
+            let mut kept = self.running.take();
+            if kept.as_mut().is_some_and(Running::exited) {
+                kept = None;
+            }
+            let reused = kept.is_some();
+            let started = Instant::now();
+            let mut running = match kept {
+                Some(running) => running,
+                None => self.start(check).map_err(Stop::error)?,
+            };
+            let load_ms = if reused {
+                0
+            } else {
+                started.elapsed().as_millis() as u64
+            };
+            let mut replied = false;
+            match job(self, &mut running, &mut replied, check) {
+                Ok(done) => {
+                    self.running = Some(running);
+                    return Ok((done, load_ms));
+                }
+                Err(stop @ Stop::Cancelled(_)) => {
+                    self.running = Some(running);
+                    return Err(stop.error());
+                }
+                // A kept helper can reach its idle limit as a job is sent.
+                // It exits cleanly without a word; ask a new one once.
+                Err(Stop::Broken) if reused && !replied && retired(&mut running) => {}
+                Err(stop) => return Err(stop.error()),
+            }
+        }
+    }
+
     /// Ask the helper to stop. It is kept only if it confirms in time.
     fn cancel(&self, running: &mut Running, job: u64, error: InferenceError) -> Stop {
         let deadline = Instant::now() + self.limits.cancel_grace;
@@ -248,7 +331,10 @@ impl VisionWorker {
             .is_ok()
         {
             while let Ok((reply, _)) = running.receive(deadline, &mut go_on) {
-                if matches!(reply, Reply::Done { .. } | Reply::Failed { .. }) {
+                if matches!(
+                    reply,
+                    Reply::Done { .. } | Reply::Counted { .. } | Reply::Failed { .. }
+                ) {
                     return Stop::Cancelled(error);
                 }
             }
@@ -376,8 +462,7 @@ fn retry(error: &io::Error) -> bool {
 }
 
 fn usable(request: &VisionRequest<'_>) -> bool {
-    !request.prompt.is_empty()
-        && request.prompt.len() <= MAX_VISION_PROMPT_BYTES
+    prompt_usable(request.prompt)
         && (1..=MAX_VISION_ANSWER_TOKENS).contains(&request.max_tokens)
         && (MIN_VISION_LONGEST_SIDE..=MAX_VISION_LONGEST_SIDE).contains(&request.longest_side)
 }
@@ -385,6 +470,23 @@ fn usable(request: &VisionRequest<'_>) -> bool {
 impl VisionRuntime for VisionWorker {
     fn model_id(&self) -> &str {
         &self.files.id
+    }
+
+    fn count_line_tokens(
+        &mut self,
+        lines: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<LineTokens> {
+        if !count_usable(lines) {
+            return Err(InferenceError::new(
+                ErrorCode::InvalidConfig,
+                "This screen text is outside the vision model's limits.",
+            ));
+        }
+        let (counts, load_ms) = self.on_helper(check, |worker, running, replied, check| {
+            worker.counting(running, lines, replied, check)
+        })?;
+        Ok(LineTokens { counts, load_ms })
     }
 
     fn observe(
@@ -399,39 +501,10 @@ impl VisionRuntime for VisionWorker {
                 "This screen question is outside the vision model's limits.",
             ));
         }
-        check()?;
-        loop {
-            let mut kept = self.running.take();
-            if kept.as_mut().is_some_and(Running::exited) {
-                kept = None;
-            }
-            let reused = kept.is_some();
-            let started = Instant::now();
-            let mut running = match kept {
-                Some(running) => running,
-                None => self.start(check).map_err(Stop::error)?,
-            };
-            let load_ms = if reused {
-                0
-            } else {
-                started.elapsed().as_millis() as u64
-            };
-            let mut replied = false;
-            match self.job(&mut running, request, &mut replied, check, on_text) {
-                Ok(report) => {
-                    self.running = Some(running);
-                    return Ok(VisionReport { load_ms, ..report });
-                }
-                Err(stop @ Stop::Cancelled(_)) => {
-                    self.running = Some(running);
-                    return Err(stop.error());
-                }
-                // A kept helper can reach its idle limit as a job is sent.
-                // It exits cleanly without a word; ask a new one once.
-                Err(Stop::Broken) if reused && !replied && retired(&mut running) => {}
-                Err(stop) => return Err(stop.error()),
-            }
-        }
+        let (report, load_ms) = self.on_helper(check, |worker, running, replied, check| {
+            worker.job(running, request, replied, check, on_text)
+        })?;
+        Ok(VisionReport { load_ms, ..report })
     }
 }
 

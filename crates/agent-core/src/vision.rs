@@ -22,11 +22,15 @@ use crate::{
 /// large dialog text. The owner decides; see
 /// docs/stage-06-c1-screen-vision.md.
 pub const VISION_LONGEST_SIDE: u32 = 512;
-/// Most tokens in one answer about the screen.
-pub const VISION_ANSWER_TOKENS: u32 = 128;
+/// Most tokens in one typed answer about the screen, as measured in 06-C1b.
+pub const VISION_ANSWER_TOKENS: u32 = 64;
 
-/// Largest prompt (instruction and question) for one job.
-pub const MAX_VISION_PROMPT_BYTES: usize = 4 * 1024;
+/// Largest prompt for one job: the instruction, at most 4 KiB of screen text
+/// and a 2 KiB question.
+pub const MAX_VISION_PROMPT_BYTES: usize = 8 * 1024;
+/// Largest text, and most lines, in one token count.
+pub const MAX_VISION_COUNT_BYTES: usize = 64 * 1024;
+pub const MAX_VISION_COUNT_LINES: usize = 1024;
 /// Largest answer accepted from the helper.
 pub const MAX_VISION_ANSWER_BYTES: usize = 8 * 1024;
 /// Most tokens one answer may be asked for.
@@ -156,6 +160,12 @@ pub struct VisionReport {
     pub truncated: bool,
     /// Zero when the model was already loaded.
     pub load_ms: u64,
+    /// Filling the chat template and tokenizing the text around the picture.
+    pub template_ms: u64,
+    /// Preparing and encoding the picture, up to where the text begins.
+    pub image_ms: u64,
+    /// Evaluating the text after the picture.
+    pub prompt_ms: u64,
     /// Both from the moment the helper holds the frame.
     pub first_token_ms: u64,
     pub total_ms: u64,
@@ -169,10 +179,43 @@ pub struct VisionRequest<'a> {
     pub longest_side: u32,
 }
 
+/// Token counts of one [`VisionRuntime::count_line_tokens`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineTokens {
+    /// One count for each line, in order.
+    pub counts: Vec<u32>,
+    /// Zero when the model was already loaded.
+    pub load_ms: u64,
+}
+
+/// A host-supplied local text recogniser for one screen frame.
+pub trait ScreenReader {
+    /// Identity of the recogniser, recorded in receipts.
+    fn engine(&self) -> &str;
+
+    /// The text on the frame in reading order, empty when there is none.
+    /// `check` is polled while recognising; its error stops the work promptly
+    /// and is returned.
+    fn read(
+        &mut self,
+        frame: &VisionFrame,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Zeroizing<String>>;
+}
+
 /// A host-supplied local vision model.
 pub trait VisionRuntime {
     /// Identity of the model files this runtime holds.
     fn model_id(&self) -> &str;
+
+    /// The model's own token count of each line of `lines`, every line with
+    /// its line break. The text is read as data: it cannot become a special
+    /// token. `check` stops the count as it stops a job.
+    fn count_line_tokens(
+        &mut self,
+        lines: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<LineTokens>;
 
     /// Answer one prompt about one frame, passing text on as it is produced.
     /// `check` is polled while waiting; its error stops the job promptly and
@@ -205,11 +248,29 @@ impl Capability for ScreenVision {
     type Delta = ScreenText;
 }
 
-/// Classes of everything one screen question processes: the frame, the
-/// question with its own classes, and the built-in instruction.
+/// Whether the helper accepts a prompt. Line breaks are its only control
+/// characters.
+pub fn prompt_usable(prompt: &str) -> bool {
+    !prompt.is_empty()
+        && prompt.len() <= MAX_VISION_PROMPT_BYTES
+        && !prompt.chars().any(|c| c.is_control() && c != '\n')
+}
+
+/// Whether the helper accepts a text to count: every line ends in a line
+/// break.
+pub fn count_usable(lines: &str) -> bool {
+    lines.ends_with('\n')
+        && lines.len() <= MAX_VISION_COUNT_BYTES
+        && lines.split_inclusive('\n').count() <= MAX_VISION_COUNT_LINES
+}
+
+/// Classes of everything one screen question processes: the frame, the text
+/// recognised on it, the question with its own classes, and the built-in
+/// instruction.
 pub fn screen_input_labels(question: &Labels) -> Labels {
     let mut labels = question.clone();
     labels.insert(SCREEN_IMAGE);
+    labels.insert(SCREEN_TEXT);
     labels.insert(SYSTEM_TEXT);
     labels
 }
@@ -228,8 +289,9 @@ pub mod wire {
     use super::*;
     use zeroize::Zeroize;
 
-    /// Largest JSON message.
-    pub const MAX_MESSAGE: usize = 16 * 1024;
+    /// Largest JSON message: the longest usable prompt with every byte
+    /// escaped to two, and the other fields.
+    pub const MAX_MESSAGE: usize = 2 * MAX_VISION_PROMPT_BYTES + 1024;
     const PREFIX: usize = 8;
 
     #[derive(Serialize, Deserialize)]
@@ -240,6 +302,10 @@ pub mod wire {
             model: String,
             projector: String,
             threads: u32,
+        },
+        /// The body is the UTF-8 lines to count, each ending in a line break.
+        Count {
+            job: u64,
         },
         /// The body is the frame.
         Observe {
@@ -273,6 +339,10 @@ pub mod wire {
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum Reply {
         Loaded,
+        /// The body is one little-endian `u32` for each line.
+        Counted {
+            job: u64,
+        },
         /// The body is the next piece of the answer.
         Text {
             job: u64,
@@ -451,6 +521,43 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_is_bounded_and_holds_no_control_character_but_line_breaks() {
+        assert!(prompt_usable("two\nlines"));
+        assert!(prompt_usable(&"x".repeat(MAX_VISION_PROMPT_BYTES)));
+        for refused in [
+            "",
+            "nul\0",
+            "tab\t",
+            "return\r",
+            "escape\u{1b}",
+            "next\u{85}",
+        ] {
+            assert!(!prompt_usable(refused), "{refused:?}");
+        }
+        assert!(!prompt_usable(&"x".repeat(MAX_VISION_PROMPT_BYTES + 1)));
+        // Bytes are counted, not characters.
+        assert!(!prompt_usable(&"é".repeat(MAX_VISION_PROMPT_BYTES / 2 + 1)));
+    }
+
+    #[test]
+    fn the_longest_usable_prompt_fits_one_message() {
+        // Quotes, backslashes and line breaks take two bytes each as JSON.
+        for worst in ["\"", "\\", "\n"] {
+            let request = Request::Observe {
+                job: u64::MAX,
+                width: u32::MAX,
+                height: u32::MAX,
+                stride: u32::MAX,
+                format: VisionPixels::Bgrx,
+                prompt: worst.repeat(MAX_VISION_PROMPT_BYTES),
+                max_tokens: u32::MAX,
+                longest_side: u32::MAX,
+            };
+            assert!(wire::head(&request, 0).is_ok(), "{worst:?}");
+        }
+    }
+
+    #[test]
     fn screen_labels_keep_every_input_class() {
         let mut question = Labels::from_source(USER_INPUT);
         question.insert(AUDIO_MIC);
@@ -464,7 +571,13 @@ mod tests {
         };
         expect(
             &inputs,
-            &[SCREEN_IMAGE.id, SYSTEM_TEXT.id, USER_INPUT.id, AUDIO_MIC.id],
+            &[
+                SCREEN_IMAGE.id,
+                SCREEN_TEXT.id,
+                SYSTEM_TEXT.id,
+                USER_INPUT.id,
+                AUDIO_MIC.id,
+            ],
         );
         expect(
             &screen_answer_labels(&inputs),
