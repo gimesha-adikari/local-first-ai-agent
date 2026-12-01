@@ -12,12 +12,23 @@ use std::{cmp::Reverse, collections::HashSet};
 use agent_core::vision::{MAX_VISION_COUNT_BYTES, MAX_VISION_COUNT_LINES, MAX_VISION_PROMPT_BYTES};
 use zeroize::Zeroizing;
 
-/// Vision-model tokens of screen text, counted line by line with each line's
-/// break. The break that ends the text is allowed on top, as measured in
-/// 06-C1b.
-pub(crate) const SELECTION_TOKENS: u32 = 600;
-/// Most bytes of screen text in a prompt, whatever its script.
-pub(crate) const MAX_SELECTION_BYTES: usize = 4 * 1024;
+/// The budget: vision-model tokens of screen text, counted line by line with
+/// each line's break. The break that ends the text is allowed on top, as
+/// measured in 06-C1b. In 06-C2a2 this was the largest of 800, 1000 and 1200
+/// that kept a question about a dense screen within a 10 s median and 12 s at
+/// worst.
+pub(crate) const SELECTION_TOKENS: u32 = 1200;
+/// Most bytes of screen text, whatever its script: 4 KiB for every 600
+/// tokens. A question may leave less room in the prompt; see [`byte_cap`].
+pub(crate) const MAX_SELECTION_BYTES: usize = SELECTION_TOKENS as usize * 4096 / 600;
+/// A line sharing this many distinct words with the question is a good match.
+const GOOD_MATCH: usize = 2;
+/// Lines taken together when the budget is spread over a screen, so that a
+/// label keeps its neighbours.
+const BLOCK_LINES: usize = 4;
+/// Introduces the screen's text in the prompt.
+const HEADING: &str = "Text read from the screen:\n";
+const ASKED: &str = "Question: ";
 
 /// Words that say nothing about which line answers a question.
 const STOPWORDS: [&str; 33] = [
@@ -93,23 +104,91 @@ pub(crate) struct Selection {
     pub lines: u32,
     /// The sum of the chosen lines' token counts.
     pub tokens: u32,
-    /// Some line shared a word with the question. Otherwise the lines are the
-    /// first that fit, from the top.
+    /// Some line shared a word with the question.
     pub matched: bool,
+    /// Every line was chosen.
+    pub whole: bool,
+}
+
+/// Most bytes of screen text for this question: [`MAX_SELECTION_BYTES`], or
+/// what the instruction and the question leave of the largest prompt.
+pub(crate) fn byte_cap(question: &str) -> usize {
+    let around = INSTRUCTION.len() + 1 + HEADING.len() + ASKED.len() + question.len();
+    MAX_SELECTION_BYTES.min(MAX_VISION_PROMPT_BYTES.saturating_sub(around))
+}
+
+/// The lines taken so far, and what they cost.
+struct Budget<'a> {
+    lines: &'a [&'a str],
+    counts: &'a [u32],
+    chosen: Vec<bool>,
+    tokens: u32,
+    bytes: usize,
+    most_tokens: u32,
+    most_bytes: usize,
+}
+
+impl Budget<'_> {
+    /// Take line `at` if it stays within these limits.
+    fn take_within(&mut self, at: usize, tokens: u32, bytes: usize) -> bool {
+        if self.chosen[at] {
+            return false;
+        }
+        let total = self.tokens.saturating_add(self.counts[at]);
+        let length = self.bytes + self.lines[at].len() + 1;
+        let fits = total <= tokens && length <= bytes;
+        if fits {
+            self.chosen[at] = true;
+            (self.tokens, self.bytes) = (total, length);
+        }
+        fits
+    }
+
+    /// Take line `at` if it fits the budget.
+    fn take(&mut self, at: usize) {
+        self.take_within(at, self.most_tokens, self.most_bytes);
+    }
+
+    /// Spend what is left over the whole screen rather than its top: half of
+    /// it on the lines from the top, and the rest on blocks of lines further
+    /// down, in an order that keeps halving the gaps between the blocks taken.
+    fn spread(&mut self) {
+        let tokens = self.tokens + (self.most_tokens - self.tokens) / 2;
+        let bytes = self.bytes + (self.most_bytes - self.bytes) / 2;
+        for at in 0..self.lines.len() {
+            if !self.chosen[at] && !self.take_within(at, tokens, bytes) {
+                break;
+            }
+        }
+        let rest: Vec<usize> = (0..self.lines.len())
+            .filter(|&at| !self.chosen[at])
+            .collect();
+        let mut blocks: Vec<usize> = (0..rest.len().div_ceil(BLOCK_LINES)).collect();
+        // Ordered by the bits of its number read backwards: the first block,
+        // then the one half way up the numbers, then the quarters.
+        blocks.sort_by_key(|block| block.reverse_bits());
+        for block in blocks {
+            for &at in rest.iter().skip(block * BLOCK_LINES).take(BLOCK_LINES) {
+                self.take(at);
+            }
+        }
+    }
 }
 
 /// Choose among the lines of [`screen_lines`], given each line's token count
-/// in order. Lines sharing the most distinct words with the question come
-/// first, ties and lines sharing none in reading order; a line that does not
-/// fit is skipped. This is method C2 as measured in 06-C1b. `None` unless
-/// there is one count for each line.
+/// in order. A text that fits the budget is chosen whole. Otherwise the lines
+/// sharing distinct words with the question come first, those sharing more
+/// before those sharing fewer, ties in reading order. When one of them shares
+/// at least two, the rest of the budget is filled from the top, as measured in
+/// 06-C1b; when none does, it is spread over the whole screen. A line that
+/// does not fit is skipped. `None` unless there is one count for each line.
 pub(crate) fn select(lines: &str, counts: &[u32], question: &str) -> Option<Selection> {
     let lines: Vec<&str> = lines.lines().collect();
     if lines.len() != counts.len() {
         return None;
     }
-    let question = Zeroizing::new(question.to_lowercase());
-    let asked: HashSet<&str> = words(&question)
+    let asked = Zeroizing::new(question.to_lowercase());
+    let asked: HashSet<&str> = words(&asked)
         .filter(|word| !STOPWORDS.contains(word))
         .map(stem)
         .collect();
@@ -124,21 +203,36 @@ pub(crate) fn select(lines: &str, counts: &[u32], question: &str) -> Option<Sele
             shared.len()
         })
         .collect();
-    let mut order: Vec<usize> = (0..lines.len()).collect();
-    order.sort_by_key(|&at| (Reverse(scores[at]), at));
-    let mut chosen = vec![false; lines.len()];
-    let (mut tokens, mut bytes) = (0_u32, 0);
-    for at in order {
-        let total = tokens.saturating_add(counts[at]);
-        let length = bytes + lines[at].len() + 1;
-        if total <= SELECTION_TOKENS + 1 && length <= MAX_SELECTION_BYTES {
-            chosen[at] = true;
-            (tokens, bytes) = (total, length);
+    let mut budget = Budget {
+        lines: &lines,
+        counts,
+        chosen: vec![false; lines.len()],
+        tokens: 0,
+        bytes: 0,
+        most_tokens: SELECTION_TOKENS + 1,
+        most_bytes: byte_cap(question),
+    };
+    let all_tokens = counts.iter().fold(0_u32, |sum, &n| sum.saturating_add(n));
+    let all_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+    if all_tokens <= budget.most_tokens && all_bytes <= budget.most_bytes {
+        (0..lines.len()).for_each(|at| budget.take(at));
+    } else {
+        let mut matching: Vec<usize> = (0..lines.len()).filter(|&at| scores[at] > 0).collect();
+        matching.sort_by_key(|&at| (Reverse(scores[at]), at));
+        matching.into_iter().for_each(|at| budget.take(at));
+        if scores.iter().all(|&score| score < GOOD_MATCH) {
+            budget.spread();
+        } else {
+            (0..lines.len()).for_each(|at| budget.take(at));
         }
     }
-    let mut text = Zeroizing::new(String::with_capacity(bytes));
+    let mut text = Zeroizing::new(String::with_capacity(budget.bytes));
     let mut kept = 0;
-    for (line, _) in lines.iter().zip(&chosen).filter(|(_, chosen)| **chosen) {
+    for (line, _) in lines
+        .iter()
+        .zip(&budget.chosen)
+        .filter(|(_, chosen)| **chosen)
+    {
         text.push_str(line);
         text.push('\n');
         kept += 1;
@@ -146,8 +240,9 @@ pub(crate) fn select(lines: &str, counts: &[u32], question: &str) -> Option<Sele
     Some(Selection {
         text,
         lines: kept,
-        tokens,
+        tokens: budget.tokens,
         matched: scores.iter().any(|&score| score > 0),
+        whole: kept as usize == lines.len(),
     })
 }
 
@@ -159,10 +254,10 @@ pub(crate) fn screen_prompt(text: &str, question: &str) -> Zeroizing<String> {
     prompt.push_str(INSTRUCTION);
     prompt.push('\n');
     if !text.is_empty() {
-        prompt.push_str("Text read from the screen:\n");
+        prompt.push_str(HEADING);
         prompt.push_str(text);
     }
-    prompt.push_str("Question: ");
+    prompt.push_str(ASKED);
     prompt.extend(question.chars().filter_map(cleaned));
     prompt
 }
@@ -213,6 +308,61 @@ mod tests {
         assert!(bounded.len() > MAX_VISION_COUNT_BYTES - 1002);
     }
 
+    /// Half and a tenth of the budget, so that these tests hold for any.
+    const HALF: u32 = SELECTION_TOKENS / 2;
+    const TENTH: u32 = SELECTION_TOKENS / 10;
+
+    /// Numbered lines of one cost, `special` ones replaced, and the numbers
+    /// of those chosen for the question.
+    fn numbered(count: usize, special: &[(usize, &str)], question: &str) -> Vec<usize> {
+        let lines: Vec<String> = (0..count)
+            .map(|at| {
+                special
+                    .iter()
+                    .find(|(line, _)| *line == at)
+                    .map_or_else(|| format!("row{at}"), |(_, text)| format!("row{at} {text}"))
+            })
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let selection = chosen(&lines, |_| TENTH, question);
+        assert!(!selection.whole);
+        selection
+            .text
+            .lines()
+            .map(|line| {
+                let number = line.split_whitespace().next().unwrap();
+                number.strip_prefix("row").unwrap().parse().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_that_fits_the_budget_is_sent_whole_whatever_is_asked() {
+        let lines = ["port a", "other", "port invoice", "last"];
+        for question in ["unrelated?", "port invoice?"] {
+            let all = chosen(&lines, |_| 1, question);
+            assert!(all.whole, "{question}");
+            assert_eq!(all.text.as_str(), "port a\nother\nport invoice\nlast\n");
+            assert_eq!((all.lines, all.tokens), (4, 4));
+            assert_eq!(all.matched, question.starts_with("port"));
+        }
+        // The budget covers the text and its last line break, and no more.
+        let cost = |last: u32| move |line: &str| if line == "a" { SELECTION_TOKENS } else { last };
+        let all = chosen(&["a", "b"], cost(1), "q");
+        assert_eq!(
+            (all.whole, all.lines, all.tokens),
+            (true, 2, SELECTION_TOKENS + 1)
+        );
+        let one = chosen(&["a", "b"], cost(2), "q");
+        assert_eq!(
+            (one.whole, one.lines, one.tokens),
+            (false, 1, SELECTION_TOKENS)
+        );
+        let none = chosen(&["a", "b"], |_| u32::MAX, "q");
+        assert_eq!((none.lines, none.tokens, none.text.as_str()), (0, 0, ""));
+        assert!(!none.whole);
+    }
+
     #[test]
     fn lines_sharing_more_distinct_question_words_are_chosen_first() {
         let lines = [
@@ -224,13 +374,13 @@ mod tests {
         // Room for one line, then two. Repeats count once.
         let one = chosen(&lines, |_| SELECTION_TOKENS, "invoice amount?");
         assert_eq!(one.text.as_str(), "invoice amount due\n");
-        let two = chosen(&lines, |_| SELECTION_TOKENS / 2, "invoice amount?");
+        let two = chosen(&lines, |_| HALF, "invoice amount?");
         // Equal scores go to the earlier line; the result keeps reading order.
         assert_eq!(
             two.text.as_str(),
             "invoice invoice invoice\ninvoice amount due\n"
         );
-        assert_eq!((two.lines, two.tokens, two.matched), (2, 600, true));
+        assert_eq!((two.lines, two.tokens, two.matched), (2, 2 * HALF, true));
     }
 
     #[test]
@@ -256,47 +406,72 @@ mod tests {
 
     #[test]
     fn a_line_that_does_not_fit_is_skipped_and_later_lines_still_fill() {
-        let lines = ["port a", "port too big", "port b", "other"];
-        let cost = |line: &str| if line == "port too big" { 500 } else { 200 };
-        let chosen = chosen(&lines, cost, "port");
-        assert_eq!(chosen.text.as_str(), "port a\nport b\nother\n");
-        assert_eq!(chosen.tokens, 600);
+        let lines = ["port open a", "port open too big", "port open b", "other"];
+        let cost = |line: &str| match line {
+            "port open too big" => 7 * TENTH,
+            "other" => TENTH,
+            _ => 4 * TENTH,
+        };
+        let chosen = chosen(&lines, cost, "port open");
+        assert_eq!(chosen.text.as_str(), "port open a\nport open b\nother\n");
+        assert_eq!(chosen.tokens, 9 * TENTH);
     }
 
     #[test]
-    fn without_a_shared_word_the_text_is_read_from_the_top() {
-        let lines = ["first", "huge", "second", "third", "fourth"];
-        let cost = |line: &str| if line == "huge" { 602 } else { 200 };
-        let chosen = chosen(&lines, cost, "unrelated question?");
-        assert_eq!(chosen.text.as_str(), "first\nsecond\nthird\n");
-        assert!(!chosen.matched);
+    fn with_two_shared_words_on_a_line_the_rest_is_read_from_the_top() {
+        let found = numbered(40, &[(30, "port open")], "Which port is open?");
+        assert_eq!(found, [0, 1, 2, 3, 4, 5, 6, 7, 8, 30]);
     }
 
     #[test]
-    fn the_token_budget_covers_the_text_and_its_last_line_break() {
-        let lines = ["a", "b"];
-        let all = chosen(&lines, |line| if line == "a" { 600 } else { 1 }, "q");
-        assert_eq!((all.lines, all.tokens), (2, SELECTION_TOKENS + 1));
-        let one = chosen(&lines, |line| if line == "a" { 600 } else { 2 }, "q");
-        assert_eq!((one.lines, one.tokens), (1, 600));
-        let none = chosen(&lines, |_| u32::MAX, "q");
-        assert_eq!((none.lines, none.tokens, none.text.as_str()), (0, 0, ""));
+    fn without_a_good_match_the_budget_covers_the_whole_screen() {
+        // Half from the top; then blocks of four from what is left: the first,
+        // then the one furthest from those taken.
+        let found = numbered(40, &[], "unrelated question?");
+        assert_eq!(found, [0, 1, 2, 3, 4, 5, 6, 7, 8, 37]);
+        // A longer screen shows the order of the blocks: after the first of the
+        // 19 blocks from line 5 comes the seventeenth, far down.
+        let found = numbered(81, &[], "unrelated question?");
+        assert_eq!(found[..5], [0, 1, 2, 3, 4]);
+        assert_eq!(found[5..9], [5, 6, 7, 8]);
+        assert_eq!(found[9..], [69]);
+        // One shared word is not a good match: its line is sent first, and the
+        // rest is spread in the same way.
+        let found = numbered(40, &[(30, "port"), (31, "open")], "Which port is open?");
+        assert_eq!(found, [0, 1, 2, 3, 4, 5, 6, 7, 30, 31]);
+        let found = numbered(40, &[(20, "port")], "Which port is open?");
+        assert_eq!(found, [0, 1, 2, 3, 4, 5, 6, 7, 20, 37]);
     }
 
     #[test]
     fn the_byte_cap_counts_bytes_so_no_script_exceeds_it() {
         // Three bytes a character, and one token a line.
         let line = "ම".repeat(100);
-        let lines = vec![line.as_str(); 40];
-        let chosen = chosen(&lines, |_| 1, "q");
-        assert_eq!(chosen.lines as usize, MAX_SELECTION_BYTES / 301);
-        assert!(chosen.text.len() <= MAX_SELECTION_BYTES);
-        assert!(chosen.text.chars().count() < MAX_SELECTION_BYTES / 2);
+        let lines = vec![line.as_str(); 80];
+        for question in ["q".to_owned(), "?".repeat(MAX_SCREEN_QUESTION_BYTES)] {
+            let chosen = chosen(&lines, |_| 1, &question);
+            let cap = byte_cap(&question);
+            assert!(cap <= MAX_SELECTION_BYTES);
+            assert_eq!(chosen.lines as usize, cap / 301);
+            assert!(chosen.text.len() <= cap);
+            assert!(chosen.text.chars().count() < cap / 2);
+            // Bytes alone stop it, so it is not the whole text.
+            assert!(!chosen.whole);
+            assert!(prompt_usable(&screen_prompt(&chosen.text, &question)));
+        }
         // Exactly at the cap fits; a short line still fills what is left.
-        let big = "x".repeat(MAX_SELECTION_BYTES - 3);
+        let big = "x".repeat(byte_cap("q") - 3);
         let chosen = self::chosen(&[&big, "too long now", "y"], |_| 1, "q");
-        assert_eq!(chosen.text.len(), MAX_SELECTION_BYTES);
-        assert_eq!(chosen.lines, 2);
+        assert_eq!(chosen.text.len(), byte_cap("q"));
+        assert_eq!((chosen.lines, chosen.whole), (2, false));
+    }
+
+    #[test]
+    fn a_text_at_the_byte_cap_is_still_whole() {
+        let fits = "x".repeat(byte_cap("q") - 1);
+        let all = chosen(&[&fits], |_| 1, "q");
+        assert!(all.whole);
+        assert_eq!(all.text.len(), byte_cap("q"));
     }
 
     #[test]
@@ -324,9 +499,11 @@ mod tests {
 
     #[test]
     fn the_largest_prompt_is_one_the_helper_accepts() {
-        let line = "x".repeat(MAX_SELECTION_BYTES - 1);
-        let text = chosen(&[&line], |_| 1, "q");
+        // The longest question leaves the least room for the screen's text.
         let question = "?".repeat(MAX_SCREEN_QUESTION_BYTES);
+        let line = "x".repeat(byte_cap(&question) - 1);
+        let text = chosen(&[&line], |_| 1, &question);
+        assert_eq!(text.lines, 1);
         assert!(prompt_usable(&screen_prompt(&text.text, &question)));
     }
 }

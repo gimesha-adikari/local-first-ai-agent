@@ -62,9 +62,10 @@ pub struct ScreenTextUse {
     pub sent_bytes: u32,
     /// The sent lines' tokens, counted line by line.
     pub sent_tokens: u32,
-    /// Some line shared a word with the question. Otherwise the text was
-    /// taken from the top.
+    /// Some line shared a word with the question.
     pub matched: bool,
+    /// Every line read was sent. Otherwise lines were chosen.
+    pub whole: bool,
 }
 
 /// Whether the screen's text reached the model.
@@ -368,6 +369,7 @@ fn choose(
         sent_bytes: count(selection.text.len()),
         sent_tokens: selection.tokens,
         matched: selection.matched,
+        whole: selection.whole,
     };
     Ok((used, screen_prompt(&selection.text, asked)))
 }
@@ -470,7 +472,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        live::{LiveOpenError, LiveRequest},
+        live::{LiveOpenError, LiveRequest, screen_text::SELECTION_TOKENS},
         network::{Destination, Endpoint, Method, Outbound, Route},
         policy::{Denial, Session},
         tests::harness,
@@ -795,6 +797,7 @@ mod tests {
                 sent_bytes: ON_SCREEN.len() as u32 - 1,
                 sent_tokens: 3,
                 matched: true,
+                whole: true,
             })
         );
         assert_eq!(receipt.timings.load_ms, 7);
@@ -825,7 +828,8 @@ mod tests {
              port 5817\n",
         );
         let mut runtime = Fake::saying(&["5817"]);
-        runtime.tokens = |_| 300;
+        // Two of these lines fill the budget.
+        runtime.tokens = |_| SELECTION_TOKENS / 2;
         let (answer, _) = ask_reading(
             &engine,
             &session,
@@ -853,7 +857,10 @@ mod tests {
             (sent.lines_read, sent.lines_sent, sent.sent_bytes),
             (4, 2, 21)
         );
-        assert_eq!((sent.sent_tokens, sent.matched), (600, true));
+        assert_eq!(
+            (sent.sent_tokens, sent.matched, sent.whole),
+            (SELECTION_TOKENS / 2 * 2, true, false)
+        );
     }
 
     #[test]
