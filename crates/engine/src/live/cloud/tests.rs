@@ -396,6 +396,17 @@ fn phase(session: &CloudVoiceSession, expected: CloudVoicePhase) {
     until("the phase changes", || session.status().phase == expected);
 }
 
+#[test]
+fn an_open_session_counts_as_voice_for_screen_work() {
+    let engine = engine();
+    assert!(!engine.voice_turn_active());
+    let (session, _server) = connected(&engine, VoiceMode::Speakers);
+    assert!(engine.voice_turn_active());
+    session.stop();
+    closed(&session);
+    assert!(!engine.voice_turn_active());
+}
+
 /// `count` chunks of 20 ms of loud synthetic sound.
 fn speak(session: &CloudVoiceSession, count: usize) -> bool {
     let mut interrupted = false;

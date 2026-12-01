@@ -484,7 +484,8 @@ impl Engine {
         })
     }
 
-    /// Whether a voice turn is being transcribed, answered or spoken.
+    /// Whether a voice turn is being transcribed, answered or spoken, or a
+    /// cloud voice session is open.
     pub fn voice_turn_active(&self) -> bool {
         self.live_slots.voice_held()
     }
@@ -608,6 +609,7 @@ impl Engine {
         });
         // From here on the question gives way to a voice turn that starts.
         let Some(turn) = self.live_slots.yield_to_voice(cancellation.clone()) else {
+            self.free_to_look()?;
             return Err(voice_active());
         };
         let (reply, replies) = mpsc::channel();
@@ -623,17 +625,24 @@ impl Engine {
         match answered {
             Err(_) if turn.to_voice() => {
                 receipt.cancel_reason = Some(CancelReason::VoiceStarted);
-                Err(InferenceError::new(
-                    ErrorCode::Cancelled,
-                    "Stopped because a voice turn started. Ask again when it ends.",
-                )
-                .into())
+                let message = if self.live_slots.cloud_voice_held() {
+                    "Stopped because a cloud voice session started. Ask again after it ends."
+                } else {
+                    "Stopped because a voice turn started. Ask again when it ends."
+                };
+                Err(InferenceError::new(ErrorCode::Cancelled, message).into())
             }
             answered => answered,
         }
     }
 
     fn free_to_look(&self) -> std::result::Result<(), Unanswered> {
+        if self.live_slots.cloud_voice_held() {
+            return Err(refused(
+                AskRefusal::VoiceActive,
+                "A cloud voice session is on. Ask about your screen after it ends.",
+            ));
+        }
         if self.voice_turn_active() {
             return Err(voice_active());
         }

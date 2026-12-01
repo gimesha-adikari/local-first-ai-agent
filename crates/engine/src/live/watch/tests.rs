@@ -492,6 +492,24 @@ fn a_lost_model_is_loaded_again_only_after_the_voice_turn() {
 }
 
 #[test]
+fn the_screen_model_is_not_loaded_while_a_cloud_voice_session_is_on() {
+    let (loader, seen) = quick();
+    let watched = unshared(loader, LONG, LONG);
+    let cloud = watched
+        .engine
+        .live_slots
+        .claim_cloud_voice()
+        .unwrap_or_else(|_| panic!("the cloud voice slot is free"));
+    watched.watch.screen_shared();
+    until("waiting", || model(&watched) == ModelState::WaitingForVoice);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 0);
+    drop(cloud);
+    until("ready", || model(&watched) == ModelState::Ready);
+    assert_eq!(seen.loads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn watching_that_ends_while_preload_waits_for_voice_loads_nothing() {
     for how in ENDINGS {
         let (loader, seen) = quick();

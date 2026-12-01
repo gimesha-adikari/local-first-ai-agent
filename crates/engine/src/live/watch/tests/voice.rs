@@ -379,3 +379,39 @@ fn a_voice_turn_that_starts_while_the_screen_settles_refuses_the_question() {
     });
     assert_eq!(stage.seen.asked.load(Ordering::SeqCst), 0);
 }
+
+const CLOUD_STOPPED: &str =
+    "Stopped because a cloud voice session started. Ask again after it ends.";
+const CLOUD_ON: &str = "A cloud voice session is on. Ask about your screen after it ends.";
+
+#[test]
+fn a_cloud_voice_session_stops_a_question_and_refuses_new_ones_while_it_is_on() {
+    let stage = staged(Phase::Generating, false, false);
+    let engine = &stage.watched.engine;
+    thread::scope(|scope| {
+        let asking = scope.spawn(|| ask(&stage.watched).0);
+        stage.reached();
+        let cloud = engine
+            .live_slots
+            .claim_cloud_voice()
+            .unwrap_or_else(|_| panic!("the cloud voice slot is free"));
+        let reply = asking.join().unwrap();
+        assert_eq!(reply.receipt.outcome, AskOutcome::Cancelled);
+        assert_eq!(
+            reply.receipt.cancel_reason,
+            Some(CancelReason::VoiceStarted)
+        );
+        let error = reply.answer.as_ref().err().expect("no answer");
+        assert_eq!(error.message, CLOUD_STOPPED);
+
+        assert!(engine.voice_turn_active());
+        let refused = ask(&stage.watched).0;
+        assert_eq!(refused.receipt.refusal, Some(AskRefusal::VoiceActive));
+        let error = refused.answer.as_ref().err().expect("no answer");
+        assert_eq!(error.message, CLOUD_ON);
+        assert_eq!(stage.seen.asked.load(Ordering::SeqCst), 1);
+        drop(cloud);
+    });
+    assert!(!engine.voice_turn_active());
+    assert!(ask(&stage.watched).0.answer.is_ok());
+}

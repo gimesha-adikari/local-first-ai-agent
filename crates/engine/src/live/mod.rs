@@ -135,8 +135,14 @@ impl Drop for LentGate {
 }
 
 impl Slots {
+    /// Whether voice is going on: a local voice turn, or a cloud voice
+    /// session for as long as it is open.
     pub(crate) fn voice_held(&self) -> bool {
-        self.voice.load(Ordering::Acquire)
+        self.voice.load(Ordering::Acquire) || self.cloud_voice_held()
+    }
+
+    pub(crate) fn cloud_voice_held(&self) -> bool {
+        self.cloud_voice.load(Ordering::Acquire)
     }
 
     fn yielding(&self) -> MutexGuard<'_, Vec<Weak<Yield>>> {
@@ -215,7 +221,9 @@ impl Slots {
     }
 
     fn claim_cloud_voice(&self) -> Result<Claim, LiveOpenError> {
-        Claim::take(&self.cloud_voice)
+        let claim = Claim::take(&self.cloud_voice)?;
+        Self::give_way(&self.yielding());
+        Ok(claim)
     }
 
     fn claim(&self, slot: ResourceSlot) -> Result<Claim, LiveOpenError> {
