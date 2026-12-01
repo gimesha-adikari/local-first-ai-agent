@@ -262,9 +262,9 @@ fn watching_loads_the_model_in_the_background_and_says_when_it_is_ready() {
         thread::sleep(Duration::from_millis(20));
         Ok(())
     }));
-    let started = Instant::now();
+    // The loader is held until released below, so a start that waited for it
+    // would fail the load instead of returning here still loading.
     let watched = watched(loader, LONG, LONG);
-    assert!(started.elapsed() < Duration::from_secs(1));
     let status = watched.watch.status();
     assert_eq!(status.model, ModelState::Loading);
     assert_eq!(status.preload, None);
