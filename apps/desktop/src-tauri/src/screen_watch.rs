@@ -161,4 +161,44 @@ mod tests {
             assert!(command.contains(build), "{command}");
         }
     }
+
+    #[test]
+    fn the_debian_package_installs_every_helper_where_the_resolvers_look() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.deb.conf.json")).expect("configuration");
+        let files = config["bundle"]["linux"]["deb"]["files"]
+            .as_object()
+            .expect("files");
+        for (installed, built) in [
+            ("/usr/bin/agent-vision-worker", "agent-vision-worker"),
+            ("/usr/bin/agent-speech-worker", "agent-speech-worker"),
+            (
+                "/usr/bin/agent-kokoro-runtime/agent-kokoro-worker",
+                "agent-kokoro-runtime/agent-kokoro-worker",
+            ),
+            (
+                "/usr/bin/agent-kokoro-runtime/libsherpa-onnx-c-api.so",
+                "agent-kokoro-runtime/libsherpa-onnx-c-api.so",
+            ),
+            (
+                "/usr/bin/agent-kokoro-runtime/libonnxruntime.so",
+                "agent-kokoro-runtime/libonnxruntime.so",
+            ),
+        ] {
+            let source = files[installed].as_str().expect(installed);
+            assert_eq!(source, format!("../../../target/release/{built}"));
+        }
+        // Resolvers look beside the installed executable, as in /usr/bin.
+        let app = Path::new("/usr/bin/local-first-ai-agent");
+        assert_eq!(
+            app.parent(),
+            Path::new("/usr/bin/agent-vision-worker").parent()
+        );
+        // No model weights travel in the package.
+        assert!(
+            files
+                .keys()
+                .all(|path| !path.contains("model") && !path.ends_with(".gguf"))
+        );
+    }
 }
