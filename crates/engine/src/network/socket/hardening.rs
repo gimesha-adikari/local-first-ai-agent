@@ -270,7 +270,7 @@ impl AsyncWrite for Tap {
 
 #[test]
 fn the_transport_is_not_touched_once_revoke_has_returned() {
-    cases("revocation race", 500, |rng| {
+    cases("revocation race", 3000, |rng| {
         let polls = Arc::new(AtomicUsize::new(0));
         let tap = Arc::clone(&polls);
         let Pair {
