@@ -380,6 +380,10 @@ struct Opening {
 
 /// A boundary and one granted socket to a loopback server on `port`.
 fn opening(port: u16, root: Vec<u8>, key: Option<&'static str>) -> Opening {
+    opening_with(port, root, key, Limits::default())
+}
+
+fn opening_with(port: u16, root: Vec<u8>, key: Option<&'static str>, limits: Limits) -> Opening {
     let destination = Destination::new(
         CLOUD_VOICE_DESTINATION,
         Endpoint::parse(&format!("https://127.0.0.1:{port}/v1/realtime")).unwrap(),
@@ -398,7 +402,7 @@ fn opening(port: u16, root: Vec<u8>, key: Option<&'static str>) -> Opening {
         BoundaryConfig {
             resolver: Arc::new(SystemResolver),
             anchors: TrustAnchors::from_der([root]),
-            limits: Limits::default(),
+            limits,
         },
     );
     let request = SocketRequest::new(
@@ -549,4 +553,451 @@ fn a_real_tls_upgrade_sends_the_key_once_and_streams_both_ways() {
     assert_eq!(record.route, "/v1/realtime");
     assert!(record.credential);
     assert!(!format!("{record:?}").contains("sk-synthetic"));
+}
+
+// ----- The upgrade exchange against hostile servers (Stage H2a) -------------
+//
+// Each case below is a real TLS exchange with a one-shot loopback server that
+// answers the upgrade request however the case says. Synthetic data only.
+
+type ServerStream = rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>;
+
+struct Peer {
+    port: u16,
+    root: Vec<u8>,
+    server: std::thread::JoinHandle<(String, usize)>,
+}
+
+fn accept_of(key: &str) -> String {
+    STANDARD.encode(ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    ))
+}
+
+/// A one-shot server. After it has read the request head it runs `script`
+/// with the client's key, then counts any further bytes the client sends until
+/// the connection ends. The thread returns the head and that count.
+fn peer(script: impl FnOnce(&mut ServerStream, &str) + Send + 'static) -> Peer {
+    let authority = Authority::new();
+    let tls = authority.server(&["127.0.0.1"], false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut stream =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(tls).unwrap(), stream);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            if stream.read_exact(&mut byte).is_err() {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let key = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+            .unwrap_or_default()
+            .to_owned();
+        script(&mut stream, &key);
+        // Anything the client writes after its request is counted.
+        stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(600)))
+            .unwrap();
+        let mut extra = 0;
+        let mut buffer = [0; 256];
+        while let Ok(read) = stream.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            extra += read;
+        }
+        (head, extra)
+    });
+    Peer {
+        port,
+        root: authority.root_der(),
+        server,
+    }
+}
+
+fn upgrade_reply(key: &str, status: &str, lines: &[&str]) -> Vec<u8> {
+    let mut reply = format!("{status}\r\n");
+    for line in lines {
+        reply.push_str(&line.replace("{accept}", &accept_of(key)));
+        reply.push_str("\r\n");
+    }
+    reply.push_str("\r\n");
+    reply.into_bytes()
+}
+
+const GOOD: [&str; 3] = [
+    "Upgrade: websocket",
+    "Connection: Upgrade",
+    "Sec-WebSocket-Accept: {accept}",
+];
+
+type Opened = Result<(socket::SocketSender, socket::SocketReceiver), SocketFailure>;
+
+/// Run the client against `peer` with `limits`; the elapsed time comes too.
+fn client(peer: &Peer, limits: Limits) -> (Opened, Duration, Arc<Mutex<EgressRecord>>, u64) {
+    let opening = opening_with(peer.port, peer.root.clone(), Some("sk-synthetic"), limits);
+    let record = Arc::new(Mutex::new(opening.request.record()));
+    let started = Instant::now();
+    let outcome = run(opening.boundary.open_socket(
+        opening.request,
+        opening.process,
+        opening.share,
+        Arc::clone(&record),
+    ));
+    (
+        outcome,
+        started.elapsed(),
+        record,
+        opening.boundary.connections(),
+    )
+}
+
+fn network(failure: Failure) -> Option<SocketFailure> {
+    Some(SocketFailure::Network(failure))
+}
+
+#[test]
+fn a_wrong_missing_or_repeated_accept_value_is_refused_and_a_right_one_opens() {
+    let cases: [(&str, Vec<&str>, bool); 6] = [
+        ("right", GOOD.to_vec(), true),
+        ("missing", GOOD[..2].to_vec(), false),
+        (
+            "wrong",
+            vec![
+                GOOD[0],
+                GOOD[1],
+                "Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ],
+            false,
+        ),
+        ("twice", vec![GOOD[0], GOOD[1], GOOD[2], GOOD[2]], false),
+        (
+            "right then wrong",
+            vec![GOOD[0], GOOD[1], GOOD[2], "Sec-WebSocket-Accept: x"],
+            false,
+        ),
+        (
+            "wrong then right",
+            vec![GOOD[0], GOOD[1], "Sec-WebSocket-Accept: x", GOOD[2]],
+            false,
+        ),
+    ];
+    for (name, lines, opens) in cases {
+        let lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+        let peer = peer(move |stream, key| {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            stream
+                .write_all(&upgrade_reply(
+                    key,
+                    "HTTP/1.1 101 Switching Protocols",
+                    &lines,
+                ))
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let (outcome, _, record, _) = client(&peer, Limits::default());
+        let (head, extra) = peer.server.join().unwrap();
+        assert_eq!(outcome.is_ok(), opens, "{name}");
+        if !opens {
+            assert_eq!(outcome.err(), network(Failure::Protocol), "{name}");
+        }
+        // One request, whatever the answer; nothing more was written.
+        assert_eq!(head.matches("GET ").count(), 1, "{name}");
+        assert_eq!(extra, 0, "{name}");
+        assert_eq!(record.lock().unwrap().transmission, Transmission::Sent);
+    }
+}
+
+#[test]
+fn every_status_but_101_is_refused_and_a_redirect_is_never_followed() {
+    let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let location = format!(
+        "Location: https://127.0.0.1:{}/v1/realtime",
+        elsewhere.local_addr().unwrap().port()
+    );
+    for code in [
+        100u16, 200, 204, 301, 302, 303, 307, 308, 400, 401, 403, 404, 426, 429, 500, 503,
+    ] {
+        let location = location.clone();
+        let peer = peer(move |stream, key| {
+            let status = format!("HTTP/1.1 {code} Reason");
+            let lines = [location.as_str(), GOOD[0], GOOD[1], GOOD[2]];
+            let _ = stream.write_all(&upgrade_reply(key, &status, &lines));
+            let _ = stream.flush();
+        });
+        let (outcome, _, _, connections) = client(&peer, Limits::default());
+        let (_, extra) = peer.server.join().unwrap();
+        assert_eq!(outcome.err(), Some(SocketFailure::Status(code)), "{code}");
+        assert_eq!((connections, extra), (1, 0), "{code}");
+    }
+    assert!(
+        matches!(elsewhere.accept(), Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "a redirect target was connected to"
+    );
+}
+
+#[test]
+fn oversized_malformed_or_truncated_reply_heads_are_refused() {
+    let small = Limits {
+        max_head: 1024,
+        ..Limits::default()
+    };
+    // (name, bytes, whether to keep writing junk, accepted refusals). A server
+    // that closes without a TLS close_notify reads as an I/O failure.
+    let many: String = (0..70).map(|index| format!("X-{index}: v\r\n")).collect();
+    const TOO_LARGE: &[Failure] = &[Failure::TooLarge];
+    const PROTOCOL: &[Failure] = &[Failure::Protocol];
+    const ABRUPT: &[Failure] = &[Failure::Protocol, Failure::Io];
+    let cases: Vec<(&str, Vec<u8>, bool, &[Failure])> = vec![
+        (
+            "endless header",
+            b"HTTP/1.1 101 X\r\nX-Long: ".to_vec(),
+            true,
+            TOO_LARGE,
+        ),
+        (
+            "one huge line",
+            format!("HTTP/1.1 101 X\r\nX: {}\r\n\r\n", "a".repeat(4000)).into_bytes(),
+            false,
+            TOO_LARGE,
+        ),
+        (
+            "too many headers",
+            format!("HTTP/1.1 101 X\r\n{many}\r\n").into_bytes(),
+            false,
+            TOO_LARGE,
+        ),
+        (
+            "not http",
+            b"SSH-2.0-OpenSSH_9\r\n\r\n".to_vec(),
+            false,
+            PROTOCOL,
+        ),
+        ("nul bytes", vec![0; 300], false, PROTOCOL),
+        ("no reply at all", Vec::new(), false, ABRUPT),
+        (
+            "cut mid head",
+            b"HTTP/1.1 101 Switching Pro".to_vec(),
+            false,
+            ABRUPT,
+        ),
+        (
+            "http 1.0",
+            b"HTTP/1.0 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_vec(),
+            false,
+            PROTOCOL,
+        ),
+        (
+            "bad header name",
+            b"HTTP/1.1 101 X\r\nUp grade: websocket\r\n\r\n".to_vec(),
+            false,
+            PROTOCOL,
+        ),
+    ];
+    for (name, bytes, endless, expected) in cases {
+        let peer = peer(move |stream, _| {
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+            if endless {
+                // Never ends the line; stops when the client gives up.
+                for _ in 0..2000 {
+                    if stream.write_all(&[b'a'; 512]).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let (outcome, elapsed, _, _) = client(&peer, small);
+        let _ = peer.server.join();
+        let failure = outcome.err();
+        assert!(
+            expected
+                .iter()
+                .any(|allowed| failure == network(allowed.clone())),
+            "{name}: {failure:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "{name}: {elapsed:?}");
+    }
+}
+
+#[test]
+fn a_slow_dripped_or_silent_reply_is_cut_off_at_the_handshake_limit() {
+    let limits = Limits {
+        connect: Duration::from_millis(700),
+        ..Limits::default()
+    };
+    for drip in [true, false] {
+        let peer = peer(move |stream, key| {
+            if drip {
+                // A valid reply, but a byte every 60 ms: far over the limit.
+                let reply = upgrade_reply(key, "HTTP/1.1 101 Switching Protocols", &GOOD);
+                for byte in reply {
+                    if stream.write_all(&[byte]).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+        });
+        let (outcome, elapsed, _, _) = client(&peer, limits);
+        let _ = peer.server.join();
+        assert_eq!(outcome.err(), network(Failure::TimedOut), "drip {drip}");
+        assert!(
+            elapsed >= Duration::from_millis(600) && elapsed < Duration::from_millis(1800),
+            "drip {drip}: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_frame_bomb_sent_with_the_reply_is_refused_at_the_first_receive() {
+    for tail in [
+        // 2^63, u64::MAX and one over the bound; then a header cut short.
+        vec![0x81, 127, 0x80, 0, 0, 0, 0, 0, 0, 0],
+        vec![0x81, 127, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        vec![0x81, 127, 0, 0, 0, 0, 0, 0x10, 0, 1],
+    ] {
+        let peer = peer(move |stream, key| {
+            let mut bytes = upgrade_reply(key, "HTTP/1.1 101 Switching Protocols", &GOOD);
+            bytes.extend_from_slice(&tail);
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let (outcome, _, _, _) = client(&peer, Limits::default());
+        let (_, mut receiver) = {
+            let (sender, receiver) = outcome.expect("the upgrade itself is valid");
+            (sender, receiver)
+        };
+        let received =
+            run(async { tokio::time::timeout(Duration::from_secs(2), receiver.receive()).await });
+        assert_eq!(
+            received.expect("no wait for a body").err(),
+            Some(Failure::TooLarge)
+        );
+        let _ = peer.server.join();
+    }
+}
+
+#[test]
+fn revoking_during_the_handshake_ends_it_at_once_and_writes_nothing_more() {
+    let peer = peer(|_, _| std::thread::sleep(Duration::from_millis(1500)));
+    let opening = opening(peer.port, peer.root.clone(), Some("sk-synthetic"));
+    let record = Arc::new(Mutex::new(opening.request.record()));
+    let started = Instant::now();
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(250));
+            opening.boundary.authority().revoke(opening.share).unwrap();
+        });
+        run(opening.boundary.open_socket(
+            opening.request,
+            opening.process,
+            opening.share,
+            Arc::clone(&record),
+        ))
+    });
+    assert_eq!(outcome.err(), network(Failure::Denied(Denial::Revoked)));
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "{:?}",
+        started.elapsed()
+    );
+    let (head, extra) = peer.server.join().unwrap();
+    assert_eq!(head.matches("GET ").count(), 1);
+    assert_eq!(extra, 0);
+}
+
+#[test]
+fn hostile_targets_and_urls_open_no_connection_and_read_no_credential() {
+    for target in [
+        "",
+        "x",
+        "/a b",
+        "/a\r\nHost: evil.example",
+        "/a\nb",
+        "/\0",
+        "/é",
+        "?a=b\r\n\r\nGET /admin HTTP/1.1",
+    ] {
+        // Nothing listens on the port: any connection attempt would be counted.
+        let opening = opening(9, Authority::new().root_der(), Some("sk-synthetic"));
+        let destination = Destination::new(
+            CLOUD_VOICE_DESTINATION,
+            Endpoint::parse("https://127.0.0.1:9/v1/realtime").unwrap(),
+            Locality::SelfHosted,
+        )
+        .unwrap()
+        .with_credential("cloud-voice");
+        let request = SocketRequest::new(
+            &Session::new(Cancellation::default()),
+            CLOUD_VOICE,
+            "cloud-voice",
+            microphone_labels(),
+            destination,
+            Retention::None,
+            target.to_owned(),
+        );
+        let process = opening
+            .boundary
+            .authority()
+            .grant(Permission::Process, request.operation(), future())
+            .unwrap();
+        let share = opening
+            .boundary
+            .authority()
+            .grant(Permission::Share, request.operation(), future())
+            .unwrap();
+        let record = Arc::new(Mutex::new(request.record()));
+        let outcome = run(opening
+            .boundary
+            .open_socket(request, process, share, record));
+        assert_eq!(outcome.err(), network(Failure::Protocol), "{target:?}");
+        assert_eq!(opening.boundary.connections(), 0, "{target:?}");
+        assert!(opening.vault.reads.lock().unwrap().is_empty(), "{target:?}");
+    }
+}
+
+#[test]
+fn a_destination_url_cannot_carry_a_line_break_a_space_or_a_second_authority() {
+    for url in [
+        "https://voice.example\r\nX-Evil: 1/",
+        "https://voice.example/v1\r\nHost: evil.example",
+        "https://voice.example/v1%0d%0aHost:%20evil.example",
+        "https://voice.example/a b",
+        "https://voice.example/a%20b",
+        "https://voice.example/%0a",
+        "https://voice.example/..%2f",
+        "https://voice.example/v1//x",
+        "https://voice.example:80\r\n/",
+        "https://voice example/",
+        "https://voice.example%0d%0a/",
+        "https://user:pw@voice.example/",
+        "https://voice.example@evil.example/",
+        "https://voice.example/#frag",
+        "https://voice.example/?q=1",
+        "https://[::1%0d]/",
+        "https://voice.example/\u{7f}",
+    ] {
+        assert!(Endpoint::parse(url).is_err(), "{url:?} was accepted");
+    }
+    // Dot segments are resolved by the URL parser, never sent as written.
+    let resolved = Endpoint::parse("https://voice.example/v1/../x").unwrap();
+    assert_eq!(resolved.base_path(), "/x");
 }

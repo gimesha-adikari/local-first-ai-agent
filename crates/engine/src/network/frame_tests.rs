@@ -89,10 +89,10 @@ fn measured<T>(work: impl FnOnce() -> T) -> (T, usize) {
 // ---------------------------------------------------------------------------
 // Repeatable noise.
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         // SplitMix64.
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -101,27 +101,27 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
-    fn range(&mut self, low: usize, high: usize) -> usize {
+    pub(super) fn range(&mut self, low: usize, high: usize) -> usize {
         low + self.below(high - low + 1)
     }
 
-    fn chance(&mut self, one_in: usize) -> bool {
+    pub(super) fn chance(&mut self, one_in: usize) -> bool {
         self.below(one_in) == 0
     }
 
-    fn byte(&mut self) -> u8 {
+    pub(super) fn byte(&mut self) -> u8 {
         self.next() as u8
     }
 
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+    pub(super) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.below(items.len())]
     }
 
-    fn bytes(&mut self, length: usize) -> Vec<u8> {
+    pub(super) fn bytes(&mut self, length: usize) -> Vec<u8> {
         (0..length).map(|_| self.byte()).collect()
     }
 }
@@ -135,7 +135,7 @@ fn base_seed() -> u64 {
 
 /// Run `case` for `default` seeded cases (or `AGENT_WS_ITERATIONS`), naming
 /// the case seed in any failure so one case can be replayed.
-fn cases(name: &str, default: usize, mut case: impl FnMut(&mut Rng)) -> usize {
+pub(super) fn cases(name: &str, default: usize, mut case: impl FnMut(&mut Rng)) -> usize {
     let count = std::env::var("AGENT_WS_ITERATIONS")
         .ok()
         .and_then(|value| value.parse().ok())

@@ -113,6 +113,14 @@ impl SocketRequest {
     }
 }
 
+/// What an adapter may append to the person's URL: a path or query of visible
+/// ASCII, so that no byte of it can end the request line or start a header.
+fn valid_target(target: &str) -> bool {
+    target.len() <= MAX_TARGET
+        && target.starts_with(['/', '?'])
+        && target.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn request_path(destination: &Destination, target: &str) -> String {
     let base = destination.endpoint().base_path();
     let slash = if base.is_empty() && !target.starts_with('/') {
@@ -206,7 +214,13 @@ impl SocketSender {
         if self.cut {
             return Err(Failure::Io);
         }
-        if payload.len() > MAX_MESSAGE {
+        // A control frame carries at most 125 bytes (RFC 6455, 5.5).
+        let longest = if opcode & 0x8 != 0 {
+            frame::MAX_CONTROL
+        } else {
+            MAX_MESSAGE
+        };
+        if payload.len() > longest {
             return Err(Failure::TooLarge);
         }
         let frame = frame::encode(opcode, payload, mask()?);
@@ -253,17 +267,34 @@ pub(crate) struct SocketReceiver {
     gate: Arc<Gate>,
     buffer: Zeroizing<Vec<u8>>,
     decoder: Decoder,
+    /// A close frame, a malformed or oversized frame or the end of the stream
+    /// was seen: nothing more is read or delivered.
+    ended: bool,
 }
 
 impl SocketReceiver {
     /// The next item. It waits without a limit of its own: the session bounds
     /// silence. Nothing is delivered once the operation or a grant ends.
     pub async fn receive(&mut self) -> Result<Incoming, Failure> {
+        if self.ended {
+            return Err(Failure::Io);
+        }
         let mut scratch = Zeroizing::new(vec![0; self.gate.limits.chunk.max(1024)]);
         loop {
             self.gate.live()?;
-            if let Some(item) = self.decoder.next(&mut self.buffer)? {
-                return Ok(item);
+            match self.decoder.next(&mut self.buffer) {
+                Ok(Some(item)) => {
+                    if matches!(item, Incoming::Close) {
+                        // Whatever follows a close frame is discarded.
+                        self.finish();
+                    }
+                    return Ok(item);
+                }
+                Ok(None) => {}
+                Err(failure) => {
+                    self.finish();
+                    return Err(failure);
+                }
             }
             let read = transport::guarded(
                 &self.gate.limits,
@@ -272,12 +303,20 @@ impl SocketReceiver {
                 self.stream.read(&mut scratch),
             )
             .await?
-            .map_err(|_| Failure::Io)?;
-            if read == 0 {
-                return Err(Failure::Io);
+            .map_err(|_| Failure::Io);
+            match read {
+                Ok(read) if read > 0 => self.buffer.extend_from_slice(&scratch[..read]),
+                _ => {
+                    self.finish();
+                    return Err(Failure::Io);
+                }
             }
-            self.buffer.extend_from_slice(&scratch[..read]);
         }
+    }
+
+    fn finish(&mut self) {
+        self.ended = true;
+        zeroize::Zeroize::zeroize(&mut *self.buffer);
     }
 }
 
@@ -295,6 +334,7 @@ fn halves(stream: Box<dyn Io>, gate: Gate, leftover: Vec<u8>) -> (SocketSender, 
             gate,
             buffer: Zeroizing::new(leftover),
             decoder: Decoder::new(MAX_MESSAGE),
+            ended: false,
         },
     )
 }
@@ -350,15 +390,25 @@ fn parse_upgrade(
         Some(status) => return Err(SocketFailure::Status(status)),
         None => return Err(Failure::Protocol.into()),
     }
-    let (mut upgrade, mut connection, mut accept) = (false, false, 0);
+    // An upgrade is an HTTP/1.1 feature.
+    if response.version != Some(1) {
+        return Err(Failure::Protocol.into());
+    }
+    // Header lines of one name are one list, so the verdict must not depend
+    // on their order: every Upgrade line must say `websocket`, and Upgrade
+    // must be among the Connection tokens of all its lines together.
+    let (mut upgrades, mut upgrade_ok, mut connection, mut accept) = (0, true, false, 0);
     for header in response.headers.iter() {
         let value = std::str::from_utf8(header.value)
             .map_err(|_| Failure::Protocol)?
             .trim();
         match header.name.to_ascii_lowercase().as_str() {
-            "upgrade" => upgrade = value.eq_ignore_ascii_case("websocket"),
+            "upgrade" => {
+                upgrades += 1;
+                upgrade_ok &= value.eq_ignore_ascii_case("websocket");
+            }
             "connection" => {
-                connection = value
+                connection |= value
                     .split(',')
                     .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
             }
@@ -370,7 +420,7 @@ fn parse_upgrade(
             _ => {}
         }
     }
-    if upgrade && connection && accept == 1 {
+    if upgrades > 0 && upgrade_ok && connection && accept == 1 {
         Ok(Some(consumed))
     } else {
         Err(Failure::Protocol.into())
@@ -398,11 +448,7 @@ impl NetworkBoundary {
         admitted()?;
         let destination = request.destination();
         let endpoint = destination.endpoint();
-        if endpoint.scheme() != Scheme::Https
-            || request.target.len() > MAX_TARGET
-            || !request.target.starts_with(['/', '?'])
-            || !request.target.bytes().all(|b| b.is_ascii_graphic())
-        {
+        if endpoint.scheme() != Scheme::Https || !valid_target(&request.target) {
             return Err(Failure::Protocol.into());
         }
         let binding = destination
@@ -488,6 +534,9 @@ impl NetworkBoundary {
 }
 
 #[cfg(test)]
+mod hardening;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -501,17 +550,25 @@ mod tests {
 
     use crate::policy::{Denial, Permission};
 
-    struct Pair {
-        sender: SocketSender,
-        receiver: SocketReceiver,
-        far: DuplexStream,
-        policy: Arc<Policy>,
-        share: GrantId,
-        record: Arc<Mutex<EgressRecord>>,
+    pub(super) struct Pair {
+        pub(super) sender: SocketSender,
+        pub(super) receiver: SocketReceiver,
+        pub(super) far: DuplexStream,
+        pub(super) policy: Arc<Policy>,
+        pub(super) share: GrantId,
+        pub(super) record: Arc<Mutex<EgressRecord>>,
     }
 
     /// The two halves as they are after the upgrade.
-    fn pair(capacity: usize) -> Pair {
+    pub(super) fn pair(capacity: usize) -> Pair {
+        pair_over(capacity, |near| Box::new(near))
+    }
+
+    /// The same, over a stream made from the near end of the pipe.
+    pub(super) fn pair_over(
+        capacity: usize,
+        wrap: impl FnOnce(DuplexStream) -> Box<dyn Io>,
+    ) -> Pair {
         let destination = Destination::new(
             CLOUD_VOICE_DESTINATION,
             crate::network::Endpoint::parse("https://voice.example/v1").unwrap(),
@@ -553,7 +610,7 @@ mod tests {
             },
             record: Arc::clone(&record),
         };
-        let (sender, receiver) = halves(Box::new(near), gate, Vec::new());
+        let (sender, receiver) = halves(wrap(near), gate, Vec::new());
         Pair {
             sender,
             receiver,
@@ -564,7 +621,7 @@ mod tests {
         }
     }
 
-    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+    pub(super) fn run<T>(future: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -573,7 +630,7 @@ mod tests {
     }
 
     /// One short client frame, unmasked.
-    async fn client_frame(far: &mut DuplexStream) -> (u8, Vec<u8>) {
+    pub(super) async fn client_frame(far: &mut DuplexStream) -> (u8, Vec<u8>) {
         let mut head = [0; 6];
         far.read_exact(&mut head).await.unwrap();
         assert_eq!(head[1] & 0x80, 0x80, "client frames are masked");
@@ -585,7 +642,7 @@ mod tests {
         (head[0], payload)
     }
 
-    async fn nothing_arrives(far: &mut DuplexStream) -> bool {
+    pub(super) async fn nothing_arrives(far: &mut DuplexStream) -> bool {
         tokio::time::timeout(Duration::from_millis(30), far.read_u8())
             .await
             .is_err()

@@ -14,7 +14,7 @@ pub(super) const PONG: u8 = 0xa;
 const FINAL: u8 = 0x80;
 const RESERVED: u8 = 0x70;
 const MASKED: u8 = 0x80;
-const MAX_CONTROL: usize = 125;
+pub(super) const MAX_CONTROL: usize = 125;
 
 /// One final client frame. RFC 6455 requires every client frame to be masked
 /// with a fresh key.
