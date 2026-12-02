@@ -143,7 +143,7 @@ fn probe() {
             println!("ready");
             std::io::stdout().flush().expect("flush");
             std::thread::sleep(Duration::from_secs(120));
-            held.len() == 0
+            held.is_empty()
         }
         ["sleep"] => {
             println!("ready");

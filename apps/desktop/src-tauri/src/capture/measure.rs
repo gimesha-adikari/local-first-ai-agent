@@ -251,39 +251,43 @@ fn descendants() -> Vec<(u32, String)> {
     found
 }
 
-/// Running model helpers of this process. Each runs below its bubblewrap, so
-/// they are looked for among all descendants, not only the children.
-fn helpers() -> Vec<u32> {
-    let all = processes();
-    let mut found = vec![std::process::id()];
+/// Running model helpers of this process, and its bubblewrap processes that it
+/// has not yet collected (zombies included), from one reading of the process
+/// table. Each helper runs below its bubblewrap, so helpers are looked for
+/// among all descendants, not only the children. Until the app has waited for
+/// a bubblewrap, the helper's slot is still held, which is what "helper gone"
+/// meant before the sandbox.
+fn helper_state(all: &[(u32, u32, String, char)]) -> (Vec<u32>, Vec<u32>) {
+    let me = std::process::id();
+    let mut found = vec![me];
     let mut next = 0;
     while next < found.len() {
         let parent = found[next];
-        for (pid, of, _, state) in &all {
+        for (pid, of, _, state) in all {
             if *of == parent && *state != 'Z' && !found.contains(pid) {
                 found.push(*pid);
             }
         }
         next += 1;
     }
-    all.iter()
+    let helpers = all
+        .iter()
         .filter(|(pid, _, name, state)| {
             *state != 'Z' && found.contains(pid) && name.starts_with(HELPER)
         })
         .map(|(pid, ..)| *pid)
-        .collect()
+        .collect();
+    let sandboxes = all
+        .iter()
+        .filter(|(_, parent, name, _)| *parent == me && name.starts_with("bwrap"))
+        .map(|(pid, ..)| *pid)
+        .collect();
+    (helpers, sandboxes)
 }
 
-/// Sandbox processes (bubblewrap) of this process's helpers that the app has
-/// not yet collected, zombies included. Until the app has waited for one, its
-/// slot is still held, which is what "helper gone" meant before the sandbox.
-fn sandboxes() -> Vec<u32> {
-    let me = std::process::id();
-    processes()
-        .into_iter()
-        .filter(|(_, parent, name, _)| *parent == me && name.starts_with("bwrap"))
-        .map(|(pid, ..)| pid)
-        .collect()
+/// Running model helpers of this process.
+fn helpers() -> Vec<u32> {
+    helper_state(&processes()).0
 }
 
 fn question(
@@ -377,15 +381,22 @@ fn measure_revocation() {
                     }
                     let mut seen = [None; 4];
                     while seen.iter().any(Option::is_none) {
-                        let now = [
-                            !control.is_active(),
-                            !frames.holds_frame(),
-                            helpers().is_empty() && sandboxes().is_empty(),
-                            helpers().is_empty(),
-                        ];
-                        for (seen, now) in seen.iter_mut().zip(now) {
+                        // The cheap flags first and stamped at once; one
+                        // reading of the process table (milliseconds) after.
+                        let mut now = [!control.is_active(), !frames.holds_frame(), false, false];
+                        let at = began.elapsed();
+                        for (seen, now) in seen.iter_mut().zip(now).take(2) {
                             if now && seen.is_none() {
-                                *seen = Some(began.elapsed());
+                                *seen = Some(at);
+                            }
+                        }
+                        let (running, collected) = helper_state(&processes());
+                        now[2] = running.is_empty() && collected.is_empty();
+                        now[3] = running.is_empty();
+                        let at = began.elapsed();
+                        for (seen, now) in seen.iter_mut().zip(now).skip(2) {
+                            if now && seen.is_none() {
+                                *seen = Some(at);
                             }
                         }
                         assert!(began.elapsed() < Duration::from_secs(10), "{seen:?}");
