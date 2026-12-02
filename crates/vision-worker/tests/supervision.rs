@@ -7,8 +7,11 @@ fn main() {}
 #[cfg(target_os = "linux")]
 fn main() {
     let mut arguments = std::env::args().skip(1);
-    if arguments.next().as_deref() == Some("--fake-worker") {
+    let first = arguments.next();
+    if first.as_deref() == Some("--fake-worker") {
         linux::helper(arguments.next().expect("idle milliseconds"));
+    } else if first.as_deref() == Some("--without-user-namespaces") {
+        linux::refused_without_namespaces();
     } else {
         linux::run();
     }
@@ -80,9 +83,23 @@ mod linux {
                 .map(|target| target.to_string_lossy().into_owned())
                 .unwrap_or_default()
         };
+        // Bubblewrap sets `PWD=/` and nothing else.
+        let variables = std::env::vars_os()
+            .filter(|(name, value)| !(name == "PWD" && value == "/"))
+            .count();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let devices = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        let sandbox = status.contains("NoNewPrivs:\t1")
+            && devices
+                .lines()
+                .skip(2)
+                .all(|line| line.trim_start().starts_with("lo:"))
+            && std::fs::read("/etc/passwd").is_err()
+            && std::fs::write("/etc/written-by-the-helper", b"x").is_err()
+            && std::net::TcpStream::connect(("127.0.0.1", 9)).is_err();
         format!(
-            "environment={} core={}/{} stderr={} socket={} model_by_descriptor={}",
-            std::env::vars_os().count(),
+            "environment={} sandbox={sandbox} core={}/{} stderr={} socket={} model_by_descriptor={}",
+            variables,
             limit.rlim_cur,
             limit.rlim_max,
             link(2),
@@ -834,12 +851,103 @@ mod linux {
         result.unwrap();
         assert_eq!(
             text,
-            "environment=0 core=0/0 stderr=/dev/null socket=true model_by_descriptor=true"
+            "environment=0 sandbox=true core=0/0 stderr=/dev/null socket=true model_by_descriptor=true"
         );
+    }
+
+    /// Every process below `root`, other than `root` itself.
+    fn below(root: u32) -> Vec<u32> {
+        let all: Vec<(u32, u32)> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+            .filter_map(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let tail = stat.rsplit_once(") ")?.1;
+                let mut fields = tail.split(' ');
+                let zombie = fields.next()? == "Z";
+                let parent = fields.next()?.parse().ok()?;
+                (!zombie).then_some((pid, parent))
+            })
+            .collect();
+        let mut found = vec![root];
+        let mut next = 0;
+        while next < found.len() {
+            let parent = found[next];
+            for (pid, of) in &all {
+                if *of == parent && !found.contains(pid) {
+                    found.push(*pid);
+                }
+            }
+            next += 1;
+        }
+        found.split_off(1)
+    }
+
+    fn the_helper_runs_behind_the_sandbox_and_ends_with_its_supervisor() {
+        let mut worker = worker();
+        let outer = {
+            let (result, _) = ask(&mut worker, "look");
+            result.unwrap();
+            worker.process_id().expect("a helper")
+        };
+        // The supervised process is bubblewrap; the helper is below it.
+        let inside = below(outer);
+        assert!(!inside.is_empty(), "the helper behind bubblewrap");
+        drop(worker);
+        let began = Instant::now();
+        while inside.iter().any(|pid| alive(*pid)) {
+            assert!(
+                began.elapsed() < Duration::from_secs(2),
+                "{inside:?} still running"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn a_start_without_a_sandbox_is_refused_and_no_helper_runs() {
+        let output = std::process::Command::new("/usr/bin/unshare")
+            .args(["--user", "--map-root-user", "/bin/sh", "-c"])
+            .arg("echo 0 > /proc/sys/user/max_user_namespaces && exec \"$0\" --without-user-namespaces")
+            .arg(std::env::current_exe().unwrap())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("unshare");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("refused: UnsupportedCapability"), "{text}");
+    }
+
+    /// The child of the test above, started where user namespaces cannot be
+    /// made. It must be refused, with no helper, bare or sandboxed.
+    pub fn refused_without_namespaces() {
+        let mut worker = worker();
+        let (result, text) = ask(&mut worker, "look");
+        let error = result.unwrap_err();
+        assert_eq!(text, "");
+        assert_eq!(worker.process_id(), None);
+        assert!(
+            below(std::process::id()).is_empty(),
+            "no helper was started"
+        );
+        assert!(error.message.contains("sandbox"), "{}", error.message);
+        println!("refused: {:?}", error.code);
     }
 
     pub fn run() {
         let tests: &[(&str, fn())] = &[
+            (
+                "the_helper_runs_behind_the_sandbox_and_ends_with_its_supervisor",
+                the_helper_runs_behind_the_sandbox_and_ends_with_its_supervisor,
+            ),
+            (
+                "a_start_without_a_sandbox_is_refused_and_no_helper_runs",
+                a_start_without_a_sandbox_is_refused_and_no_helper_runs,
+            ),
             (
                 "answers_stream_and_one_helper_is_reused",
                 answers_stream_and_one_helper_is_reused,

@@ -558,3 +558,51 @@ fn a_broken_sandbox_refuses_instead_of_running_the_helper_bare() {
     assert_eq!(command.get_program(), helper_sandbox::BWRAP);
     fs::remove_file(script).expect("clean");
 }
+
+/// Run the ignored test `child` of this program where no user namespace can
+/// be created: inside one whose limit on nested user namespaces is zero. That
+/// is what a machine with unprivileged user namespaces switched off looks like
+/// to bubblewrap.
+fn without_user_namespaces(child: &str) -> std::process::Output {
+    Command::new("/usr/bin/unshare")
+        .args(["--user", "--map-root-user", "/bin/sh", "-c"])
+        .arg("echo 0 > /proc/sys/user/max_user_namespaces && exec \"$0\" --ignored --exact \"$1\" --nocapture --test-threads=1")
+        .arg(program())
+        .arg(child)
+        .stdin(Stdio::null())
+        .output()
+        .expect("unshare")
+}
+
+#[test]
+fn where_namespaces_cannot_be_made_the_helper_is_refused_with_a_clear_message() {
+    let output = without_user_namespaces("refused_child");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("refused: bubblewrap could not create the namespaces"),
+        "{text}"
+    );
+}
+
+#[test]
+#[ignore = "run as a child of the refusal test"]
+fn refused_child() {
+    // Even the self-test the module runs first fails here, so no helper starts.
+    let refused = helper_sandbox::command(&program(), &[], &probing(&["echo"]));
+    match refused {
+        Err(helper_sandbox::Error::Sandbox(reason)) => {
+            println!("refused: {reason}");
+            let message = helper_sandbox::Error::Sandbox(reason).to_string();
+            assert!(
+                message.contains("sandbox") && message.contains("bubblewrap"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+}

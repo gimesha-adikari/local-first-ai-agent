@@ -4,10 +4,12 @@
 //! a typed error. A job that ends between the phases leaves the helper ready
 //! for the next one.
 //!
-//! Containment matches the speech helpers: no inherited environment, stderr
-//! discarded, no core dumps, and the helper is killed if the spawning thread
-//! or the host process ends. It is not a sandbox: nothing stops the process
-//! from opening files or sockets.
+//! The helper always runs in the [`helper_sandbox`]: no network at all, no
+//! file but the helper itself and the system libraries, nothing writable but a
+//! small memory-backed `/tmp`, no new privileges. There is no unsandboxed
+//! start: where the sandbox cannot be made, `start` refuses with a message.
+//! Beyond that: no inherited environment, stderr discarded, no core dumps, and
+//! the helper is killed if the spawning thread or the host process ends.
 
 use std::{
     ffi::OsString,
@@ -18,12 +20,13 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 use agent_core::{
+    helper_sandbox,
     inference::{ErrorCode, InferenceError, Result},
     vision::{
         Compose, MAX_VISION_ANSWER_BYTES, MAX_VISION_ANSWER_TOKENS, MAX_VISION_COUNT_LINES,
@@ -135,10 +138,14 @@ impl VisionWorker {
         let stdin: OwnedFd = remote.try_clone().map_err(|_| Stop::Broken)?.into();
         let stdout: OwnedFd = remote.into();
         let files = [&self.files.model, &self.files.projector].map(AsRawFd::as_raw_fd);
-        let mut command = Command::new(&self.program);
+        let mut command =
+            helper_sandbox::command(&self.program, &[], &self.arguments).map_err(|error| {
+                match error {
+                    helper_sandbox::Error::Path => Stop::Missing,
+                    helper_sandbox::Error::Sandbox(reason) => Stop::Sandbox(reason),
+                }
+            })?;
         command
-            .args(&self.arguments)
-            .env_clear()
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
@@ -411,6 +418,8 @@ enum Stop {
     /// The helper stopped waiting for the text after the picture.
     Abandoned,
     Missing,
+    /// The sandbox every helper runs in cannot be made here.
+    Sandbox(&'static str),
     TimedOut,
     Broken,
     Failed(Failure),
@@ -428,6 +437,12 @@ impl Stop {
                 ErrorCode::UnsupportedCapability,
                 "The local vision runtime is missing from this build.",
             ),
+            Self::Sandbox(reason) => {
+                return InferenceError::new(
+                    ErrorCode::UnsupportedCapability,
+                    helper_sandbox::Error::Sandbox(reason).to_string(),
+                );
+            }
             Self::TimedOut => (ErrorCode::TimedOut, "Reading the screen took too long."),
             Self::Broken => (
                 ErrorCode::WorkerStopped,
