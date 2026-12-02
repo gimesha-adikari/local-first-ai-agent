@@ -219,8 +219,12 @@ npm --prefix apps/desktop run tauri -- build \
 
 The package installs the vision, speech and Kokoro helpers beside the
 application in `/usr/bin` ([Stage H1](docs/stage-h1-packaging-and-latency.md)).
-The build needs the pinned sherpa-onnx archive in `target/kokoro-runtime/` or
-one download of it. The package depends on Tesseract with English data and the PipeWire client
+`beforeBuildCommand` runs `scripts/build-kokoro-worker.sh`, which needs the
+pinned sherpa-onnx archive (size and SHA-256 are checked). It uses
+`target/kokoro-runtime/` or the file named by `AGENT_KOKORO_ARCHIVE`, and
+downloads it once over https only when neither exists. To build offline, copy the
+archive into `target/kokoro-runtime/` or set `AGENT_KOKORO_ARCHIVE`;
+`scripts/check-kokoro-archive-handling.sh` checks this without a network. The package depends on Tesseract with English data and the PipeWire client
 library for contextual screen-region text recognition. Other OCR languages
 are optional `tesseract-ocr-*` packages; the recommended set is listed in
 `/usr/share/doc/local-first-ai-agent/README.ocr-languages`.
