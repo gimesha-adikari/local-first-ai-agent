@@ -68,10 +68,11 @@
 - Persist each user turn and its pending assistant response in one transaction.
   Checkpoint streams in batches, keep interrupted responses explicit, and
   test schema and lifecycle changes against a temporary database.
-- Exception: screen questions (Include my screen) and their answers are not
-  saved to Chat history, and the window says so. Reason: screen content is never
-  persisted, and the question and answer are made from it. Do not add storage,
-  logging or later context reuse for them.
+- Exception: screen questions (Include my screen), typed or spoken in a voice
+  turn, and their answers are not saved to Chat history, and the window says so.
+  A voice turn that includes the screen saves neither its transcript nor its
+  answer. Reason: screen content is never persisted, and the question and answer
+  are made from it. Do not add storage, logging or later context reuse for them.
 - Keep saved history intact when trimming inference context. Model templates
   and the tokenizer determine the actual context cost.
 
