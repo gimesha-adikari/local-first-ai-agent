@@ -17,6 +17,9 @@ pub mod chat;
 pub mod chat_context;
 pub mod chat_route;
 pub mod classification;
+/// The bubblewrap sandbox every model helper runs in.
+#[cfg(target_os = "linux")]
+pub mod helper_sandbox;
 pub mod synthesis;
 pub mod translation;
 

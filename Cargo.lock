@@ -23,6 +23,7 @@ dependencies = [
 name = "agent-core"
 version = "0.5.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "zeroize",

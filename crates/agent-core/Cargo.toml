@@ -10,3 +10,6 @@ publish = false
 serde.workspace = true
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 zeroize = "1.9.2"
+
+[dev-dependencies]
+libc = "=0.2.191"
