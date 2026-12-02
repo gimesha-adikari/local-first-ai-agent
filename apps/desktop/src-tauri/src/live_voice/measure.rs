@@ -235,6 +235,9 @@ fn timings(metrics: &Metrics) -> Value {
         "first_text_ms": since_speech(metrics, metrics.first_token_ms),
         "screen_answer_ms": since_speech(metrics, metrics.screen_answer_ms),
         "first_audio_ms": since_speech(metrics, metrics.playback_ms),
+        "speak_start_ms": since_speech(metrics, metrics.speak_ms),
+        "kokoro_ready_ms": since_speech(metrics, metrics.kokoro_ready_ms),
+        "first_segment_ms": since_speech(metrics, metrics.first_segment_ms),
     })
 }
 

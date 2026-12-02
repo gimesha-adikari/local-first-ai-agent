@@ -166,12 +166,46 @@ impl KokoroAssets {
     }
 }
 
+/// A synthesis worker that has been started and has said it is ready. It holds
+/// no text; dropping it ends the process. Starting one early lets the model
+/// load while other work runs.
+pub(crate) struct Spawned {
+    socket: UnixStream,
+    child: Worker,
+}
+
 impl<'a> KokoroProcess<'a> {
     pub(crate) fn start(
         assets: &'a KokoroAssets,
         cancel: &Cancellation,
         tick: &'a mut dyn FnMut() -> Result<()>,
     ) -> Result<Self> {
+        let spawned = Self::spawn(assets, cancel, &mut *tick)?;
+        Ok(Self::attach(spawned, assets, tick))
+    }
+
+    /// Wrap a worker started by [`Self::spawn`] for use with `assets`, which
+    /// must be the assets it was started with.
+    pub(crate) fn attach(
+        spawned: Spawned,
+        assets: &'a KokoroAssets,
+        tick: &'a mut dyn FnMut() -> Result<()>,
+    ) -> Self {
+        Self {
+            socket: spawned.socket,
+            _child: spawned.child,
+            offer: kokoro_offer(),
+            tick,
+            lexicon: &assets.lexicon,
+        }
+    }
+
+    /// Start the worker and wait for its ready signal.
+    pub(crate) fn spawn(
+        assets: &KokoroAssets,
+        cancel: &Cancellation,
+        tick: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Spawned> {
         let path = executable()?;
         let fds: Vec<_> = assets.files.iter().map(AsRawFd::as_raw_fd).collect();
         let (socket, remote) = UnixStream::pair().map_err(|_| failed())?;
@@ -212,61 +246,32 @@ impl<'a> KokoroProcess<'a> {
         }
         let child = Worker(command.spawn().map_err(|_| missing())?);
         drop(command);
-        let mut process = Self {
-            socket,
-            _child: child,
-            offer: kokoro_offer(),
-            tick,
-            lexicon: &assets.lexicon,
-        };
+        let mut socket = socket;
         let mut handshake = [0; 4];
-        process.read_exact(
+        read_all(
+            &mut socket,
             &mut handshake,
             cancel,
             Instant::now() + Duration::from_secs(20),
+            tick,
         )?;
         if &handshake != b"KOK1" {
             return Err(failed());
         }
-        Ok(process)
+        Ok(Spawned { socket, child })
     }
 
     fn tick(&mut self, cancel: &Cancellation, deadline: Instant) -> Result<()> {
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-        if Instant::now() >= deadline {
-            return Err(InferenceError::new(
-                ErrorCode::TimedOut,
-                "Local speech synthesis took too long.",
-            ));
-        }
-        (self.tick)()
+        check(cancel, deadline, &mut *self.tick)
     }
 
     fn read_exact(
         &mut self,
-        mut output: &mut [u8],
+        output: &mut [u8],
         cancel: &Cancellation,
         deadline: Instant,
     ) -> Result<()> {
-        while !output.is_empty() {
-            self.tick(cancel, deadline)?;
-            match self.socket.read(output) {
-                Ok(0) => return Err(failed()),
-                Ok(count) => output = &mut output[count..],
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => return Err(failed()),
-            }
-        }
-        Ok(())
+        read_all(&mut self.socket, output, cancel, deadline, &mut *self.tick)
     }
 
     fn write_all(
@@ -293,6 +298,49 @@ impl<'a> KokoroProcess<'a> {
         }
         Ok(())
     }
+}
+
+fn check(
+    cancel: &Cancellation,
+    deadline: Instant,
+    tick: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    if Instant::now() >= deadline {
+        return Err(InferenceError::new(
+            ErrorCode::TimedOut,
+            "Local speech synthesis took too long.",
+        ));
+    }
+    tick()
+}
+
+fn read_all(
+    socket: &mut UnixStream,
+    mut output: &mut [u8],
+    cancel: &Cancellation,
+    deadline: Instant,
+    tick: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    while !output.is_empty() {
+        check(cancel, deadline, &mut *tick)?;
+        match socket.read(output) {
+            Ok(0) => return Err(failed()),
+            Ok(count) => output = &mut output[count..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(failed()),
+        }
+    }
+    Ok(())
 }
 
 impl Synthesizer for KokoroProcess<'_> {

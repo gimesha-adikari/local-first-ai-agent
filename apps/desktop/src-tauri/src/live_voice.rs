@@ -83,6 +83,10 @@ struct Metrics {
     transcript_ms: Option<u64>,
     first_token_ms: Option<u64>,
     playback_ms: Option<u64>,
+    /// Speech steps of the latest turn, for latency splits.
+    speak_ms: Option<u64>,
+    kokoro_ready_ms: Option<u64>,
+    first_segment_ms: Option<u64>,
     interrupt_ms: Option<u64>,
     /// When the screen model's answer was complete.
     screen_answer_ms: Option<u64>,

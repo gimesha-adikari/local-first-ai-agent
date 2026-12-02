@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     capture::pipewire::playback::{Playback, PlaybackStatus},
-    kokoro_process::{KokoroProcess, cancelled},
+    kokoro_process::{KokoroAssets, KokoroProcess, Spawned, cancelled},
     live::SharedScreen,
     speech_output::SpeechDesk,
     speech_process::WhisperProcess,
@@ -86,22 +86,42 @@ pub(super) fn process(
         });
         // Looked up now: watching may have begun or ended since the turn did.
         let shared = screen();
-        return answer_from_screen(
-            run,
-            engine,
-            &gate,
-            shared.as_ref().and_then(SharedScreen::watch),
-            heard,
-            cancel,
-            &mut |text| {
-                let mut text = Some(text);
-                guarded(|| {
-                    speak(run, engine, &gate, speech, cancel, &mut || {
-                        Ok(text.take().map_or(Next::Done, Next::Say))
+        // Kokoro takes about two seconds to load, and the answer is read only
+        // once it exists. Load it now, inside this turn, while the screen part
+        // runs. Nothing is synthesized and no text is involved. It is dropped
+        // unused if the turn ends without an answer to read.
+        let understood = heard
+            .as_ref()
+            .is_ok_and(|heard| heard.value().chars().any(char::is_alphanumeric));
+        let stop = Cancellation::default();
+        return std::thread::scope(|scope| {
+            let (hand_over, warmed) = std::sync::mpsc::channel();
+            if understood {
+                scope.spawn(|| warm_speech(&gate, speech, cancel, &stop, hand_over));
+            } else {
+                drop(hand_over);
+            }
+            let result = answer_from_screen(
+                run,
+                engine,
+                &gate,
+                shared.as_ref().and_then(SharedScreen::watch),
+                heard,
+                cancel,
+                &mut |text| {
+                    // A worker that failed to start leaves nothing to receive.
+                    let warm = warmed.recv().ok();
+                    let mut text = Some(text);
+                    guarded(|| {
+                        speak(run, engine, &gate, speech, cancel, warm, &mut || {
+                            Ok(text.take().map_or(Next::Done, Next::Say))
+                        })
                     })
-                })
-            },
-        );
+                },
+            );
+            stop.cancel();
+            result
+        });
     }
     gate.check_model()?;
     let (text, labels) = match transcribe(&gate, utterance, cancel) {
@@ -128,7 +148,7 @@ pub(super) fn process(
         let synthesis = scope.spawn(|| {
             let result = guarded(|| {
                 let mut read = 0;
-                speak(run, engine, &gate, speech, cancel, &mut || {
+                speak(run, engine, &gate, speech, cancel, None, &mut || {
                     let finished = output.generation_done.load(Ordering::Acquire);
                     let Some((message, labels, sentence)) = output.sentence(&mut read, finished)
                     else {
@@ -390,12 +410,52 @@ enum Next {
     Done,
 }
 
+/// A started Kokoro worker and the assets it was started with.
+struct Warm {
+    assets: Arc<KokoroAssets>,
+    spawned: Spawned,
+}
+
+/// Start Kokoro ahead of its text and pass it to the turn. Any failure, or a
+/// stop, only means the worker is started when the text arrives, as it always
+/// was. The worker dies with the thread that started it, so this thread stays
+/// until the turn ends and `stop` is raised.
+fn warm_speech(
+    gate: &VoiceTurn<'_>,
+    speech: &SpeechDesk,
+    turn: &Cancellation,
+    stop: &Cancellation,
+    hand_over: std::sync::mpsc::Sender<Warm>,
+) {
+    let Ok(assets) = speech.voice_assets(gate, stop) else {
+        return;
+    };
+    let mut tick = || {
+        if turn.is_cancelled() {
+            Err(cancelled())
+        } else {
+            Ok(())
+        }
+    };
+    let Ok(spawned) = KokoroProcess::spawn(&assets, stop, &mut tick) else {
+        return;
+    };
+    if hand_over.send(Warm { assets, spawned }).is_err() {
+        return;
+    }
+    drop(hand_over);
+    while !stop.is_cancelled() {
+        std::thread::sleep(POLL);
+    }
+}
+
 fn speak(
     run: &Run,
     engine: &Engine,
     gate: &VoiceTurn<'_>,
     speech: &SpeechDesk,
     cancel: &Cancellation,
+    warm: Option<Warm>,
     next: &mut dyn FnMut() -> Result<Next>,
 ) -> Result<()> {
     let playback = RefCell::new(None::<Playback>);
@@ -425,9 +485,25 @@ fn speak(
         }
         Ok(status)
     };
-    let assets = speech.voice_assets(gate, cancel)?;
+    #[cfg(test)]
+    {
+        run.state().metrics.speak_ms = Some(super::epoch_ms());
+    }
+    // A worker started while the screen was being read is used if it came up
+    // for the assets that are cached now; otherwise the usual start.
+    let (assets, warm) = match warm {
+        Some(Warm { assets, spawned }) => (assets, Some(spawned)),
+        None => (speech.voice_assets(gate, cancel)?, None),
+    };
     let mut tick = || poll().map(|_| ());
-    let mut provider = KokoroProcess::start(&assets, cancel, &mut tick)?;
+    let mut provider = match warm {
+        Some(spawned) => KokoroProcess::attach(spawned, &assets, &mut tick),
+        None => KokoroProcess::start(&assets, cancel, &mut tick)?,
+    };
+    #[cfg(test)]
+    {
+        run.state().metrics.kokoro_ready_ms = Some(super::epoch_ms());
+    }
     let produced = (|| -> Result<()> {
         let mut synthesis = None;
         let voice = &KOKORO_VOICES[0].0;
@@ -449,6 +525,14 @@ fn speak(
                 let Some(audio) = voice_segment(run, synthesis, &mut provider, input)? else {
                     continue;
                 };
+                #[cfg(test)]
+                {
+                    let mut state = run.state();
+                    state
+                        .metrics
+                        .first_segment_ms
+                        .get_or_insert_with(super::epoch_ms);
+                }
                 if playback.borrow().is_none() {
                     *playback.borrow_mut() = Some(Playback::open(KOKORO_PCM, cancel.clone())?);
                 }
