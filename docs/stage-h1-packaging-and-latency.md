@@ -31,7 +31,7 @@ expects, or lists anything with `model` in its path or a `.gguf` file.
 | Whisper, Kokoro, chat, vision and embedding models | **not bundled**; the app downloads or imports them | policy; the package holds no `.gguf`, `.onnx` or `voices.bin` |
 | WebKitGTK 4.1, GTK 3 and the other linked libraries | `Depends`, filled in by Tauri (`libwebkit2gtk-4.1-0`, `libgtk-3-0`) | the executable cannot start without them |
 | `libpipewire-0.3` | `Depends` (`libpipewire-0.3-0t64 \| libpipewire-0.3-0`) | opened with `dlopen` for capture, microphone and playback |
-| `bubblewrap`, `util-linux` (`prlimit`) | `Depends` | every sandboxed tool and OCR run goes through `/usr/bin/bwrap` and `/usr/bin/prlimit` and refuses without them |
+| `bubblewrap`, `util-linux` (`prlimit`) | `Depends` | every sandboxed tool and OCR run goes through `/usr/bin/bwrap` and `/usr/bin/prlimit` and refuses without them; since Stage H2a the vision, Whisper and Kokoro helpers also run only through `/usr/bin/bwrap` and refuse to start without it |
 | `tesseract-ocr`, `tesseract-ocr-eng` | `Depends` | text recognition for screen and attachments; `/usr/bin/tesseract` and the tessdata directory are fixed paths |
 | `poppler-utils` | `Depends` | `pdftotext` and `pdfinfo` for PDF attachments, at fixed paths |
 | `gnome-keyring \| kwalletmanager` | `Recommends` | a Secret Service for provider keys; keys are refused without one but the app starts |

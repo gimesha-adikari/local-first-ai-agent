@@ -3,7 +3,7 @@
 Usage: python3 -I compare_answers.py RECORDED.log NEW.log
 
 Each log holds `ASK {json}` lines (see 06-C2a2). Answers are compared by
-`(group, id)`. Only answers and outcomes are compared; nothing is printed that
+`(group, set, id)`; an id repeats across the frozen and paraphrase sets. Only answers and outcomes are compared; nothing is printed that
 is not already in the recorded evidence.
 """
 import json
@@ -16,7 +16,9 @@ def read(path):
         for line in log:
             if "ASK " in line:
                 ask = json.loads(line[line.index("ASK ") + 4:])
-                found[(ask["group"], ask["id"])] = ask
+                key = (ask["group"], ask.get("set", ""), ask["id"])
+                assert key not in found, key
+                found[key] = ask
     return found
 
 
@@ -35,7 +37,7 @@ def main():
     print(f"recorded {len(recorded)}, new {len(new)}, identical {same}, "
           f"different {len(different)}, only in new {len(extra)}")
     for key, kind, old, now in different:
-        print(f"  {key[0]}/{key[1]} {kind}: recorded={old!r} new={now!r}")
+        print(f"  {key[0]}/{key[1]}/{key[2]} {kind}: recorded={old!r} new={now!r}")
     sys.exit(1 if different else 0)
 
 

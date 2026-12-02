@@ -25,7 +25,11 @@ Watching is the screen lease. It starts from the person's action, lasts at most
 | The main window is destroyed | the desktop cancels the question and the session and stops the screen monitor |
 
 There is no helper without a lease. The helper is also killed by the kernel if
-the app's process dies (`PR_SET_PDEATHSIG`).
+the app's process dies (`PR_SET_PDEATHSIG`). Since
+[Stage H2a](stage-h2a-hardening.md) the helper runs in a bubblewrap sandbox
+with no network and no files but its own binary and the system libraries; the
+supervised process is bubblewrap, and ending the helper waits for the helper
+behind it.
 
 "Running" is the PipeWire stream reaching its streaming state, within 5 s of
 connecting to it. Seven runs in the headless session took 15 to 21 ms from the

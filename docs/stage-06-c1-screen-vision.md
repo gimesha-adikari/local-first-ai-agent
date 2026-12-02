@@ -71,10 +71,15 @@ output, an empty environment, discarded standard error, no core dumps, a kill
 signal when the spawning thread or the app ends, and the two model files passed
 as already opened read-only descriptors.
 
-This is not a sandbox. There is no network namespace, seccomp filter or
-filesystem restriction, so **the containment does not deny network or file
-access**. The helper's own code makes no network request. Its descriptors keep
-the model paths out of the protocol; they do not restrict what it may open.
+This was not a sandbox when 06-C1 was written: there was no network namespace
+or filesystem restriction, so the containment above did not deny network or
+file access. **Stage H2a changed that.** The helper now always runs in a
+bubblewrap sandbox with no network at all, no files but its own binary and
+the system libraries, and nothing writable but a small tmpfs; it is not
+started where that cannot be made. See
+[Stage H2a](stage-h2a-hardening.md). The helper's own code still makes no
+network request, and its descriptors still keep the model paths out of the
+protocol.
 
 ## Model
 

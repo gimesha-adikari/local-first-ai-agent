@@ -95,8 +95,9 @@ durations. It holds no pixels or text.
 The policy now refuses a destination for `core.screen-vision/1` whatever grant
 is asked for; before this stage a grant could be issued for such a request. A
 static test checks that the pipeline's sources name nothing that reaches a
-network. **The vision helper is still not sandboxed**, so nothing at the
-operating-system level stops that process from opening a socket.
+network. **The vision helper was not sandboxed at this stage**, so nothing at
+the operating-system level stopped that process from opening a socket. It has
+run in a sandbox with no network since [Stage H2a](stage-h2a-hardening.md).
 
 ## Experiments
 
@@ -228,5 +229,5 @@ answers for hand scoring and asserts none of them. Logs, marks and scripts are i
 - Highlighted text is still dropped by OCR; visual and count answers are weak
   and wrong answers are stated confidently.
 - The first ask after the helper unloads takes about 14 s.
-- The helper is not sandboxed.
+- The helper was not sandboxed (it is since [Stage H2a](stage-h2a-hardening.md)).
 - Not measured: real captured screens, other languages or hardware.

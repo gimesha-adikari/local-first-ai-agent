@@ -224,7 +224,11 @@ pinned sherpa-onnx archive (size and SHA-256 are checked). It uses
 `target/kokoro-runtime/` or the file named by `AGENT_KOKORO_ARCHIVE`, and
 downloads it once over https only when neither exists. To build offline, copy the
 archive into `target/kokoro-runtime/` or set `AGENT_KOKORO_ARCHIVE`;
-`scripts/check-kokoro-archive-handling.sh` checks this without a network. The package depends on Tesseract with English data and the PipeWire client
+`scripts/check-kokoro-archive-handling.sh` checks this without a network.
+The vision, Whisper and Kokoro helpers run only inside a bubblewrap sandbox
+with no network, no home directory and nothing writable but a small tmpfs
+([Stage H2a](docs/stage-h2a-hardening.md)); without `bubblewrap` and
+unprivileged user namespaces they refuse to start. The package depends on Tesseract with English data and the PipeWire client
 library for contextual screen-region text recognition. Other OCR languages
 are optional `tesseract-ocr-*` packages; the recommended set is listed in
 `/usr/share/doc/local-first-ai-agent/README.ocr-languages`.

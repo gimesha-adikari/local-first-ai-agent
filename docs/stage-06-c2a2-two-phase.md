@@ -284,7 +284,7 @@ carry a `set` name. Logs, marks and scripts are in
 
 ## Known limits
 
-- The vision helper is still not sandboxed.
+- The vision helper was not sandboxed here; it is since [Stage H2a](stage-h2a-hardening.md).
 - A recogniser that hangs delays the image-only answer by its 30 s limit.
 - A question that shares fewer than two words with every line of a screen too
   large to send whole still sees only part of it.
