@@ -219,13 +219,38 @@ pub fn command(
     Ok(command)
 }
 
-/// Every process below `root`, with the start time that tells a process from a
-/// later one that got its number.
-fn below(root: u32) -> Vec<(u32, u64)> {
+/// The start time of a process, which tells it from a later one that got its
+/// number, or `None` if it is not there.
+fn started(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the command name, which may hold spaces and brackets.
+    stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()
+}
+
+/// The children of `pid`, from the kernel's per-task lists. `None` where the
+/// kernel does not offer them.
+fn children(pid: u32) -> Option<Vec<u32>> {
+    let mut found = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .ok()?
+        .flatten()
+    {
+        let list = std::fs::read_to_string(task.path().join("children")).ok()?;
+        found.extend(
+            list.split_whitespace()
+                .filter_map(|pid| pid.parse::<u32>().ok()),
+        );
+    }
+    Some(found)
+}
+
+/// Every process below `root`, with its start time, from the whole process
+/// table. Slower than [`children`], which is tried first.
+fn scan_below(root: u32) -> Vec<(u32, u64)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    let mut table: Vec<(u32, u32, u64)> = Vec::new();
+    let mut table: Vec<(u32, u32)> = Vec::new();
     for entry in entries.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -237,32 +262,51 @@ fn below(root: u32) -> Vec<(u32, u64)> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        // Fields after the command name, which may hold spaces and brackets.
-        let Some((_, tail)) = stat.rsplit_once(") ") else {
-            continue;
-        };
-        let fields: Vec<&str> = tail.split(' ').collect();
-        if let (Some(parent), Some(started)) = (
-            fields.get(1).and_then(|field| field.parse().ok()),
-            fields.get(19).and_then(|field| field.parse().ok()),
-        ) {
-            table.push((pid, parent, started));
+        let parent = stat
+            .rsplit_once(") ")
+            .and_then(|(_, tail)| tail.split(' ').nth(1)?.parse().ok());
+        if let Some(parent) = parent {
+            table.push((pid, parent));
         }
     }
     let mut found = vec![root];
     let mut next = 0;
-    let mut below = Vec::new();
     while next < found.len() {
         let parent = found[next];
-        for &(pid, of, started) in &table {
+        for &(pid, of) in &table {
             if of == parent && !found.contains(&pid) {
                 found.push(pid);
-                below.push((pid, started));
             }
         }
         next += 1;
     }
-    below
+    found
+        .into_iter()
+        .skip(1)
+        .filter_map(|pid| Some((pid, started(pid)?)))
+        .collect()
+}
+
+/// Every process below `root`, with its start time.
+fn below(root: u32) -> Vec<(u32, u64)> {
+    let mut found: Vec<u32> = vec![root];
+    let mut next = 0;
+    while next < found.len() {
+        let Some(children) = children(found[next]) else {
+            return scan_below(root);
+        };
+        for pid in children {
+            if !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+        next += 1;
+    }
+    found
+        .into_iter()
+        .skip(1)
+        .filter_map(|pid| Some((pid, started(pid)?)))
+        .collect()
 }
 
 fn present(pid: u32, started: u64) -> bool {
@@ -537,6 +581,36 @@ mod tests {
             message.contains("bubblewrap") && !message.contains('/'),
             "{message}"
         );
+    }
+
+    #[test]
+    fn both_ways_of_finding_what_runs_below_a_process_agree() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            .spawn()
+            .expect("shell");
+        let mut fast = Vec::new();
+        for _ in 0..200 {
+            fast = below(child.id());
+            if fast.len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut slow = scan_below(child.id());
+        slow.sort_unstable();
+        fast.sort_unstable();
+        assert_eq!(fast.len(), 2, "{fast:?}");
+        assert_eq!(fast, slow);
+        let sleepers = fast.clone();
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        // The sleepers outlive their shell; end them through their numbers.
+        for (pid, started) in sleepers {
+            assert!(present(pid, started));
+            // SAFETY: signalling a process this test started.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        }
     }
 
     #[test]
