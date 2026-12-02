@@ -719,6 +719,10 @@ fn snapshot(record: &Mutex<EgressRecord>) -> EgressRecord {
 }
 
 #[cfg(test)]
+#[path = "frame_tests.rs"]
+mod frame_tests;
+
+#[cfg(test)]
 #[path = "policy_tests.rs"]
 mod policy_tests;
 
