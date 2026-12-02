@@ -268,7 +268,7 @@ read `/etc/passwd`, cannot write under `/etc`, cannot connect).
 
 All numbers below are from this machine (CPU only), with the sandbox on
 ("after") and, for "before", the commit before the sandbox was wired in
-(`f4beb3a`'s parent state, helpers started directly). Harnesses: the
+(the build at the start of this stage, `4a87d35`, with helpers started directly). Harnesses: the
 06-C2a2 product test (`target/measure-h2a/product.sh`), the 06-C2b harness
 (`docs/stage-06-c2b-measure/run.sh`) and the 06-E voice harness
 (`docs/stage-06-e-measure/run.sh`).
@@ -297,7 +297,7 @@ reported `onDevice` true. Peak memory is the same (below).
 
 | Measure | Before | After |
 | --- | --- | --- |
-| Start of a sandbox (`bwrap` around `true`, median of 50) | 0.8 ms directly | 9.7 ms; the first start of a process adds the same again for the self-test |
+| Start of a sandbox (`bwrap` around `true`, median of repeated runs) | 0.8 ms directly | 9.7 ms; the first start of a process adds the same again for the self-test |
 | Frozen-set product run, wall time (57 questions) | 470 s | 489 s |
 | Dense ask, product test, median total (ms) | 9181 | 9333 |
 | Sparse ask, product test, median total (ms) | 4262 | 4140 |
@@ -313,10 +313,10 @@ reported `onDevice` true. Peak memory is the same (below).
 
 The sandbox adds about 10 ms at start and nothing measurable to model memory.
 Voice first audio is 2% (dense) and 4% (sparse) slower in the one sandboxed run
-made. The dense figure is inside the spread of the unsandboxed runs; the
-sparse figure is slightly outside it. Only one sandboxed run was made, nothing in the sandbox is on the
-path of a turn after the helpers have started, and the cause is not known, so
-it is reported here as a possible small cost and not as noise.
+made, and both figures are slightly above the three unsandboxed runs. Only one
+sandboxed run was made, nothing in the sandbox sits on the path of a turn once
+the helpers have started, and the cause is not known, so it is reported here
+as a possible small cost and not as noise.
 
 One cold vision load in the product test took 7.5 s against 0.67 s: it came
 after unrelated heavy work had pushed the model file out of the page cache. A
@@ -377,14 +377,14 @@ behind it.
 - A helper is now a grandchild of the app; `Child::process_id()` is the
   sandbox's pid. `helper_sandbox::end` finds the processes below it, kills the
   sandbox, waits for it, and waits up to 3 s for them to be gone (start times
-  protect against a reused pid). Ending a vision helper with 1.5 GiB takes about 100 ms
-  longer than killing a direct child, and the harness takes that into account.
+  protect against a reused pid). A test with a helper holding 1.5 GiB sees it
+  gone when `end` returns, after about 100 ms.
 - There is no seccomp filter and no address-space limit, on purpose (see
   Design). A compromised helper could still use the CPU and up to the memory of
   the machine, and could signal processes in its own pid namespace only.
-- The helper's libraries come from `/usr/lib` of the host, read-only. A
-  host with its libraries elsewhere (`/lib` as a real directory) is not
-  supported by this profile and refuses to start, with the message above.
+- The helper's libraries come from `/usr/lib` of the host, read-only. A host
+  whose libraries are not under `/usr/lib` was not tried; the profile would
+  not find them.
 
 ## Not done or not verified
 
