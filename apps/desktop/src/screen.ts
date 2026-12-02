@@ -86,19 +86,30 @@ type Availability = {
   cloud?: boolean;
 };
 
-/** Why Include my screen can't be used now, or `null` when it can. */
-export function screenToggleBlock({ status, dictated, cloud }: Availability): string | null {
+/** Why the watched screen can't be asked about, whoever is asking, or `null`. */
+function watchBlock(status: ScreenLiveStatus | null): string | null {
   const view = watchView(status);
   if (view.kind === "choosing") return "Choose a screen to share first.";
   if (view.kind !== "watching") return "Start screen watching to use this.";
-  if (status!.voiceActive) {
-    return cloud ? "Not available during a cloud voice session." : "Not available during a voice conversation or reply.";
-  }
   const model = status!.screen?.model;
   if (model?.state === "failed") return `The screen model couldn't load. ${model.message}`;
   if (!model || model.state === "ended") return "Start screen watching to use this.";
-  return dictated ? "Only a typed question can include your screen." : null;
+  return null;
 }
+
+/** Why Include my screen can't be used in Chat now, or `null` when it can. */
+export function screenToggleBlock({ status, dictated, cloud }: Availability): string | null {
+  if (watchView(status).kind === "watching" && status!.voiceActive) {
+    return cloud ? "Not available during a cloud voice session." : "Not available during a voice conversation or reply.";
+  }
+  return watchBlock(status) ?? (dictated ? "Only a typed question can include your screen." : null);
+}
+
+/**
+ * Why a local voice conversation can't include the screen now, or `null` when
+ * it can. The conversation being voice is no reason.
+ */
+export const voiceScreenBlock = (status: ScreenLiveStatus | null) => watchBlock(status);
 
 /** Why a message with the toggle on can't be sent as it stands. */
 export function screenSendBlock({ research, attachments, documents, ...availability }: Availability & {
@@ -132,7 +143,7 @@ export function screenComposerStatus({ asking, stopping, included, busy, blocked
 export function modelText(model: ScreenModelState, preload: { totalMs: number } | null) {
   switch (model.state) {
     case "awaiting_screen": return "The screen model loads once your screen is shared.";
-    case "waiting_for_voice": return "Waiting for voice: the screen model loads when the voice turn ends.";
+    case "waiting_for_voice": return "Waiting for voice: the screen model loads when voice finishes.";
     case "loading": return "Loading the screen model… A question sent now waits for it.";
     case "ready": return preload ? `Screen model ready (loaded in ${(preload.totalMs / 1000).toFixed(1)} s)` : "Screen model ready";
     case "failed": return `The screen model couldn't load. ${model.message}`;
@@ -185,7 +196,11 @@ export function settleTurn(turns: ScreenTurn[], key: number, { receipt, answer, 
   return { turns: next, refusal: null };
 }
 
-export function answerMarkers(turn: ScreenTurn) {
+/** What showing a screen question and its answer needs, typed or spoken. */
+export type ShownScreenTurn = Pick<ScreenTurn,
+  "key" | "question" | "text" | "state" | "cut" | "imageOnly" | "changing" | "note">;
+
+export function answerMarkers(turn: ShownScreenTurn) {
   if (turn.state !== "answered") return [];
   return [
     "From your screen",

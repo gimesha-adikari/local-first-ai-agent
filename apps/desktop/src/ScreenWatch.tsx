@@ -4,7 +4,7 @@ import { MonitorIcon, Spinner } from "./icons";
 import { errorMessage } from "./inference";
 import {
   answerMarkers, appendPiece, endedText, keepLease, modelText, remainingText, rescope, screenCopy, settleTurn,
-  startTurn, watchLease, watchView, type ScreenLiveStatus, type ScreenReply, type ScreenTurn,
+  startTurn, watchLease, watchView, type ScreenLiveStatus, type ScreenReply, type ScreenTurn, type ShownScreenTurn,
 } from "./screen";
 
 type Control = "start" | "renew" | "stop";
@@ -190,7 +190,7 @@ export function ScreenToggle({ screen, unavailable }: { screen: ScreenWatchContr
   );
 }
 
-export function ScreenTurnView({ turn, loading }: { turn: ScreenTurn; loading: boolean }) {
+export function ScreenTurnView({ turn, loading }: { turn: ShownScreenTurn; loading: boolean }) {
   const markers = answerMarkers(turn);
   return (
     <div className="turn-group">

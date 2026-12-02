@@ -79,7 +79,7 @@ test("the panel says the model is loading and how long watching lasts", () => {
 
 test("the panel says the model is waiting for voice", () => {
   const shown = panel(live({ voiceActive: true }, { state: "waiting_for_voice" }));
-  assert.match(shown, /Waiting for voice: the screen model loads when the voice turn ends\./);
+  assert.match(shown, /Waiting for voice: the screen model loads when voice finishes\./);
   assert.match(shown, /9:41 left/);
 });
 

@@ -10,7 +10,7 @@ use std::{
 };
 
 use agent_core::{
-    audio::{CAPTURE_RATE, CapturedAudio, microphone_labels},
+    audio::{CAPTURE_RATE, CapturedAudio, SpeechText, microphone_labels},
     chat::{GenerationState, MessageId, assistant_answer},
     classification::{Classified, Labels, TRANSCRIPT},
     inference::{Cancellation, ErrorCode, InferenceError, Result},
@@ -19,8 +19,14 @@ use agent_core::{
 use engine::{
     Engine,
     chat::{ChatEvent, ChatEventSink, VoiceOutput},
-    live::voice::{Utterance, VoicePhase, VoiceTurn},
-    synthesis::{KOKORO_VOICES, LocalSynthesis, ready_sentence, segments, speech_input},
+    live::{
+        UserGesture,
+        voice::{Utterance, VoicePhase, VoiceTurn},
+        watch::{FrameState, ScreenWatch},
+    },
+    synthesis::{
+        KOKORO_VOICES, LocalSynthesis, SpokenText, ready_sentence, segments, speech_input,
+    },
 };
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
@@ -28,21 +34,19 @@ use zeroize::Zeroizing;
 use crate::{
     capture::pipewire::playback::{Playback, PlaybackStatus},
     kokoro_process::{KokoroProcess, cancelled},
+    live::SharedScreen,
     speech_output::SpeechDesk,
     speech_process::WhisperProcess,
 };
 
 use super::{POLL, Run};
 
-pub(super) fn process(
-    run: &Arc<Run>,
-    engine: &Engine,
-    speech: &SpeechDesk,
+/// The transcript of one utterance, with the classes of the microphone.
+fn transcribe(
+    gate: &VoiceTurn<'_>,
     utterance: Utterance,
     cancel: &Cancellation,
-) -> Result<()> {
-    let gate = engine.reserve_voice_turn(&run.lease)?;
-    gate.check_model()?;
+) -> Result<(SpeechText, Labels)> {
     let Utterance {
         mut samples,
         trailing_silence,
@@ -55,7 +59,7 @@ pub(super) fn process(
     zeroize::Zeroize::zeroize(&mut samples[retained..]);
     samples.truncate(retained);
     let file = gate.recognition_file(cancel)?;
-    let (text, labels) = match gate.transcribe(
+    gate.transcribe(
         CapturedAudio {
             samples,
             sample_rate: CAPTURE_RATE,
@@ -64,7 +68,43 @@ pub(super) fn process(
         },
         &WhisperProcess::LiveTurn(&file),
         cancel.clone(),
-    ) {
+    )
+}
+
+pub(super) fn process(
+    run: &Arc<Run>,
+    engine: &Engine,
+    speech: &SpeechDesk,
+    utterance: Utterance,
+    cancel: &Cancellation,
+    screen: &dyn Fn() -> Option<SharedScreen>,
+) -> Result<()> {
+    let gate = engine.reserve_voice_turn(&run.lease)?;
+    if run.state().screen.in_turn {
+        let heard = transcribe(&gate, utterance, cancel).map(|(text, labels)| {
+            Classified::derived(Zeroizing::new(text.text), [&labels], TRANSCRIPT)
+        });
+        // Looked up now: watching may have begun or ended since the turn did.
+        let shared = screen();
+        return answer_from_screen(
+            run,
+            engine,
+            &gate,
+            shared.as_ref().and_then(SharedScreen::watch),
+            heard,
+            cancel,
+            &mut |text| {
+                let mut text = Some(text);
+                guarded(|| {
+                    speak(run, engine, &gate, speech, cancel, &mut || {
+                        Ok(text.take().map_or(Next::Done, Next::Say))
+                    })
+                })
+            },
+        );
+    }
+    gate.check_model()?;
+    let (text, labels) = match transcribe(&gate, utterance, cancel) {
         Err(error) if error.code == ErrorCode::Cancelled && cancel.is_cancelled() => return Ok(()),
         result => result?,
     };
@@ -83,17 +123,22 @@ pub(super) fn process(
         }
     }
     let content = Classified::derived(text.text, [&labels], TRANSCRIPT);
-    let output = Arc::new(Output::new(run.clone(), cancel.clone()));
+    let output = Arc::new(Output::new(run.clone()));
     std::thread::scope(|scope| {
         let synthesis = scope.spawn(|| {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                speak(run, engine, &gate, speech, &output)
-            }))
-            .unwrap_or_else(|_| {
-                Err(InferenceError::new(
-                    ErrorCode::WorkerStopped,
-                    "Local speech playback stopped unexpectedly.",
-                ))
+            let result = guarded(|| {
+                let mut read = 0;
+                speak(run, engine, &gate, speech, cancel, &mut || {
+                    let finished = output.generation_done.load(Ordering::Acquire);
+                    let Some((message, labels, sentence)) = output.sentence(&mut read, finished)
+                    else {
+                        return Ok(if finished { Next::Done } else { Next::Wait });
+                    };
+                    match engine.spoken_voice_sentence(&sentence, message, &labels) {
+                        Err(error) if error.code == ErrorCode::InvalidConfig => Ok(Next::Skip),
+                        result => result.map(Next::Say),
+                    }
+                })
             });
             let mut state = run.state();
             if result.is_ok() && state.activity.phase != VoicePhase::Interrupting {
@@ -144,18 +189,16 @@ struct Answer {
 struct Output {
     run: Arc<Run>,
     text: Mutex<Answer>,
-    cancel: Cancellation,
     generation_done: AtomicBool,
     playback_done: AtomicBool,
     drained: Notify,
 }
 
 impl Output {
-    fn new(run: Arc<Run>, cancel: Cancellation) -> Self {
+    fn new(run: Arc<Run>) -> Self {
         Self {
             run,
             text: Mutex::new(Answer::default()),
-            cancel,
             generation_done: AtomicBool::new(false),
             playback_done: AtomicBool::new(false),
             drained: Notify::new(),
@@ -248,14 +291,113 @@ pub(super) fn voice_segment(
     synthesis.segment(provider, input).map(Some)
 }
 
+/// Answer one voice turn from the screen. The transcript is the question,
+/// untrusted data. The local Chat model is not used and nothing is written to
+/// Chat. The screen model answers first and its answer is spoken after, both
+/// inside `gate`. A question that isn't understood is not asked, and a screen
+/// part that fails leaves the session listening.
+fn answer_from_screen(
+    run: &Run,
+    engine: &Engine,
+    gate: &VoiceTurn<'_>,
+    watch: Option<&ScreenWatch>,
+    heard: Result<Classified<Zeroizing<String>>>,
+    cancel: &Cancellation,
+    say: &mut dyn FnMut(SpokenText) -> Result<()>,
+) -> Result<()> {
+    // Speech that couldn't be transcribed at all ends the session, as it does
+    // in any turn. Silence and wordless speech are only not understood.
+    let broken = heard
+        .as_ref()
+        .err()
+        .filter(|error| !matches!(error.code, ErrorCode::InvalidConfig | ErrorCode::Cancelled))
+        .map(|error| InferenceError::new(error.code, error.message.clone()));
+    let key = heard
+        .as_ref()
+        .ok()
+        .map(|heard| heard.value().trim())
+        .filter(|question| question.chars().any(char::is_alphanumeric))
+        .map(|question| run.screen_asked(question));
+    let reply = gate.ask_screen(
+        watch,
+        // The switch the user turned on is their asking.
+        UserGesture::confirmed(),
+        heard,
+        cancel.clone(),
+        &mut |piece| {
+            if let Some(key) = key {
+                run.screen_piece(key, piece.value());
+            }
+            Ok(())
+        },
+    );
+    let changing = reply.receipt.frame == Some(FrameState::Changing);
+    let answer = match reply.answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            if let Some(broken) = broken {
+                return Err(broken);
+            }
+            run.screen_unanswered(
+                key,
+                reply.receipt.refusal.is_some(),
+                cancel.is_cancelled(),
+                changing,
+                error.message,
+            );
+            return Ok(());
+        }
+    };
+    if let Some(key) = key {
+        run.screen_answered(
+            key,
+            answer.text.value(),
+            answer.cut,
+            answer.image_only,
+            changing,
+        );
+    }
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let text = match engine.spoken_screen_answer(&answer.text, answer.cut) {
+        // Nothing in it can be read aloud.
+        Err(error) if error.code == ErrorCode::InvalidConfig => return Ok(()),
+        result => result?,
+    };
+    match say(text) {
+        Err(error) if error.code == ErrorCode::Cancelled => Ok(()),
+        result => result,
+    }
+}
+
+/// A panic in speech or playback ends the turn with an error.
+fn guarded(speak: impl FnOnce() -> Result<()>) -> Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(speak)).unwrap_or_else(|_| {
+        Err(InferenceError::new(
+            ErrorCode::WorkerStopped,
+            "Local speech playback stopped unexpectedly.",
+        ))
+    })
+}
+
+/// What there is to read aloud now.
+enum Next {
+    Say(SpokenText),
+    /// Text with nothing to say in it.
+    Skip,
+    Wait,
+    Done,
+}
+
 fn speak(
     run: &Run,
     engine: &Engine,
     gate: &VoiceTurn<'_>,
     speech: &SpeechDesk,
-    output: &Output,
+    cancel: &Cancellation,
+    next: &mut dyn FnMut() -> Result<Next>,
 ) -> Result<()> {
-    let cancel = &output.cancel;
     let playback = RefCell::new(None::<Playback>);
     let poll = || -> Result<Option<PlaybackStatus>> {
         if cancel.is_cancelled() {
@@ -287,22 +429,18 @@ fn speak(
     let mut tick = || poll().map(|_| ());
     let mut provider = KokoroProcess::start(&assets, cancel, &mut tick)?;
     let produced = (|| -> Result<()> {
-        let mut read = 0;
         let mut synthesis = None;
         let voice = &KOKORO_VOICES[0].0;
         loop {
             poll()?;
-            let finished = output.generation_done.load(Ordering::Acquire);
-            let Some((message, labels, sentence)) = output.sentence(&mut read, finished) else {
-                if finished {
-                    break;
+            let text = match next()? {
+                Next::Say(text) => text,
+                Next::Skip => continue,
+                Next::Wait => {
+                    std::thread::sleep(POLL);
+                    continue;
                 }
-                std::thread::sleep(POLL);
-                continue;
-            };
-            let text = match engine.spoken_voice_sentence(&sentence, message, &labels) {
-                Err(error) if error.code == ErrorCode::InvalidConfig => continue,
-                result => result?,
+                Next::Done => break,
             };
             let synthesis = synthesis
                 .get_or_insert_with(|| engine.local_synthesis(text.source.clone(), cancel.clone()));
@@ -340,6 +478,9 @@ fn speak(
 }
 
 #[cfg(test)]
+mod screen_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{super::tests, *};
 
@@ -349,7 +490,7 @@ mod tests {
             let engine = tests::engine();
             let run = tests::session(&engine);
             let cancel = run.start_turn().unwrap();
-            let output = Output::new(run.clone(), cancel.clone());
+            let output = Output::new(run.clone());
             if decoded {
                 output.playback_done.store(true, Ordering::Release);
                 tauri::async_runtime::block_on(output.drain());
@@ -366,7 +507,7 @@ mod tests {
     #[test]
     fn a_capped_reply_shortens_speech_and_leaves_the_screen_text() {
         let engine = tests::engine();
-        let output = Output::new(tests::session(&engine), Cancellation::default());
+        let output = Output::new(tests::session(&engine));
         for text in ["Paris is lovely. It sits", " on the"] {
             output.send(ChatEvent::Delta {
                 id: 1,

@@ -1541,6 +1541,10 @@ button.citation-chip:hover { background: var(--accent); color: var(--on-accent);
   font-size: 13px;
 }
 .live-voice-turn p, .live-voice details p { margin: 4px 0; }
+.live-voice-screen { display: grid; gap: 4px; font-size: 13px; }
+.live-voice-screen p.hint { margin: 0; }
+.live-voice-screen label { display: inline-flex; align-items: center; gap: 6px; justify-self: start; }
+.live-voice-screen-turns { max-height: 220px; overflow: auto; }
 .live-voice-turn strong { margin-right: 4px; }
 .live-voice .link-button { justify-self: start; }
 

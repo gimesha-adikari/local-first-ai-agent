@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "./inference";
+import { screenCopy, voiceScreenBlock, type ScreenLiveStatus, type ShownScreenTurn } from "./screen";
+import { ScreenTurnView } from "./ScreenWatch";
 import { indicatorVisible } from "./translation";
 
 type Mode = "speakers" | "headphones";
@@ -14,16 +16,55 @@ type Snapshot = {
   phase: Phase; microphoneOpen: boolean; listening: boolean; conversationId: number | null;
   transcript: string; answer: string; settled: number; notice: string | null;
   readingNotice: string | null; receipt: Receipt | null;
+} & ScreenView;
+/** The screen part of a conversation. The host holds it, in memory only. */
+type ScreenView = {
+  includeScreen: boolean; turnIncludesScreen: boolean;
+  screenTurns: ShownScreenTurn[]; screenNotice: string | null;
 };
+type Control = "stop" | "interrupt" | "include_screen" | "exclude_screen";
 
 const phaseLabel: Record<Phase, string> = {
   starting: "Connecting", listening: "Listening", thinking: "Preparing answer", speaking: "Speaking",
   interrupting: "Interrupting", finishing: "Saving turn", stopped: "Stopped",
 };
 
-export default function LiveVoice({ conversationId, onSettled, onOpen, blocked = null }: {
+/** Include my screen in a running local conversation. Cloud voice has none. */
+export function VoiceScreen({ status, view, onInclude }: {
+  status: ScreenLiveStatus | null; view: ScreenView; onInclude: (include: boolean) => void;
+}) {
+  const unavailable = voiceScreenBlock(status);
+  const { includeScreen, turnIncludesScreen, screenTurns, screenNotice } = view;
+  return (
+    <div className="live-voice-screen">
+      <label>
+        {/* Left on when the screen can't be asked about, it can still be turned off. */}
+        <input type="checkbox" role="switch" checked={includeScreen} disabled={!includeScreen && !!unavailable}
+          onChange={(event) => onInclude(event.target.checked)} />
+        Include my screen
+      </label>
+      <p className="hint">{screenCopy.notSaved}</p>
+      {unavailable && <p className="hint">{unavailable}{includeScreen && " Turn off Include my screen to talk to the chat model."}</p>}
+      {turnIncludesScreen
+        ? <p className="hint" role="status">This turn includes your screen.</p>
+        : includeScreen && !unavailable && <p className="hint" role="status">Your spoken questions are answered from your screen.</p>}
+      {screenNotice && <p className="hint" role="status">{screenNotice}</p>}
+      {screenTurns.length > 0 && (
+        <div className="live-voice-screen-turns">
+          {screenTurns.map((turn) => (
+            <ScreenTurnView key={turn.key} turn={turn} loading={status?.screen?.model.state === "loading"} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function LiveVoice({ conversationId, onSettled, onOpen, blocked = null, screen = null }: {
   /** Why a conversation can't start now, such as another use of the microphone. */
   blocked?: string | null;
+  /** What the host last said about screen watching. */
+  screen?: ScreenLiveStatus | null;
   conversationId: number | null;
   onSettled: (id: number) => void;
   onOpen: (id: number) => void;
@@ -145,7 +186,7 @@ export default function LiveVoice({ conversationId, onSettled, onOpen, blocked =
     }
   }
 
-  async function control(action: "stop" | "interrupt") {
+  async function control(action: Control) {
     if (session === null) return;
     if (action === "stop") setPending("stop");
     try {
@@ -204,6 +245,8 @@ export default function LiveVoice({ conversationId, onSettled, onOpen, blocked =
         </div>
       )}
       {view?.readingNotice && <p className="hint" role="status">{view.readingNotice}</p>}
+      {active && view && <VoiceScreen status={screen} view={view}
+        onInclude={(include) => { setProblem(null); void control(include ? "include_screen" : "exclude_screen"); }} />}
       {view?.conversationId != null && view.settled > 0 && view.conversationId !== conversationId && (
         <button type="button" className="link-button" onClick={() => onOpen(view.conversationId!)}>Open saved chat</button>
       )}

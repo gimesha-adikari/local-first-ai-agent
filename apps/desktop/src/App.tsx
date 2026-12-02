@@ -1554,6 +1554,7 @@ export default function App() {
         {cloudSettings && cloudVoiceOpen
           && <CloudVoice settings={cloudSettings} onActive={setCloudVoiceActive} />}
         {liveVoiceOpen && <LiveVoice
+          screen={screen.status}
           blocked={cloudVoiceActive ? "A cloud voice session is using the microphone. Stop it first." : null}
           conversationId={view.kind === "conversation" ? view.id : null}
           onOpen={(id) => void openConversation(id)}

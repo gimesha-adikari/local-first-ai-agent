@@ -17,7 +17,7 @@ use agent_core::live::{
 };
 use engine::live::{
     LiveOpenError, LiveRequest, LiveSession, MAX_SCREEN_LEASE, UserGesture,
-    watch::{AskOrigin, ScreenAsk, ScreenAskReceipt, ScreenWatch, WatchStatus},
+    watch::{AskOrigin, ModelState, ScreenAsk, ScreenAskReceipt, ScreenWatch, WatchStatus},
 };
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
 use serde::Serialize;
@@ -67,6 +67,36 @@ struct Owner {
     session: Option<Arc<Active>>,
 }
 
+/// The screen session there is, held for one question of a voice turn.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct SharedScreen(Arc<Active>);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl SharedScreen {
+    /// Its screen model, if it is a screen share. The engine decides whether
+    /// it can still be asked.
+    pub(crate) fn watch(&self) -> Option<&ScreenWatch> {
+        self.0.watch.as_ref()
+    }
+}
+
+/// A share a measurement set up itself, held as the desk holds one.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl SharedScreen {
+    pub(crate) fn measured(session: LiveSession, watch: ScreenWatch) -> Self {
+        Self(Arc::new(Active {
+            session,
+            source_ready: AtomicBool::new(true),
+            source_released: AtomicBool::new(false),
+            watch: Some(watch),
+        }))
+    }
+
+    pub(crate) fn held_again(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LiveDesk {
     owner: Mutex<Owner>,
@@ -108,6 +138,30 @@ impl LiveDesk {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn shared_screen(&self) -> Option<SharedScreen> {
+        self.owner().session.clone().map(SharedScreen)
+    }
+
+    /// Why a voice conversation can't start including the screen now, or
+    /// `None` when it can: the screen is shared and its model has not failed.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn voice_screen_block(&self) -> Option<&'static str> {
+        let status = self.owner().session.as_ref().map(|active| active.status());
+        let sharing = status.as_ref().is_some_and(|status| {
+            status.status.source == LiveSource::PortalScreen
+                && matches!(status.status.phase, LivePhase::Running)
+        });
+        voice_screen_block(
+            sharing,
+            status.as_ref().is_some_and(|status| status.source_ready),
+            status
+                .as_ref()
+                .and_then(|status| status.screen.as_ref())
+                .map(|screen| &screen.model),
+        )
+    }
+
     fn find(&self, id: LiveSessionId) -> Result<Arc<Active>, &'static str> {
         self.owner()
             .session
@@ -129,6 +183,28 @@ pub(crate) struct DesktopLiveStatus {
     /// A voice conversation or turn is going on, during which the screen
     /// cannot be asked about.
     voice_active: bool,
+}
+
+/// `sharing` is that a screen share's lease is running, `ready` that the
+/// screen has been chosen, and `model` where its screen model stands.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn voice_screen_block(
+    sharing: bool,
+    ready: bool,
+    model: Option<&ModelState>,
+) -> Option<&'static str> {
+    const START: &str = "Start screen watching to use this.";
+    if !sharing {
+        return Some(START);
+    }
+    if !ready {
+        return Some("Choose a screen to share first.");
+    }
+    match model {
+        Some(ModelState::Failed { .. }) => Some("The screen model couldn't load."),
+        Some(ModelState::Ended) | None => Some(START),
+        Some(_) => None,
+    }
 }
 
 fn main_window(window: &WebviewWindow) -> Result<(), &'static str> {
@@ -194,7 +270,7 @@ pub(crate) async fn live_session_open(
         confirm(
             &window,
             "Watch your screen?",
-            "GNOME will ask you to choose a screen to share for up to 10 minutes. While you share it, the latest picture of it is held in memory and the screen model on this computer is loaded. The picture is read only when you send a question with Include my screen. Nothing of it is saved or sent to another computer. Fullscreen apps can hide GNOME's sharing indicator. The microphone and camera are not used.",
+            "GNOME will ask you to choose a screen to share for up to 10 minutes. While you share it, the latest picture of it is held in memory and the screen model on this computer is loaded. The picture is read only when you send a question with Include my screen, typed in Chat or spoken in a voice conversation. Nothing of it is saved or sent to another computer. Fullscreen apps can hide GNOME's sharing indicator. The microphone and camera are not used.",
         ).await?
     } else {
         confirm(
@@ -514,5 +590,48 @@ impl SuspendGuard {
         // SAFETY: `time` points to writable storage for the entire call.
         (unsafe { libc::clock_gettime(id, &mut time) } == 0)
             .then(|| i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec))
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use agent_core::inference::ErrorCode;
+
+    use super::*;
+
+    #[test]
+    fn voice_can_include_the_screen_only_while_it_is_watched_with_a_usable_model() {
+        let start = Some("Start screen watching to use this.");
+        for model in [
+            ModelState::AwaitingScreen,
+            ModelState::WaitingForVoice,
+            ModelState::Loading,
+            ModelState::Ready,
+        ] {
+            assert_eq!(voice_screen_block(true, true, Some(&model)), None);
+            assert_eq!(voice_screen_block(false, true, Some(&model)), start);
+            assert_eq!(
+                voice_screen_block(true, false, Some(&model)),
+                Some("Choose a screen to share first.")
+            );
+        }
+        let failed = ModelState::Failed {
+            code: ErrorCode::LoadFailed,
+            message: "no model".into(),
+        };
+        assert_eq!(
+            voice_screen_block(true, true, Some(&failed)),
+            Some("The screen model couldn't load.")
+        );
+        assert_eq!(
+            voice_screen_block(true, true, Some(&ModelState::Ended)),
+            start
+        );
+        // A live session that is no screen share has no model.
+        assert_eq!(voice_screen_block(true, true, None), start);
+        // With nothing open there is nothing to include.
+        let desk = LiveDesk::default();
+        assert_eq!(desk.voice_screen_block(), start);
+        assert!(desk.shared_screen().is_none());
     }
 }

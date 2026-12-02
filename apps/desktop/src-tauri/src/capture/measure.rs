@@ -35,9 +35,9 @@ use zeroize::Zeroizing;
 use super::pipewire;
 
 /// The helper's process name, which the kernel cuts at 15 bytes.
-const HELPER: &str = "agent-vision-wo";
+pub(crate) const HELPER: &str = "agent-vision-wo";
 
-fn setting(name: &str) -> String {
+pub(crate) fn setting(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
 
@@ -62,7 +62,7 @@ impl Platform for Host {
 }
 
 /// An engine on the profile the download test installed the model into.
-fn engine() -> Arc<Engine> {
+pub(crate) fn engine() -> Arc<Engine> {
     let database = Path::new(&setting("AGENT_MEASURE_PROFILE")).join("profile.sqlite");
     Arc::new(
         Engine::new(
@@ -78,14 +78,14 @@ fn engine() -> Arc<Engine> {
     )
 }
 
-struct Screen {
+pub(crate) struct Screen {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
 impl Screen {
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         let mut child = Command::new("python3")
             .args(["-I", &setting("AGENT_MEASURE_CONTROLLER")])
             .stdin(Stdio::piped())
@@ -115,12 +115,12 @@ impl Screen {
         line
     }
 
-    fn ask(&mut self, command: &str) -> String {
+    pub(crate) fn ask(&mut self, command: &str) -> String {
         self.send(command);
         self.reply()
     }
 
-    fn show(&mut self, picture: &str) {
+    pub(crate) fn show(&mut self, picture: &str) {
         let path = Path::new(&setting("AGENT_MEASURE_SCREENS")).join(picture);
         self.ask(&format!("show {}", path.display()));
     }
@@ -133,15 +133,15 @@ impl Drop for Screen {
     }
 }
 
-struct Watching {
-    session: LiveSession,
-    watch: ScreenWatch,
-    monitor: JoinHandle<()>,
+pub(crate) struct Watching {
+    pub(crate) session: LiveSession,
+    pub(crate) watch: ScreenWatch,
+    pub(crate) monitor: JoinHandle<()>,
 }
 
 /// What `live_session_open` does, with the synthetic screen's node in place of
 /// the portal's.
-fn begin(engine: &Arc<Engine>, screen: &mut Screen) -> Watching {
+pub(crate) fn begin(engine: &Arc<Engine>, screen: &mut Screen) -> Watching {
     let session = engine
         .open_session(
             LiveRequest {
@@ -195,7 +195,7 @@ fn end(watching: Watching, screen: &mut Screen) {
     screen.ask("stop");
 }
 
-fn until(limit: Duration, what: &str, done: impl Fn() -> bool) -> Duration {
+pub(crate) fn until(limit: Duration, what: &str, done: impl Fn() -> bool) -> Duration {
     let began = Instant::now();
     while !done() {
         assert!(began.elapsed() < limit, "timed out waiting for {what}");
@@ -204,7 +204,7 @@ fn until(limit: Duration, what: &str, done: impl Fn() -> bool) -> Duration {
     began.elapsed()
 }
 
-fn ready(watching: &Watching) -> Value {
+pub(crate) fn ready(watching: &Watching) -> Value {
     until(Duration::from_secs(180), "the model", || {
         match watching.watch.status().model {
             ModelState::Loading => false,
@@ -219,7 +219,7 @@ fn ready(watching: &Watching) -> Value {
 }
 
 /// `(pid, parent, name, state)` of every process.
-fn processes() -> Vec<(u32, u32, String, char)> {
+pub(crate) fn processes() -> Vec<(u32, u32, String, char)> {
     std::fs::read_dir("/proc")
         .expect("proc")
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
@@ -287,11 +287,11 @@ fn plain(engine: &Engine, watch: &ScreenWatch, text: &str) -> ScreenReply {
     question(engine, watch, text, Cancellation::default(), &mut || {})
 }
 
-fn milliseconds(duration: Duration) -> f64 {
+pub(crate) fn milliseconds(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 10_000.0).round() / 10.0
 }
 
-fn summary(mut values: Vec<f64>) -> Value {
+pub(crate) fn summary(mut values: Vec<f64>) -> Value {
     values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
     let median = if values.len().is_multiple_of(2) {
@@ -303,13 +303,13 @@ fn summary(mut values: Vec<f64>) -> Value {
 }
 
 #[derive(serde::Deserialize)]
-struct Asked {
-    group: String,
-    screen: String,
-    question: String,
+pub(crate) struct Asked {
+    pub(crate) group: String,
+    pub(crate) screen: String,
+    pub(crate) question: String,
 }
 
-fn asks() -> Vec<Asked> {
+pub(crate) fn asks() -> Vec<Asked> {
     let file = std::fs::read(setting("AGENT_MEASURE_ASKS")).expect("questions");
     serde_json::from_slice(&file).expect("question list")
 }
@@ -596,7 +596,7 @@ fn measure_cancel() {
 }
 
 /// `(proportional, resident)` memory of a process in MiB.
-fn memory(pid: u32) -> Option<(f64, f64)> {
+pub(crate) fn memory(pid: u32) -> Option<(f64, f64)> {
     let rollup = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
     let field = |name: &str| -> Option<f64> {
         let line = rollup.lines().find_map(|line| line.strip_prefix(name))?;

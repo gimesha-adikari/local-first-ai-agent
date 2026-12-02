@@ -3,7 +3,7 @@
 //! Platform code stays here; the engine only ever receives a confirmed crop.
 pub(crate) mod live;
 #[cfg(test)]
-mod measure;
+pub(crate) mod measure;
 mod overlay;
 pub(crate) mod pipewire;
 mod portal;

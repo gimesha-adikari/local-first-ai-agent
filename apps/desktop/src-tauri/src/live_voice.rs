@@ -1,5 +1,7 @@
 //! The main-window owner of a gesture-scoped microphone and local voice turns.
 
+#[cfg(all(test, target_arch = "x86_64"))]
+mod measure;
 mod turn;
 
 use std::{
@@ -27,6 +29,7 @@ use engine::{
 use gtk::{gdk, prelude::*};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State, WebviewWindow};
+use zeroize::Zeroize;
 
 use crate::{
     captions::linux::{
@@ -36,7 +39,7 @@ use crate::{
     capture::pipewire::audio::{self, AudioFailure, Device},
     commands::Desktop,
     kokoro_process,
-    live::{SuspendGuard, confirm},
+    live::{LiveDesk, SharedScreen, SuspendGuard, confirm},
     speech_output::{AudioCaptureGuard, SpeechDesk},
     speech_process,
 };
@@ -46,6 +49,8 @@ pub(crate) const INDICATOR_LOST: &str =
     "The microphone indicator is no longer visible. Press Start to begin again.";
 const LEASE: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
+/// Screen questions kept on the panel, the oldest dropped first.
+const MAX_SCREEN_TURNS: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct VoiceDesk {
@@ -79,6 +84,8 @@ struct Metrics {
     first_token_ms: Option<u64>,
     playback_ms: Option<u64>,
     interrupt_ms: Option<u64>,
+    /// When the screen model's answer was complete.
+    screen_answer_ms: Option<u64>,
     /// Whether decoding was still running when the interruption arrived.
     decode_active_at_interrupt: Option<bool>,
     #[serde(skip)]
@@ -113,7 +120,57 @@ impl RevocationSource {
     }
 }
 
+/// One question spoken with the screen included. It is held here for the panel
+/// alone: never saved, and cleared when the session ends.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenTurn {
+    key: u32,
+    question: String,
+    text: String,
+    state: ScreenTurnState,
+    cut: bool,
+    image_only: bool,
+    changing: bool,
+    note: Option<String>,
+}
+
+impl Drop for ScreenTurn {
+    fn drop(&mut self) {
+        self.question.zeroize();
+        self.text.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ScreenTurnState {
+    Asking,
+    Answered,
+    Failed,
+}
+
+/// The panel's screen questions and whether turns include the screen.
+#[derive(Default)]
+struct ScreenPanel {
+    /// The switch. Off when a session starts and again when it ends.
+    include: bool,
+    /// What the switch said when the latest turn began.
+    in_turn: bool,
+    turns: Vec<ScreenTurn>,
+    asked: u32,
+    /// Why the latest turn asked nothing.
+    notice: Option<String>,
+}
+
+impl ScreenPanel {
+    fn find(&mut self, key: u32) -> Option<&mut ScreenTurn> {
+        self.turns.iter_mut().find(|turn| turn.key == key)
+    }
+}
+
 struct Session {
+    screen: ScreenPanel,
     activity: VoiceActivity,
     pending: bool,
     turn: Option<Cancellation>,
@@ -126,6 +183,7 @@ struct Session {
     skipped_segments: u32,
     /// Whether the reply on screen has a part that wasn't read aloud.
     partly_unread: bool,
+    /// Counts the finished turns that Chat may have saved.
     settled: u32,
     notice: Option<String>,
     revocation: Option<RevocationSource>,
@@ -169,6 +227,11 @@ pub(crate) struct Snapshot {
     settled: u32,
     notice: Option<String>,
     reading_notice: Option<&'static str>,
+    include_screen: bool,
+    /// The turn in hand includes the screen.
+    turn_includes_screen: bool,
+    screen_turns: Vec<ScreenTurn>,
+    screen_notice: Option<String>,
     receipt: Option<Receipt>,
     #[cfg(test)]
     metrics: Metrics,
@@ -186,6 +249,7 @@ impl Run {
             indicator: IndicatorHeartbeat::default(),
             copy_samples: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(Session {
+                screen: ScreenPanel::default(),
                 activity,
                 pending: false,
                 turn: None,
@@ -368,6 +432,8 @@ impl Run {
         state.transcript.clear();
         state.answer.clear();
         state.partly_unread = false;
+        state.screen.in_turn = state.screen.include;
+        state.screen.notice = None;
         self.allow_samples(&state);
         Some(cancel)
     }
@@ -375,11 +441,112 @@ impl Run {
     fn finish_turn(&self, live: bool) {
         let mut state = self.state();
         state.turn = None;
-        state.settled += 1;
+        // A screen turn saves nothing, so there is nothing for Chat to reload.
+        if !state.screen.in_turn {
+            state.settled += 1;
+        }
         if live && !state.closing {
-            state.activity.phase = VoicePhase::Listening;
+            state.activity.turn_ended();
             state.activity.heard_speech(Instant::now());
             self.allow_samples(&state);
+        }
+    }
+
+    /// Turn the switch on, unless `block` says why the screen can't be
+    /// included now. It applies from the next turn.
+    fn include_screen(&self, block: Option<&str>) -> Result<()> {
+        if let Some(reason) = block {
+            return Err(InferenceError::new(ErrorCode::PolicyDenied, reason));
+        }
+        let mut state = self.state();
+        if !state.closing && self.lease.control().is_active() {
+            state.screen.include = true;
+        }
+        Ok(())
+    }
+
+    /// Always possible, whatever became of watching.
+    fn exclude_screen(&self) {
+        self.state().screen.include = false;
+    }
+
+    /// Show a question that is about to be put to the screen. Looking at it
+    /// takes long enough that in headphones speech may interrupt it.
+    fn screen_asked(&self, question: &str) -> u32 {
+        let mut state = self.state();
+        state.screen.asked += 1;
+        let key = state.screen.asked;
+        if state.screen.turns.len() == MAX_SCREEN_TURNS {
+            state.screen.turns.remove(0);
+        }
+        state.screen.turns.push(ScreenTurn {
+            key,
+            question: question.to_owned(),
+            text: String::new(),
+            state: ScreenTurnState::Asking,
+            cut: false,
+            image_only: false,
+            changing: false,
+            note: None,
+        });
+        #[cfg(test)]
+        {
+            state.metrics.transcript_ms = Some(epoch_ms());
+        }
+        state.activity.look();
+        self.allow_samples(&state);
+        key
+    }
+
+    fn screen_piece(&self, key: u32, piece: &str) {
+        let mut state = self.state();
+        #[cfg(test)]
+        {
+            state.metrics.first_token_ms.get_or_insert_with(epoch_ms);
+        }
+        if let Some(turn) = state.screen.find(key) {
+            turn.text.push_str(piece);
+        }
+    }
+
+    fn screen_answered(&self, key: u32, text: &str, cut: bool, image_only: bool, changing: bool) {
+        let mut state = self.state();
+        #[cfg(test)]
+        {
+            state.metrics.screen_answer_ms = Some(epoch_ms());
+        }
+        if let Some(turn) = state.screen.find(key) {
+            turn.text.zeroize();
+            turn.text.push_str(text);
+            turn.state = ScreenTurnState::Answered;
+            turn.cut = cut;
+            turn.image_only = image_only;
+            turn.changing = changing;
+        }
+    }
+
+    /// A question without an answer. One that was refused was never taken up:
+    /// it leaves the panel and the reason is shown.
+    fn screen_unanswered(
+        &self,
+        key: Option<u32>,
+        refused: bool,
+        interrupted: bool,
+        changing: bool,
+        message: String,
+    ) {
+        let mut state = self.state();
+        if refused {
+            state.screen.turns.retain(|turn| Some(turn.key) != key);
+            state.screen.notice = Some(message);
+        } else if let Some(turn) = key.and_then(|key| state.screen.find(key)) {
+            turn.state = ScreenTurnState::Failed;
+            turn.changing = changing;
+            turn.note = Some(if interrupted {
+                "Stopped. The answer is incomplete.".into()
+            } else {
+                message
+            });
         }
     }
 
@@ -417,6 +584,10 @@ impl Run {
             settled: state.settled,
             notice: state.notice.clone(),
             reading_notice: state.partly_unread.then_some(UNREAD_NOTICE),
+            include_screen: state.screen.include,
+            turn_includes_screen: state.turn.is_some() && state.screen.in_turn,
+            screen_turns: state.screen.turns.clone(),
+            screen_notice: state.screen.notice.clone(),
             #[cfg(test)]
             metrics: state.metrics.clone(),
             receipt: state.closed.map(|receipt| Receipt {
@@ -446,6 +617,7 @@ impl Run {
         state.transcript.clear();
         state.answer.clear();
         state.partly_unread = false;
+        state.screen = ScreenPanel::default();
         if state.notice.is_none() {
             state.notice = match receipt.reason {
                 TerminalReason::UserStopped => None,
@@ -493,6 +665,9 @@ pub(crate) struct Start {
 pub(crate) enum Control {
     Stop,
     Interrupt,
+    /// Answer the turns that follow from the watched screen.
+    IncludeScreen,
+    ExcludeScreen,
 }
 
 fn check_window(window: &WebviewWindow) -> Result<()> {
@@ -688,15 +863,17 @@ pub(crate) async fn voice_conversation_start(
     }
     let gesture = confirm(
         &window, "Start voice conversation?",
-        "Use your selected microphone while this window is focused. Voice processing runs on this device. Turns are saved in Chat.",
+        "Use your selected microphone while this window is focused. Voice processing runs on this device. Turns are saved in Chat, except turns that include your screen, which are not saved.",
     ).await.map_err(|message| InferenceError::new(ErrorCode::PolicyDenied, message))?;
     let capture = speech.capture()?;
     let run = open_run(engine, request.mode, request.conversation_id, gesture)?;
     let id = run.lease.status().id;
     *desk.current() = Some(run.clone());
     let (engine, speech, graph) = (engine.clone(), speech.inner().clone(), request.graph);
+    let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        run_session(&run, &engine, &speech, capture, graph, serial);
+        let screen = || app.state::<LiveDesk>().shared_screen();
+        run_session(&run, &engine, &speech, capture, graph, serial, &screen);
     });
     Ok(id)
 }
@@ -733,6 +910,7 @@ fn run_session(
     capture: AudioCaptureGuard,
     graph: u32,
     serial: u64,
+    screen: &dyn Fn() -> Option<SharedScreen>,
 ) {
     std::thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel(1);
@@ -753,7 +931,8 @@ fn run_session(
                     ..Metrics::default()
                 };
             }
-            if let Err(error) = turn::process(run, engine, speech, utterance.audio, &cancel) {
+            if let Err(error) = turn::process(run, engine, speech, utterance.audio, &cancel, screen)
+            {
                 run.fail_turn(error, &cancel);
             }
             run.finish_turn(run.lease.control().is_active());
@@ -799,6 +978,7 @@ pub(crate) fn voice_conversation_update(
 pub(crate) fn voice_conversation_control(
     window: WebviewWindow,
     desk: State<'_, VoiceDesk>,
+    live: State<'_, LiveDesk>,
     id: LiveSessionId,
     control: Control,
 ) -> Result<()> {
@@ -810,6 +990,8 @@ pub(crate) fn voice_conversation_control(
                 run.interrupt(&mut run.state(), false);
             }
             Control::Interrupt => {}
+            Control::IncludeScreen => run.include_screen(live.voice_screen_block())?,
+            Control::ExcludeScreen => run.exclude_screen(),
         }
     }
     Ok(())
