@@ -133,6 +133,18 @@ fn probe() {
             print!("{text}");
             opened.is_ok()
         }
+        ["hold", megabytes] => {
+            // Hold memory, as a loaded model does, so that ending takes time.
+            let megabytes: usize = megabytes.parse().expect("size");
+            let mut held = vec![0_u8; megabytes << 20];
+            for index in (0..held.len()).step_by(4096) {
+                held[index] = 1;
+            }
+            println!("ready");
+            std::io::stdout().flush().expect("flush");
+            std::thread::sleep(Duration::from_secs(120));
+            held.len() == 0
+        }
         ["sleep"] => {
             println!("ready");
             std::io::stdout().flush().expect("flush");
@@ -471,8 +483,11 @@ fn gone(pids: &[u32], within: Duration) -> Option<Duration> {
 /// A sandboxed `sleep` probe started the way the hosts start their helpers: a
 /// parent-death signal in `pre_exec`, from a thread.
 fn start_sleeper() -> std::process::Child {
-    let mut command =
-        helper_sandbox::command(&program(), &[], &probing(&["sleep"])).expect("sandbox");
+    start(&["sleep"])
+}
+
+fn start(probe: &[&str]) -> std::process::Child {
+    let mut command = helper_sandbox::command(&program(), &[], &probing(probe)).expect("sandbox");
     let parent = std::process::id();
     // SAFETY: only async-signal-safe calls run between fork and exec.
     unsafe {
@@ -605,4 +620,37 @@ fn refused_child() {
         }
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
+}
+
+#[test]
+fn ending_a_helper_returns_only_when_it_has_released_its_memory() {
+    // Killing bubblewrap alone returns at once and leaves the helper to be
+    // torn down in the background; `end` waits for the helper itself.
+    let mut child = start(&["hold", "1500"]);
+    let helpers = below(child.id(), "helper_sandbox");
+    assert_eq!(helpers.len(), 1, "{helpers:?}");
+    let began = Instant::now();
+    helper_sandbox::end(&mut child);
+    let took = began.elapsed();
+    for pid in &helpers {
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "helper {pid} still there after {took:?}"
+        );
+    }
+    assert!(
+        child.try_wait().expect("status").is_some(),
+        "the sandbox process was collected"
+    );
+    eprintln!("ended in {took:?}");
+}
+
+#[test]
+fn ending_a_helper_that_has_already_gone_is_quick_and_harmless() {
+    let mut child = start(&["sleep"]);
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+    let began = Instant::now();
+    helper_sandbox::end(&mut child);
+    assert!(began.elapsed() < Duration::from_millis(500));
 }

@@ -1,5 +1,8 @@
 //! One cancellable local speech subprocess. Only PCM and a bounded text
-//! response cross the private socket. The verified model is an open file.
+//! response cross the private socket. The verified model is an open file. The
+//! process always runs in the [`agent_core::helper_sandbox`]: no network, no
+//! files but its own binary and the system libraries, nothing writable but a
+//! small memory-backed `/tmp`. Where that cannot be made, it is not started.
 
 use std::{
     io::{self, Read, Write},
@@ -8,7 +11,7 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 
@@ -17,6 +20,7 @@ use agent_core::{
         MAX_SPEECH_REPLY, MAX_SPEECH_SAMPLES, MAX_TRANSCRIPT_BYTES, SPEECH_PREVIEW_FLAG,
         SpeechAudio, SpeechRecognizer, SpeechText, WindowSpeech,
     },
+    helper_sandbox,
     inference::{Cancellation, ErrorCode, InferenceError, Result},
 };
 use zeroize::Zeroizing;
@@ -51,6 +55,16 @@ fn unavailable() -> InferenceError {
     )
 }
 
+/// What a sandbox that cannot be made means to the caller.
+pub(crate) fn refused(error: helper_sandbox::Error) -> InferenceError {
+    match error {
+        helper_sandbox::Error::Path => unavailable(),
+        helper_sandbox::Error::Sandbox(_) => {
+            InferenceError::new(ErrorCode::UnsupportedCapability, error.to_string())
+        }
+    }
+}
+
 fn failed() -> InferenceError {
     InferenceError::new(
         ErrorCode::GenerationFailed,
@@ -62,8 +76,8 @@ pub(crate) struct Worker(pub(crate) Child);
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        // Returns once the helper behind the sandbox has gone too.
+        agent_core::helper_sandbox::end(&mut self.0);
     }
 }
 
@@ -117,14 +131,17 @@ impl WhisperSession {
     }
 
     fn open(model: &std::fs::File, language: Option<&str>, mode: &str) -> Result<Self> {
-        let mut command = Command::new(executable()?);
+        let arguments = [
+            std::ffi::OsString::from(language.unwrap_or("auto")),
+            std::ffi::OsString::from(mode),
+        ];
+        let mut command =
+            helper_sandbox::command(&executable()?, &[], &arguments).map_err(refused)?;
         let (socket, remote) = UnixStream::pair().map_err(|_| failed())?;
         socket.set_nonblocking(true).map_err(|_| failed())?;
         let stdin: OwnedFd = remote.try_clone().map_err(|_| failed())?.into();
         let stdout: OwnedFd = remote.into();
         command
-            .arg(language.unwrap_or("auto"))
-            .arg(mode)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());

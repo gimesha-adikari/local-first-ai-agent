@@ -894,15 +894,13 @@ mod linux {
         // The supervised process is bubblewrap; the helper is below it.
         let inside = below(outer);
         assert!(!inside.is_empty(), "the helper behind bubblewrap");
+        // Dropping returns only once the helper itself is gone, not merely
+        // its bubblewrap: its memory is released by then.
         drop(worker);
-        let began = Instant::now();
-        while inside.iter().any(|pid| alive(*pid)) {
-            assert!(
-                began.elapsed() < Duration::from_secs(2),
-                "{inside:?} still running"
-            );
-            thread::sleep(Duration::from_millis(2));
-        }
+        assert!(
+            inside.iter().all(|pid| !alive(*pid)),
+            "{inside:?} still running after the drop returned"
+        );
     }
 
     fn a_start_without_a_sandbox_is_refused_and_no_helper_runs() {

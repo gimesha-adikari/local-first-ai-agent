@@ -1858,7 +1858,27 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The helper's process: the supervised one is its bubblewrap, so the
+    /// helper is the deepest descendant.
+    fn innermost(process: u32) -> u32 {
+        let mut current = process;
+        loop {
+            let children =
+                std::fs::read_to_string(format!("/proc/{current}/task/{current}/children"))
+                    .unwrap_or_default();
+            match children
+                .split_whitespace()
+                .next()
+                .and_then(|pid| pid.parse().ok())
+            {
+                Some(child) => current = child,
+                None => return current,
+            }
+        }
+    }
+
     fn peak_memory(process: u32) -> String {
+        let process = innermost(process);
         std::fs::read_to_string(format!("/proc/{process}/status"))
             .ok()
             .and_then(|status| {

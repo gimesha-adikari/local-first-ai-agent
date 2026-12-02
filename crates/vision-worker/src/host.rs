@@ -465,7 +465,7 @@ impl Stop {
     }
 }
 
-/// A live helper. Dropping it kills and collects the process.
+/// A live helper. Dropping it ends the helper and collects the process.
 struct Running {
     socket: UnixStream,
     child: Child,
@@ -474,8 +474,8 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Returns once the helper behind the sandbox has gone too.
+        helper_sandbox::end(&mut self.child);
     }
 }
 

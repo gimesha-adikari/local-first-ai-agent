@@ -251,12 +251,37 @@ fn descendants() -> Vec<(u32, String)> {
     found
 }
 
-/// Running model helpers of this process.
+/// Running model helpers of this process. Each runs below its bubblewrap, so
+/// they are looked for among all descendants, not only the children.
 fn helpers() -> Vec<u32> {
+    let all = processes();
+    let mut found = vec![std::process::id()];
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next];
+        for (pid, of, _, state) in &all {
+            if *of == parent && *state != 'Z' && !found.contains(pid) {
+                found.push(*pid);
+            }
+        }
+        next += 1;
+    }
+    all.iter()
+        .filter(|(pid, _, name, state)| {
+            *state != 'Z' && found.contains(pid) && name.starts_with(HELPER)
+        })
+        .map(|(pid, ..)| *pid)
+        .collect()
+}
+
+/// Sandbox processes (bubblewrap) of this process's helpers that the app has
+/// not yet collected, zombies included. Until the app has waited for one, its
+/// slot is still held, which is what "helper gone" meant before the sandbox.
+fn sandboxes() -> Vec<u32> {
     let me = std::process::id();
     processes()
         .into_iter()
-        .filter(|(_, parent, name, _)| *parent == me && name.starts_with(HELPER))
+        .filter(|(_, parent, name, _)| *parent == me && name.starts_with("bwrap"))
         .map(|(pid, ..)| pid)
         .collect()
 }
@@ -326,7 +351,7 @@ fn measure_revocation() {
     for trigger in ["node_removed", "session_closed"] {
         for mid_ask in [false, true] {
             let runs = if mid_ask { 3 } else { 7 };
-            let mut times = [Vec::new(), Vec::new(), Vec::new()];
+            let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             for _ in 0..runs {
                 let watching = begin(&engine, &mut screen);
                 ready(&watching);
@@ -350,11 +375,12 @@ fn measure_revocation() {
                     } else {
                         crate::portal_bus::session_closed_callback(control.clone())();
                     }
-                    let mut seen = [None; 3];
+                    let mut seen = [None; 4];
                     while seen.iter().any(Option::is_none) {
                         let now = [
                             !control.is_active(),
                             !frames.holds_frame(),
+                            helpers().is_empty() && sandboxes().is_empty(),
                             helpers().is_empty(),
                         ];
                         for (seen, now) in seen.iter_mut().zip(now) {
@@ -388,12 +414,16 @@ fn measure_revocation() {
                 }
                 end(watching, &mut screen);
             }
-            let [revoked, dropped, gone] = times;
+            let [revoked, dropped, gone, exited] = times;
+            // `helper_gone_ms` is as before the sandbox: the helper's process
+            // has been collected. `helper_exited_ms` is when no helper process
+            // was running any more.
             println!(
-                "RESULT revocation trigger={trigger} mid_ask={mid_ask} revoked_ms={} frame_dropped_ms={} helper_gone_ms={}",
+                "RESULT revocation trigger={trigger} mid_ask={mid_ask} revoked_ms={} frame_dropped_ms={} helper_gone_ms={} helper_exited_ms={}",
                 summary(revoked),
                 summary(dropped),
-                summary(gone)
+                summary(gone),
+                summary(exited)
             );
         }
     }

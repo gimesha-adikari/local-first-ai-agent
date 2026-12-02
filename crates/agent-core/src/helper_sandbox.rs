@@ -219,6 +219,84 @@ pub fn command(
     Ok(command)
 }
 
+/// Every process below `root`, with the start time that tells a process from a
+/// later one that got its number.
+fn below(root: u32) -> Vec<(u32, u64)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut table: Vec<(u32, u32, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // Fields after the command name, which may hold spaces and brackets.
+        let Some((_, tail)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let fields: Vec<&str> = tail.split(' ').collect();
+        if let (Some(parent), Some(started)) = (
+            fields.get(1).and_then(|field| field.parse().ok()),
+            fields.get(19).and_then(|field| field.parse().ok()),
+        ) {
+            table.push((pid, parent, started));
+        }
+    }
+    let mut found = vec![root];
+    let mut next = 0;
+    let mut below = Vec::new();
+    while next < found.len() {
+        let parent = found[next];
+        for &(pid, of, started) in &table {
+            if of == parent && !found.contains(&pid) {
+                found.push(pid);
+                below.push((pid, started));
+            }
+        }
+        next += 1;
+    }
+    below
+}
+
+fn present(pid: u32, started: u64) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let tail = stat.rsplit_once(") ")?.1.to_owned();
+            let fields: Vec<&str> = tail.split(' ').collect();
+            // A zombie has already released its memory.
+            (fields.first() != Some(&"Z") && fields.get(19)?.parse::<u64>().ok()? == started)
+                .then_some(())
+        })
+        .is_some()
+}
+
+/// How long [`end`] waits for the helper itself to go.
+const GONE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// End a sandboxed helper and return only once it is gone. Killing
+/// bubblewrap is enough to end the helper, but the kernel then tears the
+/// helper down in the background: the supervised process is collected at once
+/// while a loaded model's memory is still being released. A caller that
+/// ends a helper to free its memory, or to prove it ended, needs the helper
+/// itself, which is found before bubblewrap is killed.
+pub fn end(child: &mut std::process::Child) {
+    let behind = below(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    let began = std::time::Instant::now();
+    while began.elapsed() < GONE && behind.iter().any(|&(pid, started)| present(pid, started)) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// The same as [`command`] with a bubblewrap at another place, for tests of
 /// the refusal. Never reached from the product.
 #[cfg(test)]

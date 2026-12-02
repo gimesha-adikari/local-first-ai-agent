@@ -9,7 +9,7 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -212,10 +212,16 @@ impl<'a> KokoroProcess<'a> {
         socket.set_nonblocking(true).map_err(|_| failed())?;
         let stdin: OwnedFd = remote.try_clone().map_err(|_| failed())?.into();
         let stdout: OwnedFd = remote.into();
-        let mut command = Command::new(path);
+        // The runtime's own libraries sit beside its worker; that directory is
+        // the one read-only bind besides the system libraries.
+        let runtime = path.parent().ok_or_else(missing)?.to_owned();
+        let arguments: Vec<std::ffi::OsString> = fds
+            .iter()
+            .map(|fd| format!("/proc/self/fd/{fd}").into())
+            .collect();
+        let mut command = agent_core::helper_sandbox::command(&path, &[&runtime], &arguments)
+            .map_err(crate::speech_process::refused)?;
         command
-            .args(fds.iter().map(|fd| format!("/proc/self/fd/{fd}")))
-            .env_clear()
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
