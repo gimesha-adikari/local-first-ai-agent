@@ -178,8 +178,9 @@ resident-size fallback was added; they still never made a peak.)
 As decided, no resource governor was built. Options, none built:
 
 1. Start Kokoro (process and asset load) while the screen model works, so it is
-   ready when the answer arrives. It would cut about 2 to 4 s and add about
-   400 MB while the screen model runs, within the memory budget.
+   ready when the answer arrives. Built in
+   [Stage H1](stage-h1-packaging-and-latency.md): it cut about 1.6 s from the
+   median and more from the tail; the 13 s target was still not met.
 2. Start speaking the first sentence while the rest of a long answer is still
    being produced. Cut answers (the slowest) would gain most.
 3. A lower token cap for spoken screen answers. This touches the frozen

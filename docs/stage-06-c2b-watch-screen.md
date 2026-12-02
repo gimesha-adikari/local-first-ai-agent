@@ -218,5 +218,6 @@ window's WebView were not loaded, so this is not the figure for a voice session.
   operation gate held while a screen question is answered.
 - A compositor offering only DMA-BUF frames would deliver none, and questions
   would time out.
-- `tauri.deb.conf.json` lists no helper binaries, so a Debian package would not
-  contain this helper or the speech worker.
+- `tauri.deb.conf.json` listed no helper binaries, so a Debian package did not
+  contain this helper or the speech worker. Fixed in
+  [Stage H1](stage-h1-packaging-and-latency.md).
