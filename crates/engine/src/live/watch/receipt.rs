@@ -13,7 +13,7 @@ use agent_core::{
 };
 use serde::Serialize;
 
-use super::AskRefusal;
+use super::{AskOrigin, AskRefusal};
 use crate::live::vision::{AskTrace, ScreenAnswer, ScreenReading, SelectionMode};
 
 /// The receipts kept, the oldest dropped first.
@@ -92,6 +92,8 @@ pub struct ScreenAskReceipt {
     pub id: u64,
     /// The screen watch the question was put to, if any.
     pub lease: Option<LiveSessionId>,
+    /// Whether it was typed, or the transcript of a voice turn.
+    pub origin: AskOrigin,
     pub outcome: AskOutcome,
     pub error: Option<ErrorCode>,
     pub refusal: Option<AskRefusal>,
@@ -110,10 +112,11 @@ pub struct ScreenAskReceipt {
 }
 
 impl ScreenAskReceipt {
-    pub(super) fn begun(lease: Option<LiveSessionId>) -> Self {
+    pub(super) fn begun(lease: Option<LiveSessionId>, origin: AskOrigin) -> Self {
         Self {
             id: 0,
             lease,
+            origin,
             outcome: AskOutcome::Failed,
             error: None,
             refusal: None,

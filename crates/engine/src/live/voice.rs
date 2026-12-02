@@ -52,6 +52,8 @@ pub struct VoiceActivity {
     pub phase: VoicePhase,
     mode: VoiceMode,
     follow_up: bool,
+    /// The turn in hand answers from the screen.
+    looking: bool,
     last_speech: Instant,
 }
 
@@ -61,6 +63,7 @@ impl VoiceActivity {
             phase: VoicePhase::Listening,
             mode,
             follow_up: false,
+            looking: false,
             last_speech: now,
         }
     }
@@ -68,9 +71,8 @@ impl VoiceActivity {
     pub fn listens(&self) -> bool {
         match self.phase {
             VoicePhase::Listening => true,
-            VoicePhase::Speaking => self.mode == VoiceMode::Headphones,
             VoicePhase::Interrupting => self.follow_up,
-            _ => false,
+            _ => self.hears_over(),
         }
     }
 
@@ -82,9 +84,29 @@ impl VoiceActivity {
         self.last_speech = now;
     }
 
+    /// The turn in hand answers from the screen. Looking takes long enough that
+    /// in headphones speech interrupts it too, as it does the spoken reply.
+    pub fn look(&mut self) {
+        self.looking = self.phase == VoicePhase::Thinking;
+    }
+
+    /// The turn in hand is over: listen for the next one.
+    pub fn turn_ended(&mut self) {
+        self.phase = VoicePhase::Listening;
+        self.follow_up = false;
+        self.looking = false;
+    }
+
+    /// Whether speech may interrupt now.
+    fn hears_over(&self) -> bool {
+        self.mode == VoiceMode::Headphones
+            && (self.phase == VoicePhase::Speaking
+                || (self.phase == VoicePhase::Thinking && self.looking))
+    }
+
     pub fn interrupt(&mut self, by_voice: bool) -> bool {
         let allowed = if by_voice {
-            self.mode == VoiceMode::Headphones && self.phase == VoicePhase::Speaking
+            self.hears_over()
         } else {
             matches!(self.phase, VoicePhase::Thinking | VoicePhase::Speaking)
         };

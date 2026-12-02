@@ -29,6 +29,7 @@ use crate::{
     tests::harness,
 };
 
+mod spoken;
 mod voice;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -1364,6 +1365,7 @@ fn an_answered_question_has_a_receipt_of_what_happened() {
             "model",
             "ocr",
             "ocrError",
+            "origin",
             "outcome",
             "refusal",
             "selection",
@@ -1371,6 +1373,7 @@ fn an_answered_question_has_a_receipt_of_what_happened() {
             "truncated",
         ]
     );
+    assert_eq!(value["origin"], "typed");
     assert_eq!(value["outcome"], "answered");
     assert_eq!(value["frame"], "settled");
     assert_eq!(value["selection"], "whole");

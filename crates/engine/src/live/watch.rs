@@ -4,11 +4,17 @@
 //! frame.
 //!
 //! Loading gives way to voice: it does not start during a voice turn, is given
-//! up when one starts, and runs again once that ends.
+//! up when one starts, and runs again once that ends. The exception is a voice
+//! turn that asks about the screen and is waiting for the model: loading then
+//! runs inside it.
 //!
 //! One thread owns the model for the length of a watch, so the helper is
 //! started, kept, asked and stopped from the same place. Another follows the
 //! lease, so the frame is dropped even while the model's thread is busy.
+//!
+//! A typed question is its own operation and gives way to voice
+//! ([`Engine::ask_screen`]). A spoken one is part of its voice turn
+//! ([`VoiceTurn::ask_screen`]).
 //!
 //! The screen is only looked at when the user asks about it: nothing here
 //! reads, keeps or analyses a frame on its own.
@@ -41,8 +47,9 @@ use receipt::MAX_RECEIPTS;
 pub use receipt::{AskOutcome, AskPhases, CancelReason, FrameState, OcrStatus, ScreenAskReceipt};
 
 use super::{
-    LiveControl, LiveSession, UserGesture, Yield,
-    vision::{AskTrace, MAX_SCREEN_QUESTION_BYTES, ScreenAnswer},
+    LiveControl, LiveSession, UserGesture,
+    vision::{Admission, AskTrace, MAX_SCREEN_QUESTION_BYTES, ScreenAnswer},
+    voice::VoiceTurn,
 };
 use crate::Engine;
 
@@ -247,6 +254,8 @@ struct Watch {
     stopped: Condvar,
     /// A question is being taken up or answered.
     asking: AtomicBool,
+    /// A voice turn is waiting for the model.
+    wanted: AtomicBool,
     pace: Pace,
 }
 
@@ -284,6 +293,28 @@ impl Watch {
         if self.live() { Ok(()) } else { Err(ended()) }
     }
 
+    /// The frame a question is asked about, once the screen holds still or the
+    /// wait for that runs out, and whether it held still.
+    fn look(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+        receipt: &mut ScreenAskReceipt,
+    ) -> Result<(VisionFrame, bool)> {
+        let pace = self.pace;
+        let settling = Instant::now();
+        let settled = self
+            .frames
+            .settled(pace.quiet, pace.settle, pace.poll, check);
+        receipt.timings.settle_ms = Some(millis(settling));
+        let (frame, still) = settled?;
+        receipt.frame = Some(if still {
+            FrameState::Settled
+        } else {
+            FrameState::Changing
+        });
+        Ok((frame, still))
+    }
+
     /// Wait for the screen to be shared. False if watching ended first.
     fn shared_screen(&self) -> bool {
         while self.live() {
@@ -296,12 +327,19 @@ impl Watch {
     }
 }
 
+const CLOUD_VOICE_STARTED: &str =
+    "Stopped because a cloud voice session started. Ask again after it ends.";
+
 /// How a question reached the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AskOrigin {
     Typed,
     /// Any part of it was spoken.
     Dictated,
+    /// It is the transcript of a voice turn. Only that turn can ask with it,
+    /// through [`VoiceTurn::ask_screen`].
+    Voice,
 }
 
 /// One question about the watched screen.
@@ -335,11 +373,11 @@ pub struct ScreenReply {
 
 /// A question on its way to the model's thread.
 struct Job {
-    question: Zeroizing<String>,
+    question: Classified<Zeroizing<String>>,
     frame: VisionFrame,
     changing: bool,
     cancellation: Cancellation,
-    turn: Arc<Yield>,
+    admission: Admission,
     reply: Sender<Answering>,
 }
 
@@ -347,6 +385,16 @@ enum Answering {
     Started,
     Text(ScreenText),
     Done(Box<(Result<ScreenAnswer>, AskTrace)>),
+}
+
+/// A voice turn is waiting for the model, so it may be loaded during that turn.
+/// Dropping it, or the model's thread taking up the turn's question, ends that.
+struct Wanted<'a>(&'a AtomicBool);
+
+impl Drop for Wanted<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// The one question being taken up. Dropping it admits the next.
@@ -467,6 +515,7 @@ impl Engine {
             }),
             stopped: Condvar::new(),
             asking: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
             pace,
         });
         let follower = Arc::clone(&watch);
@@ -503,11 +552,24 @@ impl Engine {
         ask: ScreenAsk,
         on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
     ) -> ScreenReply {
+        self.receipted(watch, ask.origin, gesture, |receipt| {
+            self.take_up(watch, ask, receipt, on_text)
+        })
+    }
+
+    /// Take up one question and leave its receipt, whatever becomes of it.
+    fn receipted(
+        &self,
+        watch: Option<&ScreenWatch>,
+        origin: AskOrigin,
+        gesture: UserGesture,
+        take_up: impl FnOnce(&mut ScreenAskReceipt) -> std::result::Result<ScreenAnswer, Unanswered>,
+    ) -> ScreenReply {
         // The gesture is spent on this one question.
         let UserGesture(_) = gesture;
         let began = Instant::now();
-        let mut receipt = ScreenAskReceipt::begun(watch.map(ScreenWatch::lease));
-        let answer = match self.take_up(watch, ask, &mut receipt, on_text) {
+        let mut receipt = ScreenAskReceipt::begun(watch.map(ScreenWatch::lease), origin);
+        let answer = match take_up(&mut receipt) {
             Ok(answer) => Ok(answer),
             Err(Unanswered::Refused(why, error)) => {
                 receipt.refusal = Some(why);
@@ -595,38 +657,27 @@ impl Engine {
         ready?;
         // One may have begun while the model was loading.
         self.free_to_look()?;
-        let pace = shared.pace;
-        let settling = Instant::now();
-        let settled = shared
-            .frames
-            .settled(pace.quiet, pace.settle, pace.poll, &check);
-        receipt.timings.settle_ms = Some(millis(settling));
-        let (frame, still) = settled?;
-        receipt.frame = Some(if still {
-            FrameState::Settled
-        } else {
-            FrameState::Changing
-        });
+        let (frame, still) = shared.look(&check, receipt)?;
         // From here on the question gives way to a voice turn that starts.
-        let Some(turn) = self.live_slots.yield_to_voice(cancellation.clone()) else {
+        let Some(offer) = self.live_slots.yield_to_voice(cancellation.clone()) else {
             self.free_to_look()?;
             return Err(voice_active());
         };
         let (reply, replies) = mpsc::channel();
         let job = Job {
-            question,
+            question: Classified::from_source(question, USER_INPUT),
             frame,
             changing: !still,
             cancellation: cancellation.clone(),
-            turn: Arc::clone(&turn),
+            admission: Admission::Own(Some(Arc::clone(&offer))),
             reply,
         };
         let answered = watch.put(job, &replies, &check, receipt, on_text);
         match answered {
-            Err(_) if turn.to_voice() => {
+            Err(_) if offer.to_voice() => {
                 receipt.cancel_reason = Some(CancelReason::VoiceStarted);
                 let message = if self.live_slots.cloud_voice_held() {
-                    "Stopped because a cloud voice session started. Ask again after it ends."
+                    CLOUD_VOICE_STARTED
                 } else {
                     "Stopped because a voice turn started. Ask again when it ends."
                 };
@@ -636,17 +687,135 @@ impl Engine {
         }
     }
 
-    fn free_to_look(&self) -> std::result::Result<(), Unanswered> {
+    /// [`Engine::take_up`] for the transcript of the voice turn in hand. The
+    /// turn already holds the engine and the voice slot, so neither is a
+    /// reason to refuse or to stop.
+    fn take_up_spoken(
+        &self,
+        turn: &VoiceTurn<'_>,
+        watch: Option<&ScreenWatch>,
+        heard: Result<Classified<Zeroizing<String>>>,
+        cancellation: Cancellation,
+        receipt: &mut ScreenAskReceipt,
+        on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
+    ) -> std::result::Result<ScreenAnswer, Unanswered> {
+        use AskRefusal as Why;
+        const NOT_UNDERSTOOD: &str =
+            "Your question wasn't understood, so your screen wasn't looked at.";
+        if let Some(watch) = watch {
+            receipt.model = watch.shared.state().name.clone();
+        }
+        let question = heard.map_err(|error| match error.code {
+            // Silence, or speech with no words in it.
+            ErrorCode::InvalidConfig => refused(Why::InvalidQuestion, NOT_UNDERSTOOD),
+            _ => Unanswered::Failed(error),
+        })?;
+        let asked = question.value().trim();
+        if !asked.chars().any(char::is_alphanumeric) {
+            return Err(refused(Why::InvalidQuestion, NOT_UNDERSTOOD));
+        }
+        if asked.len() > MAX_SCREEN_QUESTION_BYTES {
+            return Err(refused(
+                Why::InvalidQuestion,
+                "Ask a shorter question about the screen.",
+            ));
+        }
+        let Some(watch) = watch.filter(|watch| watch.shared.live()) else {
+            return Err(refused(
+                Why::NotWatching,
+                "Your screen isn't being watched. Start watching, then ask.",
+            ));
+        };
+        let shared = &*watch.shared;
+        self.no_cloud_voice()?;
+        let check = || {
+            if cancellation.is_cancelled() {
+                return Err(stopped());
+            }
+            turn.check_lease()?;
+            if self.live_slots.cloud_voice_held() {
+                return Err(InferenceError::new(
+                    ErrorCode::Cancelled,
+                    CLOUD_VOICE_STARTED,
+                ));
+            }
+            shared.check()
+        };
+        let waiting = Instant::now();
+        // A typed question this turn stopped may still be returning.
+        while shared.asking.swap(true, Ordering::AcqRel) {
+            check()?;
+            if waiting.elapsed() >= shared.pace.ready {
+                return Err(refused(
+                    Why::AskInProgress,
+                    "An earlier question about your screen hasn't stopped yet.",
+                ));
+            }
+            thread::sleep(shared.pace.poll);
+        }
+        let _asking = Asking(&shared.asking);
+        shared.wanted.store(true, Ordering::Release);
+        let _wanted = Wanted(&shared.wanted);
+        let ready = shared.ready(&check, &|| self.no_cloud_voice());
+        receipt.timings.ready_wait_ms = Some(millis(waiting));
+        receipt.model = shared.state().name.clone();
+        ready?;
+        let (frame, still) = shared.look(&check, receipt)?;
+        // Stops the job alone, so that stopping it for another reason does not
+        // read as the user interrupting the turn.
+        let job_cancellation = Cancellation::default();
+        let (reply, replies) = mpsc::channel();
+        let job = Job {
+            question,
+            frame,
+            changing: !still,
+            cancellation: job_cancellation,
+            admission: Admission::VoiceTurn,
+            reply,
+        };
+        watch.put(job, &replies, &check, receipt, on_text)
+    }
+
+    fn no_cloud_voice(&self) -> std::result::Result<(), Unanswered> {
         if self.live_slots.cloud_voice_held() {
             return Err(refused(
                 AskRefusal::VoiceActive,
                 "A cloud voice session is on. Ask about your screen after it ends.",
             ));
         }
+        Ok(())
+    }
+
+    fn free_to_look(&self) -> std::result::Result<(), Unanswered> {
+        self.no_cloud_voice()?;
         if self.voice_turn_active() {
             return Err(voice_active());
         }
         Ok(())
+    }
+}
+
+impl VoiceTurn<'_> {
+    /// Answer this turn's spoken question from the watched screen, as
+    /// [`Engine::ask_screen`] does a typed one, but inside the turn: the one
+    /// operation the turn holds covers it, and nothing else can run until the
+    /// turn is dropped. `heard` is the transcript, untrusted data, or why
+    /// there is none; `cancellation` interrupts this turn. The microphone
+    /// lease and the screen watch must both stay allowed. `gesture` is the
+    /// user having asked for the screen to be included. Every call leaves one
+    /// receipt, and nothing is stored.
+    pub fn ask_screen(
+        &self,
+        watch: Option<&ScreenWatch>,
+        gesture: UserGesture,
+        heard: Result<Classified<Zeroizing<String>>>,
+        cancellation: Cancellation,
+        on_text: &mut dyn FnMut(ScreenText) -> Result<()>,
+    ) -> ScreenReply {
+        let engine = self.engine;
+        engine.receipted(watch, AskOrigin::Voice, gesture, |receipt| {
+            engine.take_up_spoken(self, watch, heard, cancellation, receipt, on_text)
+        })
     }
 }
 
@@ -659,6 +828,9 @@ fn voice_active() -> Unanswered {
 
 impl ScreenWatch {
     /// Give a question to the model's thread and pass on what comes back.
+    /// `check` says why the question should stop. A typed one is stopped by
+    /// its own cancellation, which the model's thread sees; a voice turn's is
+    /// stopped from here.
     fn put(
         &self,
         job: Job,
@@ -669,11 +841,20 @@ impl ScreenWatch {
     ) -> std::result::Result<ScreenAnswer, Unanswered> {
         let pace = self.shared.pace;
         let cancellation = job.cancellation.clone();
+        let in_turn = matches!(job.admission, Admission::VoiceTurn);
         self.jobs.send(job).map_err(|_| ended())?;
         let mut started = false;
         // The host could not take a piece of the answer.
         let mut undelivered = None;
         loop {
+            if in_turn && let Err(error) = check() {
+                cancellation.cancel();
+                // Once started, it is waited for: the turn must not end, nor
+                // anything else run, while the model is still at work.
+                if !started {
+                    return Err(error.into());
+                }
+            }
             match replies.recv_timeout(pace.poll) {
                 Ok(Answering::Started) => started = true,
                 Ok(Answering::Text(piece)) => {
@@ -687,9 +868,13 @@ impl ScreenWatch {
                 Ok(Answering::Done(done)) => {
                     let (answer, trace) = *done;
                     receipt.traced(&trace);
-                    return match undelivered {
-                        Some(error) => Err(error.into()),
-                        None => Ok(answer?),
+                    return match (undelivered, answer) {
+                        (Some(error), _) => Err(error.into()),
+                        (None, Ok(answer)) => Ok(answer),
+                        // Why the turn stopped it, rather than how the model
+                        // reported being stopped.
+                        (None, Err(error)) if in_turn => Err(check().err().unwrap_or(error).into()),
+                        (None, Err(error)) => Err(error.into()),
                     };
                 }
                 // A question the model's thread has not reached can be left
@@ -839,23 +1024,26 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
         frame,
         changing,
         cancellation,
-        turn,
+        admission,
         reply,
     } = job;
-    // A caller that has gone hears nothing, which ends nothing here.
-    let _ = reply.send(Answering::Started);
+    // From here the turn waits for this answer, not for a load.
+    if matches!(admission, Admission::VoiceTurn) {
+        watch.wanted.store(false, Ordering::Release);
+    }
+    // A question whose caller has left is not put to the model.
+    if reply.send(Answering::Started).is_err() {
+        return;
+    }
     let mut trace = AskTrace::default();
     let result = match parts {
         Some((runtime, reader)) => {
-            let input = ScreenQuestion {
-                frame,
-                question: Classified::from_source(question, USER_INPUT),
-            };
+            let input = ScreenQuestion { frame, question };
             engine.screen_question(
                 &watch.control,
                 Invocation::new(input, cancellation),
                 changing,
-                Some(turn),
+                admission,
                 &mut trace,
                 reader.as_mut(),
                 runtime.as_mut(),
@@ -870,8 +1058,9 @@ fn answer(engine: &Engine, watch: &Watch, parts: Option<&mut VisionParts>, job: 
     let _ = reply.send(Answering::Done(Box::new((result, trace))));
 }
 
-/// Run one step of loading outside voice turns: it waits for one going on, is
-/// stopped by one that starts, and is then run again. The step's time is that
+/// Run one step of loading outside voice turns: it waits for one going on
+/// that has no use for the model, is stopped by one that starts, and is then
+/// run again. The step's time is that
 /// of the run that finished. `None` once watching has ended.
 fn between_voice_turns<T>(
     engine: &Engine,
@@ -880,7 +1069,19 @@ fn between_voice_turns<T>(
 ) -> Option<Result<(T, u64)>> {
     while watch.live() {
         let attempt = Cancellation::default();
-        let Some(turn) = engine.live_slots.yield_to_voice(attempt.clone()) else {
+        // A voice turn holds loading back, unless it is itself waiting for
+        // the model.
+        let offer = engine
+            .live_slots
+            .yield_to_voice(attempt.clone())
+            .or_else(|| {
+                watch
+                    .wanted
+                    .load(Ordering::Acquire)
+                    .then(|| engine.live_slots.yield_during_turn(attempt.clone()))
+                    .flatten()
+            });
+        let Some(turn) = offer else {
             watch.set(ModelState::WaitingForVoice);
             thread::sleep(watch.pace.poll);
             continue;

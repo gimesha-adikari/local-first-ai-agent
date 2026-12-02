@@ -10,7 +10,9 @@ use std::{
 
 use agent_core::{
     audio::microphone_labels,
-    capability::{CLOUD_VOICE, CapabilityId, GENERATE, Locality, Retention, TRANSCRIBE},
+    capability::{
+        CLOUD_VOICE, CapabilityId, GENERATE, Locality, Retention, SCREEN_VISION, TRANSCRIBE,
+    },
     classification::{
         AUDIO_MIC, AUDIO_OTHERS, CAMERA_IMAGE, CAMERA_TEXT, Classified, DataClass, Labels,
         SCREEN_IMAGE, SCREEN_TEXT, TRANSCRIPT, USER_INPUT,
@@ -141,6 +143,29 @@ fn screen_camera_and_every_other_data_class_are_refused() {
             ..Case::default()
         };
         assert_eq!(case.grants(&policy), Err(Denial::Scope));
+    }
+}
+
+#[test]
+fn a_cloud_voice_session_cannot_be_given_a_spoken_screen_question() {
+    let policy = registered(&[cloud()]);
+    let spoken = agent_core::vision::screen_input_labels(&agent_core::audio::transcript_labels(
+        &microphone_labels(),
+    ));
+    for (capability, purpose) in [
+        (CLOUD_VOICE, "cloud-voice"),
+        (SCREEN_VISION, "screen-question"),
+    ] {
+        let case = Case {
+            capability,
+            purpose,
+            labels: spoken.clone(),
+            ..Case::default()
+        };
+        assert!(
+            matches!(case.grants(&policy), Err(Denial::Scope | Denial::Locality)),
+            "{capability:?}"
+        );
     }
 }
 

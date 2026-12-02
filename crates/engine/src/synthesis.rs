@@ -14,6 +14,7 @@ use agent_core::{
         ENGLISH_DIGITS, KOKORO_PCM, MAX_SEGMENT_CHARS, MAX_SPOKEN_CHARS, RateRange, SpeechSegment,
         SynthesisInput, SynthesisOffer, Synthesizer, Voice,
     },
+    vision::ScreenText,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use zeroize::Zeroizing;
@@ -21,6 +22,7 @@ use zeroize::Zeroizing;
 use crate::{
     Engine, OperationGuard, database,
     policy::{Operation, Permission, Session},
+    voice_reply,
 };
 
 pub const KOKORO_THREADS: u32 = 4;
@@ -130,6 +132,27 @@ impl Engine {
             source: ContextSource {
                 kind: SourceKind::AssistantPrefix,
                 record: Some(message),
+                labels: labels.clone(),
+            },
+        })
+    }
+
+    /// Render the screen model's answer to a spoken question. One that reached
+    /// its token limit is spoken through its last complete sentence, as a
+    /// capped voice reply is. Nothing of it is saved, so it names no record.
+    pub fn spoken_screen_answer(&self, answer: &ScreenText, cut: bool) -> Result<SpokenText> {
+        let said = answer.value().as_str();
+        let end = if cut {
+            voice_reply::spoken_prefix(said)
+        } else {
+            said.len()
+        };
+        let labels = answer.labels();
+        Ok(SpokenText {
+            text: Classified::derived(render(&said[..end])?, [labels], MODEL_OUTPUT),
+            source: ContextSource {
+                kind: SourceKind::AssistantPrefix,
+                record: None,
                 labels: labels.clone(),
             },
         })
@@ -577,6 +600,52 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_screen_answer_is_spoken_whole_unless_it_was_cut() {
+        use agent_core::classification::{SCREEN_TEXT, SYNTHESIZED_AUDIO};
+
+        let engine = crate::tests::harness().engine;
+        let mut labels = Labels::from_source(SCREEN_TEXT);
+        labels.insert(MODEL_OUTPUT);
+        let answer =
+            |text: &str| Classified::derived(Zeroizing::new(text.into()), [&labels], MODEL_OUTPUT);
+        let said = |text: &str, cut| {
+            engine
+                .spoken_screen_answer(&answer(text), cut)
+                .unwrap()
+                .text
+                .value()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            said("**Port** is open. It sits on the", true),
+            "Port is open."
+        );
+        assert_eq!(
+            said("Port is open. It sits on the", false),
+            "Port is open. It sits on the"
+        );
+        assert_eq!(said("The open port on", true), "The open port on");
+
+        let spoken = engine
+            .spoken_screen_answer(&answer("Port is open."), false)
+            .unwrap();
+        assert_eq!(spoken.source.kind, SourceKind::AssistantPrefix);
+        assert_eq!(spoken.source.record, None, "no saved message");
+        let mut session = engine.local_synthesis(spoken.source.clone(), Cancellation::default());
+        let input = speech_input(spoken.text.value(), &spoken, "en", "af_maple", 1.0);
+        session
+            .segment(&mut FixtureProvider(kokoro_offer()), input)
+            .unwrap();
+        let receipt = session.finish(SessionState::Completed);
+        for class in [SCREEN_TEXT, MODEL_OUTPUT, SYNTHESIZED_AUDIO] {
+            assert!(receipt.output_labels.contains(class));
+        }
+        assert_eq!(receipt.application_retention, Retention::Session);
+        assert!(receipt.external.is_empty());
     }
 
     #[test]

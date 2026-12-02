@@ -73,6 +73,34 @@ fn listening_idle_and_interruption_follow_the_selected_mode() {
 }
 
 #[test]
+fn speech_in_headphones_interrupts_a_turn_that_is_looking_at_the_screen() {
+    let now = Instant::now();
+    for mode in [VoiceMode::Speakers, VoiceMode::Headphones] {
+        let headphones = mode == VoiceMode::Headphones;
+        let mut state = VoiceActivity::new(mode, now);
+        // Nothing is looked at before there is a question.
+        state.look();
+        assert!(state.listens());
+        state.phase = VoicePhase::Thinking;
+        assert!(!state.listens(), "an ordinary turn is not listened to");
+        assert!(!state.interrupt(true));
+        state.look();
+        assert_eq!(state.listens(), headphones);
+        assert_eq!(state.interrupt(true), headphones);
+        if !headphones {
+            assert!(state.interrupt(false));
+        }
+        assert!(matches!(state.phase, VoicePhase::Interrupting));
+        assert_eq!(state.listens(), headphones);
+        // The next turn starts without it.
+        state.turn_ended();
+        assert!(matches!(state.phase, VoicePhase::Listening));
+        state.phase = VoicePhase::Thinking;
+        assert!(!state.listens(), "{headphones}");
+    }
+}
+
+#[test]
 fn microphone_lease_releases_the_operation_and_voice_slot_between_turns() {
     use crate::live::{LiveOpenError, UserGesture};
     use agent_core::{

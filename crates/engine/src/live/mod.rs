@@ -145,6 +145,11 @@ impl Slots {
         self.cloud_voice.load(Ordering::Acquire)
     }
 
+    /// Whether a local voice turn is going on.
+    pub(crate) fn local_voice_held(&self) -> bool {
+        self.voice.load(Ordering::Acquire)
+    }
+
     fn yielding(&self) -> MutexGuard<'_, Vec<Weak<Yield>>> {
         // Nothing under this lock can leave the list half written.
         self.yielding
@@ -159,6 +164,22 @@ impl Slots {
         if self.voice_held() {
             return None;
         }
+        Some(Self::register(&mut yielding, work))
+    }
+
+    /// [`Slots::yield_to_voice`] for work that the local voice turn in hand is
+    /// waiting for: that turn going on does not keep it from starting, and the
+    /// next voice to start still cancels it. `None` during a cloud voice
+    /// session.
+    pub(crate) fn yield_during_turn(&self, work: Cancellation) -> Option<Arc<Yield>> {
+        let mut yielding = self.yielding();
+        if self.cloud_voice_held() {
+            return None;
+        }
+        Some(Self::register(&mut yielding, work))
+    }
+
+    fn register(yielding: &mut Vec<Weak<Yield>>, work: Cancellation) -> Arc<Yield> {
         yielding.retain(|entry| entry.strong_count() > 0);
         let entry = Arc::new(Yield {
             work,
@@ -166,7 +187,7 @@ impl Slots {
             gate: Mutex::new(None),
         });
         yielding.push(Arc::downgrade(&entry));
-        Some(entry)
+        entry
     }
 
     /// Cancel what gives way to voice. Only sets flags: voice never waits for

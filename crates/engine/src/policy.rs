@@ -600,15 +600,23 @@ impl Policy {
             return Ok("builtin.audio-translation/1");
         }
         self.check_builtin_classes(&operation.labels)?;
-        // One typed question about one frame, never saved.
+        // One question about one frame, never saved: typed, or the transcript
+        // of a local voice turn.
         if permission == Permission::Process
             && operation.capability == SCREEN_VISION
             && operation.purpose == crate::live::vision::PURPOSE
             && operation.retention == Retention::Session
-            && operation.labels
-                == agent_core::vision::screen_input_labels(&Labels::from_source(USER_INPUT))
         {
-            return Ok("builtin.screen-question/1");
+            use agent_core::{
+                audio::{microphone_labels, transcript_labels},
+                vision::screen_input_labels,
+            };
+            if operation.labels == screen_input_labels(&Labels::from_source(USER_INPUT)) {
+                return Ok("builtin.screen-question/1");
+            }
+            if operation.labels == screen_input_labels(&transcript_labels(&microphone_labels())) {
+                return Ok("builtin.voice-screen-question/1");
+            }
         }
         if operation.capability == TRANSCRIBE
             && permission == Permission::Process

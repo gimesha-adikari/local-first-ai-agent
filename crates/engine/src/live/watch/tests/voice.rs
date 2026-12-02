@@ -12,7 +12,7 @@ const AT_ONCE: Duration = Duration::from_millis(250);
 const STOPPED: &str = "Stopped because a voice turn started. Ask again when it ends.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(super) enum Phase {
     /// The question waits for the model's thread.
     Queued,
     /// The picture is being taken in.
@@ -134,16 +134,16 @@ impl ScreenReader for StagedReader {
     }
 }
 
-struct Stage {
-    watched: Watched,
-    seen: Arc<Seen>,
+pub(super) struct Stage {
+    pub(super) watched: Watched,
+    pub(super) seen: Arc<Seen>,
     stop: Arc<Stop>,
     there: Receiver<()>,
     go: Sender<()>,
 }
 
 /// A ready watch whose next job stops at `at`.
-fn staged(at: Phase, deaf: bool, loses_model: bool) -> Stage {
+pub(super) fn staged(at: Phase, deaf: bool, loses_model: bool) -> Stage {
     let (there_tx, there) = mpsc::channel();
     let (go, go_rx) = mpsc::channel();
     let stop = Arc::new(Stop {
@@ -194,8 +194,13 @@ fn staged(at: Phase, deaf: bool, loses_model: bool) -> Stage {
 }
 
 impl Stage {
+    /// Let a job that hears nothing go on.
+    pub(super) fn release(&self) {
+        self.go.send(()).unwrap();
+    }
+
     /// Wait until the question has got as far as it is staged to.
-    fn reached(&self) {
+    pub(super) fn reached(&self) {
         if self.stop.at == Phase::Queued {
             // Time for the still screen to be taken and the job to be sent.
             thread::sleep(SETTLE + Duration::from_millis(100));
@@ -208,7 +213,7 @@ impl Stage {
 }
 
 /// Start a voice turn, which must succeed without waiting for anything.
-fn start_voice<'a>(
+pub(super) fn start_voice<'a>(
     engine: &'a Engine,
     voice: &'a LiveSession,
 ) -> crate::live::voice::VoiceTurn<'a> {

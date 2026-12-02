@@ -127,6 +127,19 @@ pub(crate) struct AskTrace {
     pub text_began: bool,
 }
 
+/// What a screen question runs under.
+pub(crate) enum Admission {
+    /// It takes the engine for itself and gives way to a voice turn that
+    /// starts. The offer to give way was made when its frame was taken;
+    /// without one it is made here.
+    Own(Option<Arc<Yield>>),
+    /// It is part of the voice turn in hand, which holds the engine and the
+    /// voice slot until it ends. That voice going on is therefore nothing to
+    /// give way to: only the question's cancellation and the end of watching
+    /// stop it.
+    VoiceTurn,
+}
+
 pub struct ScreenAnswer {
     pub text: ScreenText,
     /// The answer reached its token limit and is incomplete.
@@ -165,7 +178,7 @@ impl Engine {
             &session.control(),
             request,
             false,
-            None,
+            Admission::Own(None),
             &mut AskTrace::default(),
             reader,
             runtime,
@@ -175,15 +188,14 @@ impl Engine {
 
     /// [`Engine::answer_screen_question`] for a caller that has taken the
     /// user's gesture. `changing` says the screen had not held still when the
-    /// frame was taken. `turn` is the question's standing offer to give way to
-    /// voice, made when its frame was taken; without one it is made here.
+    /// frame was taken.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn screen_question(
         &self,
         control: &LiveControl,
         request: Invocation<ScreenVision>,
         changing: bool,
-        turn: Option<Arc<Yield>>,
+        admission: Admission,
         trace: &mut AskTrace,
         reader: &mut dyn ScreenReader,
         runtime: &mut dyn VisionRuntime,
@@ -210,17 +222,31 @@ impl Engine {
         if !control.is_active() {
             return Err(ended());
         }
-        let turn = match turn {
-            Some(turn) => turn,
-            None => self
-                .live_slots
-                .yield_to_voice(cancellation.clone())
-                .ok_or_else(|| {
-                    InferenceError::new(ErrorCode::Busy, "A voice turn is in progress.")
-                })?,
+        let _operation = match admission {
+            Admission::Own(offer) => {
+                let offer = match offer {
+                    Some(offer) => offer,
+                    None => self
+                        .live_slots
+                        .yield_to_voice(cancellation.clone())
+                        .ok_or_else(|| {
+                            InferenceError::new(ErrorCode::Busy, "A voice turn is in progress.")
+                        })?,
+                };
+                // A voice turn that starts takes the gate over without waiting.
+                Some(self.live_slots.lend_gate(offer, || self.reserve())?)
+            }
+            // The turn holds the gate; it is checked, not taken.
+            Admission::VoiceTurn => {
+                if !self.live_slots.local_voice_held() || !self.operations.load(Ordering::Acquire) {
+                    return Err(InferenceError::new(
+                        ErrorCode::Cancelled,
+                        "The voice turn has ended.",
+                    ));
+                }
+                None
+            }
         };
-        // A voice turn that starts takes the gate over without waiting.
-        let _operation = self.live_slots.lend_gate(turn, || self.reserve())?;
         // Shared with the session, so it stays held until this job returns.
         let _slot = shared.vision.upgrade().ok_or_else(ended)?;
         let inputs = screen_input_labels(question.labels());
@@ -524,8 +550,10 @@ mod tests {
     };
 
     use agent_core::{
+        audio::{microphone_labels, transcript_labels},
         classification::{
-            AUDIO_MIC, MEMORY, MODEL_OUTPUT, SCREEN_IMAGE, SCREEN_TEXT, SYSTEM_TEXT, USER_INPUT,
+            AUDIO_MIC, Labels, MEMORY, MODEL_OUTPUT, SCREEN_IMAGE, SCREEN_TEXT, SYSTEM_TEXT,
+            TRANSCRIPT, USER_INPUT,
         },
         inference::Cancellation,
         live::{ChannelBounds, LiveSessionOffer},
@@ -1729,6 +1757,76 @@ mod tests {
                 .authorize_local(Permission::Process, &operation(Retention::Session))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_spoken_screen_question_is_local_processing_with_exactly_its_own_classes() {
+        let engine = harness().engine;
+        let policy = engine.intelligence_policy();
+        let session = Session::new(Cancellation::default());
+        let spoken = screen_input_labels(&transcript_labels(&microphone_labels()));
+        let operation = |labels: &Labels, retention| {
+            Operation::local(&session, SCREEN_VISION, PURPOSE, labels.clone(), retention)
+        };
+        assert_eq!(
+            policy.authorize_local(Permission::Process, &operation(&spoken, Retention::Session)),
+            Ok("builtin.voice-screen-question/1")
+        );
+        for permission in [Permission::Observe, Permission::Retain, Permission::Share] {
+            assert!(
+                policy
+                    .authorize_local(permission, &operation(&spoken, Retention::Session))
+                    .is_err()
+            );
+        }
+        assert!(
+            policy
+                .authorize_local(
+                    Permission::Process,
+                    &operation(&spoken, Retention::SavedLocally)
+                )
+                .is_err()
+        );
+        // No other mixture of a transcript and a screen is admitted.
+        let mut typed_too = spoken.clone();
+        typed_too.insert(USER_INPUT);
+        let unmarked = screen_input_labels(&microphone_labels());
+        for labels in [typed_too, unmarked] {
+            assert!(
+                policy
+                    .authorize_local(Permission::Process, &operation(&labels, Retention::Session))
+                    .is_err(),
+                "{labels:?}"
+            );
+        }
+        let destination = Destination::new(
+            "other",
+            Endpoint::parse("https://vision.example.com/v1").unwrap(),
+            Locality::ThirdParty,
+        )
+        .unwrap();
+        policy.register_destination(destination.clone()).unwrap();
+        let request = Outbound::new(
+            &session,
+            SCREEN_VISION,
+            PURPOSE,
+            Locality::ThirdParty,
+            destination,
+            Method::Post,
+            Route::new("/vision"),
+            Classified::derived(b"{}".to_vec(), [&spoken], TRANSCRIPT),
+            Retention::Session,
+        );
+        for permission in [Permission::Process, Permission::Share] {
+            assert_eq!(
+                policy.grant(
+                    permission,
+                    request.operation(),
+                    Instant::now() + Duration::from_secs(60)
+                ),
+                Err(Denial::Locality)
+            );
+        }
     }
 
     /// A rendered screen as a capture would deliver it: BGRx with row padding.
